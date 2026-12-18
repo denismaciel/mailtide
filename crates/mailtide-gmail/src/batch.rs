@@ -76,14 +76,43 @@ pub struct EncodedBatch {
 /// The batch endpoint's path.
 pub const BATCH_PATH: &str = "/batch/gmail/v1";
 
+/// Pick a boundary that does not appear in any inner request.
+fn pick_boundary(plan: &BatchPlan) -> String {
+    let collides = |candidate: &str| {
+        let needle = candidate.as_bytes();
+        plan.parts.iter().any(|req| {
+            req.path.contains(candidate)
+                || req
+                    .query
+                    .iter()
+                    .any(|(k, v)| k.contains(candidate) || v.contains(candidate))
+                || req
+                    .body
+                    .as_deref()
+                    .is_some_and(|b| b.windows(needle.len()).any(|w| w == needle))
+        })
+    };
+    if !collides(BOUNDARY) {
+        return BOUNDARY.to_owned();
+    }
+    for suffix in 1_u64.. {
+        let candidate = format!("{BOUNDARY}_{suffix}");
+        if !collides(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
 /// Encode a plan. Part `i` has `Content-ID: <item-i>`.
 #[must_use]
 pub fn encode(plan: &BatchPlan) -> EncodedBatch {
+    let boundary = pick_boundary(plan);
     let mut body = String::new();
     for (index, request) in plan.parts.iter().enumerate() {
         let _ = write!(
             body,
-            "--{BOUNDARY}\r\nContent-Type: application/http\r\nContent-ID: <item-{index}>\r\n\r\n"
+            "--{boundary}\r\nContent-Type: application/http\r\nContent-ID: <item-{index}>\r\n\r\n"
         );
         let _ = write!(
             body,
@@ -100,9 +129,9 @@ pub fn encode(plan: &BatchPlan) -> EncodedBatch {
             }
         }
     }
-    let _ = write!(body, "--{BOUNDARY}--\r\n");
+    let _ = write!(body, "--{boundary}--\r\n");
     EncodedBatch {
-        content_type: format!("multipart/mixed; boundary={BOUNDARY}"),
+        content_type: format!("multipart/mixed; boundary={boundary}"),
         body: body.into_bytes(),
     }
 }
@@ -112,18 +141,28 @@ pub fn decode(plan: &BatchPlan, response: &HttpResponse) -> Result<Vec<HttpRespo
     let content_type = response
         .header("content-type")
         .ok_or(BatchError::NotMultipart)?;
-    let boundary = content_type
-        .split(';')
-        .map(str::trim)
-        .find_map(|param| param.strip_prefix("boundary="))
-        .map(|b| b.trim_matches('"').to_owned())
+    let mut segments = content_type.split(';').map(str::trim);
+    let media_type = segments.next().ok_or(BatchError::NotMultipart)?;
+    if !media_type
+        .as_bytes()
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"multipart/"))
+    {
+        return Err(BatchError::NotMultipart);
+    }
+    let boundary = segments
+        .find_map(|param| {
+            let (name, value) = param.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("boundary")
+                .then(|| value.trim().trim_matches('"').to_owned())
+        })
+        .filter(|b| !b.is_empty())
         .ok_or(BatchError::NotMultipart)?;
     let text = String::from_utf8_lossy(&response.body);
-    let delimiter = format!("--{boundary}");
     let mut by_index: BTreeMap<usize, HttpResponse> = BTreeMap::new();
-    for raw in text.split(delimiter.as_str()).skip(1) {
-        let part = raw.trim_start_matches("\r\n").trim_start_matches('\n');
-        if part.starts_with("--") || part.trim().is_empty() {
+    for part in split_parts(&text, &boundary) {
+        if part.trim().is_empty() {
             continue;
         }
         let (headers, rest) =
@@ -148,6 +187,41 @@ pub fn decode(plan: &BatchPlan, response: &HttpResponse) -> Result<Vec<HttpRespo
         .collect()
 }
 
+/// Split a multipart body only on line-anchored boundary delimiters so text
+/// inside a JSON body matching `--{boundary}` is never treated as a boundary.
+fn split_parts<'a>(text: &'a str, boundary: &str) -> Vec<&'a str> {
+    let open = format!("--{boundary}");
+    let close = format!("--{boundary}--");
+    let mut parts = Vec::new();
+    let mut current_start: Option<usize> = None;
+    let mut offset = 0;
+    for raw_line in text.split_inclusive('\n') {
+        let line_end = offset + raw_line.len();
+        let without_nl = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let without_crlf = without_nl.strip_suffix('\r').unwrap_or(without_nl);
+        let trimmed = without_crlf.trim_end_matches([' ', '\t']);
+        if trimmed == open {
+            if let Some(start) = current_start {
+                parts.push(&text[start..offset]);
+            }
+            current_start = Some(line_end);
+        } else if trimmed == close {
+            if let Some(start) = current_start.take() {
+                parts.push(&text[start..offset]);
+            }
+            break;
+        }
+        offset = line_end;
+    }
+    if let Some(start) = current_start {
+        let tail = &text[start..];
+        if !tail.trim().is_empty() {
+            parts.push(tail);
+        }
+    }
+    parts
+}
+
 fn first_line(text: &str) -> String {
     text.lines()
         .next()
@@ -157,11 +231,24 @@ fn first_line(text: &str) -> String {
         .collect()
 }
 
-/// Headers and the rest of a MIME part or HTTP message.
+/// Headers and the rest of a MIME part or HTTP message, picking the earliest
+/// blank-line separator (`\r\n\r\n` vs `\n\n`).
 fn split_head(text: &str) -> Option<(Vec<(String, String)>, &str)> {
-    let (head, rest) = text
-        .split_once("\r\n\r\n")
-        .or_else(|| text.split_once("\n\n"))?;
+    let crlf = text.find("\r\n\r\n").map(|pos| (pos, 4));
+    let lf = text.find("\n\n").map(|pos| (pos, 2));
+    let (pos, sep_len) = match (crlf, lf) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    let head = &text[..pos];
+    let rest = &text[pos + sep_len..];
     let headers = head
         .lines()
         .filter_map(|line| line.split_once(':'))
@@ -178,9 +265,16 @@ fn parse_http(text: &str) -> Result<HttpResponse, BatchError> {
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| BatchError::MalformedPart(status_line.clone()))?;
     let after_status = text.split_once('\n').map_or("", |(_, rest)| rest);
-    let (headers, body) = match split_head(after_status) {
-        Some((headers, body)) => (headers, body),
-        None => (Vec::new(), after_status),
+    let (headers, body) = if let Some(body) = after_status
+        .strip_prefix("\r\n")
+        .or_else(|| after_status.strip_prefix('\n'))
+    {
+        (Vec::new(), body)
+    } else {
+        match split_head(after_status) {
+            Some((headers, body)) => (headers, body),
+            None => (Vec::new(), after_status),
+        }
     };
     Ok(HttpResponse {
         status,
@@ -282,5 +376,72 @@ mod tests {
             decode(&plan, &response(&twice)),
             Err(BatchError::Duplicate(0))
         );
+    }
+
+    #[test]
+    fn decode_checks_multipart_media_type_and_case_insensitive_boundary() {
+        let plan = BatchPlan::new(vec![get("/a")]).expect("valid");
+        let body = "--batch_x\r\nContent-ID: <response-item-0>\r\n\r\nHTTP/1.1 200 OK\r\n\r\n{\"id\":\"a\"}\r\n--batch_x--\r\n";
+
+        let non_multipart = HttpResponse {
+            status: 200,
+            headers: vec![(
+                "content-type".into(),
+                "application/json; boundary=batch_x".into(),
+            )],
+            body: body.as_bytes().to_vec(),
+        };
+        assert_eq!(decode(&plan, &non_multipart), Err(BatchError::NotMultipart));
+
+        let upper = HttpResponse {
+            status: 200,
+            headers: vec![(
+                "content-type".into(),
+                "MULTIPART/MIXED; BOUNDARY=\"batch_x\"".into(),
+            )],
+            body: body.as_bytes().to_vec(),
+        };
+        let parts = decode(&plan, &upper).expect("decodes case-insensitive multipart");
+        assert_eq!(parts[0].body, b"{\"id\":\"a\"}");
+    }
+
+    #[test]
+    fn decode_ignores_inline_boundary_text_and_picks_earliest_header_separator() {
+        let plan = BatchPlan::new(vec![get("/a")]).expect("valid");
+        let body = concat!(
+            "--batch_x\n",
+            "Content-Type: application/http\n",
+            "Content-ID: <response-item-0>\n\n",
+            "HTTP/1.1 200 OK\n",
+            "Content-Type: application/json\n\n",
+            "{\"snippet\":\"contains --batch_x inline and \\r\\n\\r\\n\",\r\n\r\n\"ok\":true}\n",
+            "--batch_x--\n"
+        );
+        let parts = decode(&plan, &response(body)).expect("decodes");
+        assert_eq!(parts[0].status, 200);
+        assert_eq!(
+            parts[0].body,
+            b"{\"snippet\":\"contains --batch_x inline and \\r\\n\\r\\n\",\r\n\r\n\"ok\":true}"
+        );
+    }
+
+    #[test]
+    fn encode_avoids_boundary_collision_with_inner_body() {
+        let req = HttpRequest {
+            method: Method::Post,
+            path: "/x".into(),
+            query: Vec::new(),
+            body: Some(format!("{{\"note\":\"--{BOUNDARY}\"}}").into_bytes()),
+        };
+        let plan = BatchPlan::new(vec![req]).expect("valid");
+        let encoded = encode(&plan);
+        assert_ne!(
+            encoded.content_type,
+            format!("multipart/mixed; boundary={BOUNDARY}")
+        );
+        assert!(encoded.content_type.contains(&format!("{BOUNDARY}_1")));
+        let body = String::from_utf8(encoded.body).expect("utf8");
+        assert!(body.starts_with(&format!("--{BOUNDARY}_1\r\n")));
+        assert!(body.ends_with(&format!("--{BOUNDARY}_1--\r\n")));
     }
 }

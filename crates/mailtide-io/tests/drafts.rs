@@ -981,7 +981,7 @@ fn draft_writes_are_refused_in_read_only_mode() {
 fn a_deferred_draft_write_sends_nothing() {
     block_on(async {
         let budget = Budget {
-            account_per_minute: 1,
+            account_per_minute: 0,
             ..Budget::GMAIL_DEFAULT
         };
         let (runner, setup) = runner_with(Access::ReadWrite, budget);
@@ -1980,6 +1980,121 @@ fn late_ends_of_an_attempt_a_retry_took_over_are_ignored() {
                 entry("saved:local", &draft.id, &draft.message),
                 entry("sent", &draft.id, &sent.message_id),
             ]
+        );
+    });
+}
+
+#[test]
+fn read_draft_falls_back_to_gmail_when_stale_or_blob_missing() {
+    use mailtide_io::blobs::BlobStore as _;
+    block_on(async {
+        let (runner, setup) = runner();
+        synced(&runner).await;
+        let draft = create(&runner, 1, "first").await;
+        sync(&runner).await;
+        setup.clock.advance(DRAFT_SETTLE);
+        sync(&runner).await;
+
+        // First read comes from the imported blob (no drafts.get).
+        let before = requests(&setup).len();
+        let cached = runner
+            .read_draft(&account(), &draft.id, false, BUDGET)
+            .await
+            .expect("from blob");
+        assert_eq!(requests(&setup).len(), before, "served from blob");
+        assert!(String::from_utf8_lossy(&cached.raw).contains("first"));
+
+        // Mark row stale: read_draft(fresh=false) must fall back to Gmail.
+        runner
+            .store()
+            .record_draft(
+                &account(),
+                &DraftWrite::Stale {
+                    draft: draft.id.clone(),
+                    refresh_at: setup.clock.now().plus(Duration::from_secs(60)),
+                },
+                setup.clock.now(),
+            )
+            .await
+            .expect("mark stale");
+        let stale_read = runner
+            .read_draft(&account(), &draft.id, false, BUDGET)
+            .await
+            .expect("fallback from stale");
+        assert!(
+            requests(&setup).len() > before,
+            "stale row must fetch from Gmail"
+        );
+        assert_eq!(stale_read.draft.id, draft.id);
+
+        // Return row to Saved, then delete its blob: read_draft must fall back to Gmail.
+        runner
+            .store()
+            .record_draft(
+                &account(),
+                &DraftWrite::Saved {
+                    draft: draft.clone(),
+                    tracking_id: token(1),
+                    created: false,
+                },
+                setup.clock.now(),
+            )
+            .await
+            .expect("restore saved");
+        runner
+            .blobs()
+            .delete(&mailtide_io::blobs::blob_key(&account(), &draft.message))
+            .await
+            .expect("delete blob");
+        let before_missing = requests(&setup).len();
+        let missing_blob_read = runner
+            .read_draft(&account(), &draft.id, false, BUDGET)
+            .await
+            .expect("fallback on missing blob");
+        assert!(
+            requests(&setup).len() > before_missing,
+            "missing blob must fall back to Gmail"
+        );
+        assert_eq!(missing_blob_read.draft.id, draft.id);
+    });
+}
+
+#[test]
+fn draft_mutations_refuse_untracked_account_before_calling_gmail() {
+    block_on(async {
+        let (runner, setup) = runner();
+        let unknown = mailtide::ids::AccountId::parse("untracked@example.com").expect("account");
+        let expected_err = DraftError::Run(mailtide_io::runner::RunError::Store(
+            mailtide_store::StoreError::NotTracked,
+        ));
+        assert_eq!(
+            runner
+                .create_draft(&unknown, raw(&token(1), "a"), None, BUDGET)
+                .await,
+            Err(expected_err.clone())
+        );
+        assert_eq!(
+            runner
+                .update_draft(
+                    &unknown,
+                    &draft_id("r-1"),
+                    raw(&token(1), "b"),
+                    Some(thread_id("t-1")),
+                    None,
+                    BUDGET,
+                )
+                .await,
+            Err(expected_err.clone())
+        );
+        assert_eq!(
+            runner
+                .delete_draft(&unknown, &draft_id("r-1"), BUDGET)
+                .await,
+            Err(expected_err)
+        );
+        assert!(
+            requests(&setup).is_empty(),
+            "no Gmail calls for untracked account"
         );
     });
 }

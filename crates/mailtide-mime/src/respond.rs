@@ -319,7 +319,7 @@ fn forward_part(leaf: Leaf<'_>) -> Result<ForwardPart, MimeError> {
     let unreadable = || MimeError(format!("unreadable original part {}", leaf.part.id()));
     let part = leaf.reference.ok_or_else(unreadable)?;
     let (bytes, problems) = leaf.part.decoded_checked();
-    if bytes.is_empty() || !problems.is_empty() {
+    if !problems.is_empty() {
         return Err(unreadable());
     }
     let content_type_parameters = leaf

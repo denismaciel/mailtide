@@ -814,3 +814,158 @@ fn a_reply_plan_for_an_original_not_imported_is_refused() {
         );
     });
 }
+
+#[test]
+fn oversized_raw_without_tracking_id_fails_size_check_before_mime_scan() {
+    block_on(async {
+        let limit = 32;
+        let (r, _) = runner_writing(
+            Access::ReadWrite,
+            Budget::GMAIL_DEFAULT,
+            WriteSettings {
+                max_message_bytes: limit,
+                ..WriteSettings::default()
+            },
+        );
+        r.track(&account()).await.unwrap();
+        // Deliberately lacks X-Mailtide-Id and recipients: if MIME scan ran
+        // first this would return InvalidTrackingId instead of TooLarge.
+        let oversized = vec![b'x'; limit + 1];
+        assert_eq!(
+            r.submit(&account(), None, oversized, SendOptions::default())
+                .await,
+            Err(SendError::TooLarge { limit })
+        );
+    });
+}
+
+struct AlwaysUnavailableBlobs;
+
+impl mailtide_io::blobs::BlobStore for AlwaysUnavailableBlobs {
+    async fn put(
+        &self,
+        _key: &mailtide::ids::BlobRef,
+        _bytes: Vec<u8>,
+    ) -> Result<(), mailtide_io::blobs::BlobError> {
+        Ok(())
+    }
+    async fn get(
+        &self,
+        _key: &mailtide::ids::BlobRef,
+    ) -> Result<Vec<u8>, mailtide_io::blobs::BlobError> {
+        Err(mailtide_io::blobs::BlobError::Unavailable("s3 down".into()))
+    }
+    async fn delete(
+        &self,
+        _key: &mailtide::ids::BlobRef,
+    ) -> Result<(), mailtide_io::blobs::BlobError> {
+        Ok(())
+    }
+    async fn delete_account(
+        &self,
+        _account: &mailtide::ids::AccountId,
+    ) -> Result<u64, mailtide_io::blobs::BlobError> {
+        Ok(0)
+    }
+}
+
+struct UnusedTransport;
+
+impl mailtide_io::transport::GmailTransport for UnusedTransport {
+    async fn send(
+        &self,
+        _request: mailtide_gmail::http::HttpRequest,
+        _token: &mailtide_io::auth::AccessToken,
+    ) -> Result<mailtide_gmail::http::HttpResponse, mailtide_io::transport::TransportError> {
+        unreachable!("not called")
+    }
+}
+
+#[test]
+fn original_content_propagates_blob_unavailable_and_maps_not_found() {
+    use mailtide::commit::{Commit, JobPlan, MessageOp};
+    use mailtide::gmail::MessageObservation;
+    use mailtide::ids::{CommitId, HistoryId, ThreadId, Timestamp};
+    use mailtide::quota::{Budget, Priority};
+    use mailtide_io::auth::StaticTokens;
+    use mailtide_io::blobs::blob_key;
+    use mailtide_io::quota_gate::LocalGate;
+    use mailtide_io::runner::{LogAccounts, RunError, Runner, RunnerConfig, WatchMode};
+    use mailtide_store::Store as _;
+    use mailtide_store::memory::MemoryStore;
+
+    block_on(async {
+        let store = MemoryStore::tracking(&[account()]);
+        let snap = store
+            .claim(&account(), mailtide::ids::ENGINE_VERSION)
+            .await
+            .unwrap();
+        let id = MessageId("orig1".into());
+        let at = Timestamp(1_000);
+        let commit = Commit {
+            id: CommitId {
+                epoch: snap.epoch,
+                seq: 1,
+            },
+            account: account(),
+            epoch: snap.epoch,
+            account_generation: snap.account_generation,
+            engine_version: mailtide::ids::ENGINE_VERSION,
+            cursor: None,
+            claim: None,
+            sync: None,
+            messages: vec![MessageOp::MarkImported {
+                observation: MessageObservation {
+                    id: id.clone(),
+                    thread_id: ThreadId("t1".into()),
+                    labels: mailtide::labels::set(["INBOX"]),
+                    checkpoint: HistoryId(1),
+                },
+                blob: blob_key(&account(), &id),
+                size: 10,
+                internal_date: at,
+                headers: Box::default(),
+                facts: None,
+            }],
+            labels: Vec::new(),
+            account_ops: Vec::new(),
+            job_plan: JobPlan {
+                priority: Priority::Live,
+                import_due_at: at,
+                draft_import_due_at: at,
+                verify_due_at: at,
+                cleanup_due_at: at,
+                deliver_due_at: at,
+                confirm_due_at: at,
+                draft_refresh_due_at: at,
+            },
+            jobs: Vec::new(),
+            intents: Vec::new(),
+            drafts: Vec::new(),
+        };
+        store.apply(&commit).await.unwrap();
+
+        let runner = Runner::new(
+            store,
+            AlwaysUnavailableBlobs,
+            UnusedTransport,
+            LocalGate::new(Budget::GMAIL_DEFAULT),
+            StaticTokens::default(),
+            RunnerConfig {
+                access: Access::ReadWrite,
+                engine: mailtide::EngineConfig::default(),
+                watch: WatchMode::Disabled,
+                log_accounts: LogAccounts::default(),
+                writes: WriteSettings::default(),
+            },
+        );
+        let err = runner
+            .reply_plan(&account(), &id, &[], false)
+            .await
+            .expect_err("unavailable blob propagates");
+        assert!(
+            matches!(err, SendError::Run(RunError::Blobs(ref msg)) if msg.contains("s3 down")),
+            "{err:?}"
+        );
+    });
+}

@@ -13,24 +13,12 @@ use mailtide::labels::{self, LabelSet};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::decode::{BASE64URL, DecodeError};
+use crate::decode::{self, BASE64URL, DecodeError};
 use crate::http::{HttpRequest, Method, encode};
-use crate::request::PAGE_SIZE;
+use crate::request::{PAGE_SIZE, USER};
 
-const DRAFTS: &str = "/gmail/v1/users/me/drafts";
-
-fn request(
-    method: Method,
-    path: String,
-    query: Vec<(String, String)>,
-    body: Option<serde_json::Value>,
-) -> HttpRequest {
-    HttpRequest {
-        method,
-        path,
-        query,
-        body: body.map(|body| body.to_string().into_bytes()),
-    }
+fn drafts_path() -> String {
+    format!("{USER}/drafts")
 }
 
 fn message(raw: &Rfc822, thread_id: Option<&ThreadId>) -> serde_json::Value {
@@ -44,11 +32,10 @@ fn message(raw: &Rfc822, thread_id: Option<&ThreadId>) -> serde_json::Value {
 /// `drafts.create`: `POST /drafts` with `{message: {raw, threadId?}}`.
 #[must_use]
 pub fn create(raw: &Rfc822, thread_id: Option<&ThreadId>) -> HttpRequest {
-    request(
+    HttpRequest::json(
         Method::Post,
-        DRAFTS.to_owned(),
-        Vec::new(),
-        Some(json!({ "message": message(raw, thread_id) })),
+        drafts_path(),
+        &json!({ "message": message(raw, thread_id) }),
     )
 }
 
@@ -56,11 +43,10 @@ pub fn create(raw: &Rfc822, thread_id: Option<&ThreadId>) -> HttpRequest {
 /// thread id is always sent.
 #[must_use]
 pub fn update(id: &DraftId, raw: &Rfc822, thread_id: &ThreadId) -> HttpRequest {
-    request(
+    HttpRequest::json(
         Method::Put,
-        format!("{DRAFTS}/{}", encode(&id.0)),
-        Vec::new(),
-        Some(json!({ "id": id.0, "message": message(raw, Some(thread_id)) })),
+        format!("{USER}/drafts/{}", encode(&id.0)),
+        &json!({ "id": id.0, "message": message(raw, Some(thread_id)) }),
     )
 }
 
@@ -68,11 +54,10 @@ pub fn update(id: &DraftId, raw: &Rfc822, thread_id: &ThreadId) -> HttpRequest {
 /// stored draft is sent as it was last saved.
 #[must_use]
 pub fn send(id: &DraftId) -> HttpRequest {
-    request(
+    HttpRequest::json(
         Method::Post,
-        format!("{DRAFTS}/send"),
-        Vec::new(),
-        Some(json!({ "id": id.0 })),
+        format!("{USER}/drafts/send"),
+        &json!({ "id": id.0 }),
     )
 }
 
@@ -83,11 +68,9 @@ pub fn get(id: &DraftId, format: DraftFormat) -> HttpRequest {
         DraftFormat::Minimal => "minimal",
         DraftFormat::Raw => "raw",
     };
-    request(
-        Method::Get,
-        format!("{DRAFTS}/{}", encode(&id.0)),
+    HttpRequest::get(
+        format!("{USER}/drafts/{}", encode(&id.0)),
         vec![("format".to_owned(), format.to_owned())],
-        None,
     )
 }
 
@@ -103,18 +86,13 @@ pub fn list(page_token: Option<&PageToken>) -> HttpRequest {
     if let Some(token) = page_token {
         query.push(("pageToken".to_owned(), token.0.clone()));
     }
-    request(Method::Get, DRAFTS.to_owned(), query, None)
+    HttpRequest::get(drafts_path(), query)
 }
 
 /// `drafts.delete`: permanent; Gmail answers 204.
 #[must_use]
 pub fn delete(id: &DraftId) -> HttpRequest {
-    request(
-        Method::Delete,
-        format!("{DRAFTS}/{}", encode(&id.0)),
-        Vec::new(),
-        None,
-    )
+    HttpRequest::delete(format!("{USER}/drafts/{}", encode(&id.0)))
 }
 
 // ------------------------------------------------------------ answers
@@ -142,10 +120,6 @@ struct WireDraftList {
     next_page_token: Option<String>,
 }
 
-fn json<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, DecodeError> {
-    serde_json::from_slice(body).map_err(|e| DecodeError::InvalidJson(e.to_string()))
-}
-
 /// A field that must be present and not empty: an empty id would become a
 /// row no call can address.
 fn required(value: Option<String>, field: &'static str) -> Result<String, DecodeError> {
@@ -167,7 +141,7 @@ fn listed(draft: WireDraft) -> Result<(ListedDraft, WireMessage), DecodeError> {
 
 /// `drafts.list`. Every entry must name its draft, message and thread.
 pub fn list_page(body: &[u8]) -> Result<DraftPage, DecodeError> {
-    let wire: WireDraftList = json(body)?;
+    let wire: WireDraftList = decode::json(body)?;
     Ok(DraftPage {
         drafts: wire
             .drafts
@@ -181,7 +155,7 @@ pub fn list_page(body: &[u8]) -> Result<DraftPage, DecodeError> {
 /// `drafts.get`. `None` when the message Gmail returned carries labels but
 /// not `DRAFT`: whatever it is, it is not an editable draft.
 pub fn fetched(body: &[u8]) -> Result<Option<FetchedDraft>, DecodeError> {
-    let wire: WireDraft = json(body)?;
+    let wire: WireDraft = decode::json(body)?;
     let (draft, message) = listed(wire)?;
     let labels: LabelSet = message
         .label_ids
@@ -208,7 +182,7 @@ pub fn fetched(body: &[u8]) -> Result<Option<FetchedDraft>, DecodeError> {
 /// `drafts.create` and `drafts.update`: the draft id is required; the new
 /// message's ids are taken when present.
 pub fn written(body: &[u8]) -> Result<WrittenDraft, DecodeError> {
-    let wire: WireDraft = json(body)?;
+    let wire: WireDraft = decode::json(body)?;
     let id = DraftId(required(wire.id, "id")?);
     let (message, thread_id) = match wire.message {
         Some(message) => (
@@ -226,11 +200,7 @@ pub fn written(body: &[u8]) -> Result<WrittenDraft, DecodeError> {
 
 /// `drafts.send`: the sent message (a new id) and its thread.
 pub fn sent(body: &[u8]) -> Result<(MessageId, ThreadId), DecodeError> {
-    let wire: WireMessage = json(body)?;
-    Ok((
-        MessageId(required(wire.id, "id")?),
-        ThreadId(required(wire.thread_id, "threadId")?),
-    ))
+    decode::message_receipt(body)
 }
 
 #[cfg(test)]

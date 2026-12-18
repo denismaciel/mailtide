@@ -19,12 +19,155 @@ enum State {
     Identity,
     /// Base64: the decoder keeps the symbols of an incomplete quantum.
     Base64(base64::Decoder),
-    /// Quoted-printable: input after the last point where decoding can be
-    /// split without changing the output waits for more.
-    QuotedPrintable(Vec<u8>),
+    /// Quoted-printable: single-pass streaming decoder matching
+    /// `encodify::qp::BODY` for valid strict bodies.
+    QuotedPrintable(QpDecoder),
     /// A body malformed for its encoding: kept whole and decoded at the end,
     /// best effort, exactly as the parser decodes it.
     Whole(Encoding, Vec<u8>),
+}
+
+#[derive(Debug, Default)]
+struct QpDecoder {
+    mode: QpMode,
+    /// Run-length encoded trailing spaces/tabs before a line break or
+    /// non-blank byte; dropped at `\n` or EOF, flushed before anything else.
+    blanks: Vec<(u8, usize)>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum QpMode {
+    #[default]
+    Normal,
+    Cr,
+    Eq,
+    EqHex(u8),
+    SoftBreakBlanks,
+    SoftBreakCr,
+}
+
+impl QpDecoder {
+    fn push_blank(&mut self, byte: u8) {
+        if let Some((last, count)) = self.blanks.last_mut()
+            && *last == byte
+        {
+            *count += 1;
+        } else {
+            self.blanks.push((byte, 1));
+        }
+    }
+
+    fn flush_blanks(&mut self, out: &mut Vec<u8>) {
+        for (byte, count) in self.blanks.drain(..) {
+            out.extend(std::iter::repeat_n(byte, count));
+        }
+    }
+
+    fn feed(&mut self, encoded: &[u8], out: &mut Vec<u8>) {
+        let mut i = 0;
+        while i < encoded.len() {
+            if matches!(self.mode, QpMode::Normal) {
+                let start = i;
+                while i < encoded.len()
+                    && !matches!(encoded[i], b'=' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    i += 1;
+                }
+                if i > start {
+                    self.flush_blanks(out);
+                    out.extend_from_slice(&encoded[start..i]);
+                    continue;
+                }
+            }
+            let byte = encoded[i];
+            i += 1;
+            match self.mode {
+                QpMode::Normal => match byte {
+                    b' ' | b'\t' => self.push_blank(byte),
+                    b'\r' => self.mode = QpMode::Cr,
+                    b'\n' => {
+                        self.blanks.clear();
+                        out.push(b'\n');
+                    }
+                    b'=' => {
+                        self.flush_blanks(out);
+                        self.mode = QpMode::Eq;
+                    }
+                    other => {
+                        self.flush_blanks(out);
+                        out.push(other);
+                    }
+                },
+                QpMode::Cr => match byte {
+                    b'\n' => {
+                        self.blanks.clear();
+                        out.extend_from_slice(b"\r\n");
+                        self.mode = QpMode::Normal;
+                    }
+                    b'\r' => {}
+                    b' ' | b'\t' => {
+                        self.push_blank(byte);
+                        self.mode = QpMode::Normal;
+                    }
+                    b'=' => {
+                        self.flush_blanks(out);
+                        self.mode = QpMode::Eq;
+                    }
+                    other => {
+                        self.flush_blanks(out);
+                        out.push(other);
+                        self.mode = QpMode::Normal;
+                    }
+                },
+                QpMode::Eq => match byte {
+                    b' ' | b'\t' => self.mode = QpMode::SoftBreakBlanks,
+                    b'\r' => self.mode = QpMode::SoftBreakCr,
+                    b'\n' => self.mode = QpMode::Normal,
+                    h if hex_val(h).is_some() => self.mode = QpMode::EqHex(h),
+                    other => {
+                        out.push(b'=');
+                        out.push(other);
+                        self.mode = QpMode::Normal;
+                    }
+                },
+                QpMode::EqHex(high) => {
+                    if let (Some(h), Some(l)) = (hex_val(high), hex_val(byte)) {
+                        out.push((h << 4) | l);
+                        self.mode = QpMode::Normal;
+                    } else {
+                        out.push(b'=');
+                        out.push(high);
+                        self.mode = QpMode::Normal;
+                        i -= 1;
+                    }
+                }
+                QpMode::SoftBreakBlanks => match byte {
+                    b' ' | b'\t' => {}
+                    b'\r' => self.mode = QpMode::SoftBreakCr,
+                    b'\n' => self.mode = QpMode::Normal,
+                    _ => {
+                        self.mode = QpMode::Normal;
+                        i -= 1;
+                    }
+                },
+                QpMode::SoftBreakCr => {
+                    self.mode = QpMode::Normal;
+                    if byte != b'\n' {
+                        i -= 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
 }
 
 impl PartDecoder {
@@ -40,7 +183,9 @@ impl PartDecoder {
             (true, _) => State::Whole(encoding, Vec::new()),
             (false, TransferEncoding::Identity) => State::Identity,
             (false, TransferEncoding::Base64) => State::Base64(base64::MIME.decoder()),
-            (false, TransferEncoding::QuotedPrintable) => State::QuotedPrintable(Vec::new()),
+            (false, TransferEncoding::QuotedPrintable) => {
+                State::QuotedPrintable(QpDecoder::default())
+            }
         };
         Self { state }
     }
@@ -72,15 +217,7 @@ impl PartDecoder {
                     }
                 }
             }
-            State::QuotedPrintable(pending) => {
-                pending.extend_from_slice(encoded);
-                let split = qp_split(pending);
-                if split > 0 {
-                    Encoding::QuotedPrintable
-                        .decode_append(pending.get(..split).unwrap_or_default(), out);
-                    pending.drain(..split);
-                }
-            }
+            State::QuotedPrintable(decoder) => decoder.feed(encoded, out),
             State::Whole(_, pending) => pending.extend_from_slice(encoded),
         }
     }
@@ -88,32 +225,13 @@ impl PartDecoder {
     /// The body ended: append the rest of its decoding to `out`.
     pub fn finish(self, out: &mut Vec<u8>) {
         match self.state {
-            State::Identity => {}
+            // Trailing blanks, bare CR, and `=<blanks>` at EOF are discarded
+            // by `encodify::qp::BODY` for valid strict quoted-printable bodies.
+            State::Identity | State::QuotedPrintable(_) => {}
             State::Base64(decoder) => decoder.finish(out),
-            State::QuotedPrintable(pending) => {
-                Encoding::QuotedPrintable.decode_append(&pending, out);
-            }
             State::Whole(encoding, pending) => encoding.decode_append(&pending, out),
         }
     }
-}
-
-/// The longest prefix of `pending` that quoted-printable decodes the same
-/// way alone as followed by anything: it ends after a line feed, or after a
-/// byte that ends no escape, soft break or trailing white space (neither
-/// `=`, a blank nor a carriage return, and not the byte right after `=`).
-fn qp_split(pending: &[u8]) -> usize {
-    (1..=pending.len())
-        .rev()
-        .find(|&end| {
-            let last = pending.get(end - 1).copied().unwrap_or(b'=');
-            if last == b'\n' {
-                return true;
-            }
-            let escape_open = end >= 2 && pending.get(end - 2) == Some(&b'=');
-            !matches!(last, b'=' | b' ' | b'\t' | b'\r') && !escape_open
-        })
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -265,5 +383,44 @@ mod tests {
         let body = b"caf=E9 =ZZ";
         let part = reference(TransferEncoding::QuotedPrintable, true, body);
         assert_eq!(chunked(&part, &[b"caf=", b"E9 =Z", b"Z"]), b"caf\xe9 =ZZ");
+    }
+
+    #[test]
+    fn qp_streaming_handles_long_blank_runs_in_linear_time_and_bounded_memory() {
+        let mut body = vec![b' '; 200_000];
+        body.push(b'x');
+        let part = reference(TransferEncoding::QuotedPrintable, false, &body);
+        let mut decoder = PartDecoder::new(&part);
+        let mut out = Vec::new();
+        for chunk in body.chunks(100) {
+            decoder.feed(chunk, &mut out);
+        }
+        decoder.finish(&mut out);
+        assert_eq!(out, body);
+
+        // Long run of spaces ending at newline or EOF is stripped cleanly.
+        let mut eof_spaces = vec![b' '; 200_000];
+        eof_spaces.push(b'\n');
+        let part = reference(TransferEncoding::QuotedPrintable, false, &eof_spaces);
+        let mut decoder = PartDecoder::new(&part);
+        let mut out = Vec::new();
+        for chunk in eof_spaces.chunks(100) {
+            decoder.feed(chunk, &mut out);
+        }
+        decoder.finish(&mut out);
+        assert_eq!(out, b"\n");
+
+        // Soft line break with a long run of spaces after `=`.
+        let mut soft = vec![b'a', b'='];
+        soft.resize(soft.len() + 200_000, b' ');
+        soft.extend_from_slice(b"\r\nb");
+        let part = reference(TransferEncoding::QuotedPrintable, false, &soft);
+        let mut decoder = PartDecoder::new(&part);
+        let mut out = Vec::new();
+        for chunk in soft.chunks(100) {
+            decoder.feed(chunk, &mut out);
+        }
+        decoder.finish(&mut out);
+        assert_eq!(out, b"ab");
     }
 }

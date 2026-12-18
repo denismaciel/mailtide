@@ -39,11 +39,12 @@ cargo deny check
 | `crates/mailtide` | Pure Rust sans-IO engine (no I/O, no PyO3) |
 | `crates/mailtide-py` | PyO3 bindings built as `mailtide._core` |
 | `crates/mailtide-sim` | Deterministic Gmail simulator for testing ([SPEC.md](../SPEC.md) §12) |
+| `crates/mailtide-fake` | Stateful multi-account fake Gmail HTTP server (SQLite persistence, `/_control` API, fault injection, push wakeups, `/_ui` inspector) |
 | `crates/mailtide-gmail` | Pure Gmail wire layer |
 | `crates/mailtide-store` | `Store` trait; memory, SQLite, and Postgres stores; conformance suite |
 | `crates/mailtide-io` | Async driver: HTTP, quota gate, blobs, runner |
 | `crates/mailtide-mime` | MIME facts, part ranges, chunked decoding, and message composition |
-| `python/mailtide` | Thin Python shell: async coroutine wrapper, config, re-exports, `.pyi` stubs |
+| `python/mailtide` | Thin Python shell: async coroutine wrapper, config, re-exports, `.pyi` stubs, `mailtide.fake` (`mailtide-fake` CLI), and `mailtide.testing` (`FakeGmail`, `ManualClock`) |
 | `scripts/zero_tests.py` | Tracks Mail-0/Zero sync tests ported by name |
 
 See [ARCHITECTURE.md](../ARCHITECTURE.md) for crate boundaries and data flow. Module layout follows Zero's mailbox sync (Mail-0/Zero, MIT); each module's doc comment names its Zero counterpart and SPEC section.

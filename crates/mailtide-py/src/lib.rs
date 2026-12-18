@@ -10,6 +10,76 @@ use pyo3::prelude::*;
 mod logbridge;
 mod settings;
 
+/// Fast `SplitMix64` PRNG seeded from OS entropy for reservoir sampling.
+struct ReservoirRng(u64);
+
+impl ReservoirRng {
+    fn from_seed(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn from_os() -> Result<Self, getrandom::Error> {
+        let mut seed = [0u8; 8];
+        getrandom::fill(&mut seed)?;
+        Ok(Self::from_seed(u64::from_le_bytes(seed)))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform integer in `0..upper` (requires `upper > 0`).
+    fn gen_range(&mut self, upper: u64) -> u64 {
+        debug_assert!(upper > 0);
+        let threshold = upper.wrapping_neg() % upper;
+        loop {
+            let value = self.next_u64();
+            if value >= threshold {
+                return value % upper;
+            }
+        }
+    }
+}
+
+/// Algorithm R reservoir push: retains at most `size` items uniformly across
+/// an arbitrarily long stream.
+fn reservoir_push<T>(
+    reservoir: &mut Vec<T>,
+    size: usize,
+    seen: &mut u64,
+    item: T,
+    rng: &mut ReservoirRng,
+) {
+    if size == 0 {
+        return;
+    }
+    *seen += 1;
+    if reservoir.len() < size {
+        reservoir.push(item);
+    } else {
+        let slot = rng.gen_range(*seen);
+        if let Ok(index) = usize::try_from(slot)
+            && index < size
+        {
+            reservoir[index] = item;
+        }
+    }
+}
+
+fn reservoir_shuffle<T>(reservoir: &mut [T], rng: &mut ReservoirRng) {
+    for i in (1..reservoir.len()).rev() {
+        if let Ok(upper) = u64::try_from(i + 1)
+            && let Ok(j) = usize::try_from(rng.gen_range(upper))
+        {
+            reservoir.swap(i, j);
+        }
+    }
+}
+
 // Safe without the GIL: every class is frozen (immutable after creation, and
 // Sync, which PyO3 checks), Rust state shared across threads is behind
 // Mutexes or a connection pool, and calls release the GIL/attachment while
@@ -1531,45 +1601,74 @@ mod _core {
         part: String,
     }
 
+    struct StreamState {
+        stream: Option<mailtide_io::parts::PartStream>,
+        closed: bool,
+    }
+
+    enum TakeResult {
+        Stream(mailtide_io::parts::PartStream),
+        Closed,
+        InProgress,
+    }
+
     /// Where a Python `PartStream` keeps its Rust stream. The stream is
     /// taken out for each read, so no lock is held across an await, and
     /// `close` never waits: it marks the slot closed and drops the stream if
     /// it is there; a read in flight drops it when it returns.
     struct StreamSlot {
-        stream: std::sync::Mutex<Option<mailtide_io::parts::PartStream>>,
-        closed: std::sync::atomic::AtomicBool,
+        state: std::sync::Mutex<StreamState>,
     }
 
     impl StreamSlot {
         fn new(stream: mailtide_io::parts::PartStream) -> Self {
             Self {
-                stream: std::sync::Mutex::new(Some(stream)),
-                closed: std::sync::atomic::AtomicBool::new(false),
+                state: std::sync::Mutex::new(StreamState {
+                    stream: Some(stream),
+                    closed: false,
+                }),
             }
         }
 
         fn is_closed(&self) -> bool {
-            self.closed.load(std::sync::atomic::Ordering::SeqCst)
+            match self.state.lock() {
+                Ok(state) => state.closed,
+                Err(_) => true,
+            }
         }
 
         /// Mark it closed and drop the stream, if no read holds it.
         fn close(&self) {
-            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-            drop(self.take());
+            let taken = self.state.lock().ok().and_then(|mut state| {
+                state.closed = true;
+                state.stream.take()
+            });
+            drop(taken);
         }
 
-        fn take(&self) -> Option<mailtide_io::parts::PartStream> {
-            self.stream.lock().ok().and_then(|mut stream| stream.take())
+        fn take(&self) -> TakeResult {
+            let Ok(mut state) = self.state.lock() else {
+                return TakeResult::Closed;
+            };
+            if state.closed {
+                return TakeResult::Closed;
+            }
+            match state.stream.take() {
+                Some(stream) => TakeResult::Stream(stream),
+                None => TakeResult::InProgress,
+            }
         }
 
         /// Give the stream back after a read, unless it was closed meanwhile.
         fn give_back(&self, stream: mailtide_io::parts::PartStream) {
-            if self.is_closed() {
-                return;
-            }
-            if let Ok(mut slot) = self.stream.lock() {
-                *slot = Some(stream);
-            }
+            let discarded = match self.state.lock() {
+                Ok(mut state) if !state.closed => {
+                    state.stream = Some(stream);
+                    None
+                }
+                _ => Some(stream),
+            };
+            drop(discarded);
         }
     }
 
@@ -1591,13 +1690,14 @@ mod _core {
     /// The next chunk of the stream in `slot`; `None` at its end or once it
     /// is closed. The read is dropped at the end and on an error.
     async fn next_chunk(slot: Arc<StreamSlot>) -> PyResult<Option<Py<PyBytes>>> {
-        if slot.is_closed() {
-            return Ok(None);
-        }
-        let Some(stream) = slot.take() else {
-            return Err(MailtideError::new_err(
-                "another read of this part stream is in progress",
-            ));
+        let stream = match slot.take() {
+            TakeResult::Stream(stream) => stream,
+            TakeResult::Closed => return Ok(None),
+            TakeResult::InProgress => {
+                return Err(MailtideError::new_err(
+                    "another read of this part stream is in progress",
+                ));
+            }
         };
         let mut reading = Reading {
             slot,
@@ -2246,9 +2346,12 @@ mod _core {
             let awaitable = Python::attach(|py| {
                 let value = called.bind(py);
                 if value.hasattr("__await__").unwrap_or(false) {
-                    pyo3_async_runtimes::tokio::into_future(value.clone())
-                        .map(Some)
-                        .map_err(|_| transient("async token sources need the async Runner"))
+                    if let Ok(future) = pyo3_async_runtimes::tokio::into_future(value.clone()) {
+                        Ok(Some(future))
+                    } else {
+                        let _ = value.call_method0("close");
+                        Err(transient("async token sources need the async Runner"))
+                    }
                 } else {
                     Ok(None)
                 }
@@ -2466,12 +2569,23 @@ mod _core {
         let inner = match clock {
             None => inner,
             Some(clock) => inner.with_clock(mailtide_io::Clock::from_fn(move || {
-                Python::attach(|py| {
+                let result = Python::attach(|py| {
                     clock
                         .call0(py)
                         .and_then(|v| v.extract::<i64>(py))
-                        .map_or_else(|_| mailtide_io::now(), Timestamp)
-                })
+                        .map_err(|err| err.get_type(py).to_string())
+                });
+                match result {
+                    Ok(ms) => Timestamp(ms),
+                    Err(error_type) => {
+                        tracing::warn!(
+                            target: "mailtide::py",
+                            error_type = %error_type,
+                            "clock callback failed; falling back to system clock"
+                        );
+                        mailtide_io::now()
+                    }
+                }
             })),
         };
         Ok(Arc::new(Shared { inner, dispatch }))
@@ -3417,12 +3531,48 @@ mod _core {
                 .collect())
         }
 
+        async fn sample_message_ids(
+            &self,
+            account: &AccountId,
+            size: usize,
+        ) -> PyResult<Vec<MessageId>> {
+            if size == 0 {
+                return Ok(Vec::new());
+            }
+            let mut rng = crate::ReservoirRng::from_os().map_err(|e| error("random source", e))?;
+            let mut reservoir = Vec::with_capacity(size.min(1000));
+            let mut seen = 0u64;
+            let mut after: Option<MessageId> = None;
+            loop {
+                let page = self
+                    .inner
+                    .store()
+                    .message_ids(account, after.as_ref(), 1000)
+                    .await
+                    .map_err(store_error)?;
+                let Some(last) = page.last().cloned() else {
+                    break;
+                };
+                for id in page {
+                    crate::reservoir_push(&mut reservoir, size, &mut seen, id, &mut rng);
+                }
+                after = Some(last);
+            }
+            crate::reservoir_shuffle(&mut reservoir, &mut rng);
+            Ok(reservoir)
+        }
+
         async fn drift(
             self: Arc<Self>,
             account: AccountId,
-            ids: Vec<MessageId>,
+            ids: Option<Vec<MessageId>>,
+            sample: usize,
             budget: Duration,
         ) -> PyResult<Vec<DriftResult>> {
+            let ids = match ids {
+                Some(ids) => ids,
+                None => self.sample_message_ids(&account, sample).await?,
+            };
             let checked = self
                 .inner
                 .drift(&account, &ids, budget)
@@ -4298,20 +4448,24 @@ mod _core {
             future(py, &self.shared, self.shared.clone().accounts())
         }
 
-        #[pyo3(signature = (account, message_ids, budget_s=120.0))]
+        #[pyo3(signature = (account, message_ids=None, sample=50, budget_s=120.0))]
         fn drift<'py>(
             &self,
             py: Python<'py>,
             account: &str,
-            message_ids: Vec<String>,
+            message_ids: Option<Vec<String>>,
+            sample: i64,
             budget_s: f64,
         ) -> PyResult<Bound<'py, PyAny>> {
-            let ids = message_ids.into_iter().map(MessageId).collect();
+            let ids = message_ids.map(|ids| ids.into_iter().map(MessageId).collect());
+            let sample = usize::try_from(sample.max(0)).unwrap_or(usize::MAX);
             let budget = seconds(budget_s, "budget_s")?;
             future(
                 py,
                 &self.shared,
-                self.shared.clone().drift(account_id(account)?, ids, budget),
+                self.shared
+                    .clone()
+                    .drift(account_id(account)?, ids, sample, budget),
             )
         }
 
@@ -5165,22 +5319,26 @@ mod _core {
             block(py, &self.shared, self.shared.clone().accounts())
         }
 
-        /// Compare the mirror with Gmail for `message_ids`; see
-        /// `mailtide.Runner.drift`.
-        #[pyo3(signature = (account, message_ids, budget_s=120.0))]
+        /// Compare the mirror with Gmail for `message_ids` or a random `sample`
+        /// of mirrored messages; see `mailtide.Runner.drift`.
+        #[pyo3(signature = (account, message_ids=None, sample=50, budget_s=120.0))]
         fn drift(
             &self,
             py: Python<'_>,
             account: &str,
-            message_ids: Vec<String>,
+            message_ids: Option<Vec<String>>,
+            sample: i64,
             budget_s: f64,
         ) -> PyResult<Vec<DriftResult>> {
-            let ids = message_ids.into_iter().map(MessageId).collect();
+            let ids = message_ids.map(|ids| ids.into_iter().map(MessageId).collect());
+            let sample = usize::try_from(sample.max(0)).unwrap_or(usize::MAX);
             let budget = seconds(budget_s, "budget_s")?;
             block(
                 py,
                 &self.shared,
-                self.shared.clone().drift(account_id(account)?, ids, budget),
+                self.shared
+                    .clone()
+                    .drift(account_id(account)?, ids, sample, budget),
             )
         }
 
@@ -6269,5 +6427,39 @@ mod _core {
         ) {
             self.close(py);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reservoir_sampling_bounds_memory_and_covers_stream() {
+        let mut rng = ReservoirRng::from_seed(42);
+        let mut empty: Vec<u32> = Vec::new();
+        let mut seen = 0u64;
+        for i in 0..100 {
+            reservoir_push(&mut empty, 0, &mut seen, i, &mut rng);
+        }
+        assert!(empty.is_empty());
+
+        let mut reservoir = Vec::new();
+        let mut seen = 0u64;
+        for i in 0..10_000u32 {
+            reservoir_push(&mut reservoir, 25, &mut seen, i, &mut rng);
+            assert!(reservoir.len() <= 25);
+        }
+        reservoir_shuffle(&mut reservoir, &mut rng);
+        assert_eq!(reservoir.len(), 25);
+        let unique: std::collections::BTreeSet<_> = reservoir.iter().copied().collect();
+        assert_eq!(unique.len(), 25);
+
+        let mut small = Vec::new();
+        let mut seen = 0u64;
+        for i in 0..3u32 {
+            reservoir_push(&mut small, 10, &mut seen, i, &mut rng);
+        }
+        assert_eq!(small.len(), 3);
     }
 }

@@ -1135,3 +1135,43 @@ async fn forgetting_an_account_before_recording_reports_unrecorded_evidence() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn expired_budget_sets_interrupted_in_purge_and_empty() {
+    let host = mirrored(PurgePolicy::TrashAndSpam, &[("a", &["TRASH"])]).await;
+    let target = PurgeTarget::Messages(ids(&["a"]));
+    let outcome = host
+        .runner
+        .purge(&account(), &target, false, Duration::ZERO)
+        .await
+        .expect("purge");
+    assert_eq!(names(&outcome.not_applied), ["a"]);
+    assert_eq!(outcome.interrupted.as_deref(), Some("budget_elapsed"));
+
+    let empty_outcome = host.empty(Bin::Trash, Duration::ZERO).await.expect("empty");
+    assert_eq!(empty_outcome.remaining, 1);
+    assert_eq!(empty_outcome.interrupted.as_deref(), Some("budget_elapsed"));
+    assert!(host.gmail().deletes().is_empty());
+}
+
+#[tokio::test]
+async fn post_delete_confirmation_catch_up_respects_budget_timeout() {
+    let host = mirrored(PurgePolicy::TrashAndSpam, &[("a", &["TRASH"])]).await;
+    // Pause token minting on the post-delete catch_up call (3rd token call:
+    // 0 = pre-check history, 1 = delete, 2 = post-delete confirmation history).
+    let pause = host.pause_token_after(2);
+    let account = account();
+    let target = PurgeTarget::Messages(ids(&["a"]));
+    let budget = Duration::from_millis(120);
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            host.runner.purge(&account, &target, false, budget),
+            pause.entered.notified(),
+        )
+    })
+    .await
+    .expect("post-delete catch_up timed out at budget");
+    let outcome = outcome.expect("purge outcome");
+    assert_eq!(names(&outcome.sent), ["a"]);
+    assert_eq!(outcome.interrupted.as_deref(), Some("budget_elapsed"));
+}

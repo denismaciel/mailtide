@@ -21,7 +21,7 @@ fn a_forward_plan_strips_old_prefixes_and_never_lists_bcc() {
 
 #[test]
 fn a_forward_plan_with_an_unreadable_part_is_an_error() {
-    for bytes in ["", "aGV!sbG8="] {
+    for bytes in ["aGV!sbG8=", "@@@="] {
         let raw = format!(
             "Content-Type: multipart/mixed; boundary=b\r\n\r\n\
              --b\r\nContent-Type: text/plain\r\n\r\nhello\r\n\
@@ -30,6 +30,21 @@ fn a_forward_plan_with_an_unreadable_part_is_an_error() {
         );
         assert!(forward_plan(raw.as_bytes()).is_err(), "{bytes}");
     }
+}
+
+#[test]
+fn a_forward_plan_allows_a_valid_empty_attachment() {
+    let raw = "Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\nhello\r\n\
+         --b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=empty.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+         \r\n--b--\r\n";
+    let plan = forward_plan(raw.as_bytes()).expect("empty attachment is valid");
+    assert_eq!(plan.parts.len(), 1);
+    assert_eq!(
+        plan.parts[0].attachment.filename.as_deref(),
+        Some("empty.pdf")
+    );
+    assert!(plan.parts[0].attachment.bytes.is_empty());
 }
 
 #[test]

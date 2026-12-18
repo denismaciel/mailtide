@@ -1,26 +1,8 @@
 //! `SQLite` store: the reference store for open-source users and tests.
 
-use mailtide::commit::{Commit, CommitOutcome, DeletionEvidence, LabelOp};
-use mailtide::drafts::{DraftRecorded, DraftView, DraftWrite};
-use mailtide::gmail::Label;
-use mailtide::ids::{
-    AccountId, DraftId, EngineVersion, Epoch, LabelId, MessageId, ThreadId, Timestamp,
-};
-use mailtide::jobs::{AttemptId, ClaimOutcome, Prioritised};
-use mailtide::mirror::{FactsUpdate, Located, MessageView};
-use mailtide::outbox::ActionRequest;
-use mailtide::revision::{
-    AckOutcome, ChangeFeed, ConsumerList, ConsumerName, FeedCursor, FeedPosition, Retention,
-};
-use mailtide::state::StoreSnapshot;
-use mailtide::status::{AccountStatus, ForgetOutcome, ResumeOutcome, TrackOutcome};
-use mailtide::submission::{
-    SubmissionKey, SubmissionRow, SubmissionState, SubmissionWrite, SubmissionWritten,
-};
-use mailtide::thread::ThreadView;
-
+use crate::StoreError;
+use crate::config::DatabaseUrl;
 use crate::sql::SqlStore;
-use crate::{Store, StoreError};
 
 /// `SQLite` store: the reference store for open-source users and tests.
 #[derive(Debug, Clone)]
@@ -31,8 +13,15 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// Connect to `url`, e.g. `sqlite::memory:` or `sqlite:mail.db?mode=rwc`.
     pub async fn connect(url: &str) -> Result<Self, StoreError> {
-        let url = crate::config::DatabaseUrl::parse(url)
-            .map_err(|e| StoreError::Misconfigured(e.to_string()))?;
+        let url = DatabaseUrl::parse(url).map_err(|e| StoreError::Misconfigured(e.to_string()))?;
+        if !matches!(
+            url,
+            DatabaseUrl::SqliteFile(_) | DatabaseUrl::SqliteMemory(_)
+        ) {
+            return Err(StoreError::Misconfigured(
+                "SqliteStore requires a sqlite: URL".to_owned(),
+            ));
+        }
         SqlStore::connect(&url, &crate::config::PoolConfig::default())
             .await
             .map(|inner| Self { inner })
@@ -44,263 +33,20 @@ impl SqliteStore {
     }
 }
 
-impl Store for SqliteStore {
-    async fn track(
-        &self,
-        account: &AccountId,
-        generation: u64,
-    ) -> Result<TrackOutcome, StoreError> {
-        self.inner.track(account, generation).await
-    }
-
-    async fn track_new(&self, account: &AccountId) -> Result<TrackOutcome, StoreError> {
-        crate::Store::track_new(&self.inner, account).await
-    }
-
-    async fn claim(
-        &self,
-        account: &AccountId,
-        version: EngineVersion,
-    ) -> Result<StoreSnapshot, StoreError> {
-        self.inner.claim(account, version).await
-    }
-
-    async fn apply(&self, commit: &Commit) -> Result<CommitOutcome, StoreError> {
-        self.inner.apply(commit).await
-    }
-
-    async fn advance_audit(
-        &self,
-        request: &mailtide::audit::AuditRequest,
-    ) -> Result<mailtide::audit::AuditOutcome, StoreError> {
-        self.inner.advance_audit(request).await
-    }
-
-    async fn claim_jobs(
-        &self,
-        account: &AccountId,
-        claim: (Epoch, u64),
-        limit: u32,
-        now: Timestamp,
-        attempt: AttemptId,
-        floor: mailtide::quota::Priority,
-    ) -> Result<ClaimOutcome, StoreError> {
-        self.inner
-            .claim_jobs(account, claim, limit, now, attempt, floor)
-            .await
-    }
-
-    async fn changes(
-        &self,
-        account: &AccountId,
-        since: FeedCursor,
-        limit: u32,
-    ) -> Result<ChangeFeed, StoreError> {
-        self.inner.changes(account, since, limit).await
-    }
-
-    async fn compact(&self, account: &AccountId, retention: &Retention) -> Result<u64, StoreError> {
-        crate::Store::compact(&self.inner, account, retention).await
-    }
-
-    async fn ack(
-        &self,
-        account: &AccountId,
-        consumer: &ConsumerName,
-        at: FeedPosition,
-        now: Timestamp,
-    ) -> Result<AckOutcome, StoreError> {
-        crate::Store::ack(&self.inner, account, consumer, at, now).await
-    }
-
-    async fn consumers(&self, account: &AccountId) -> Result<ConsumerList, StoreError> {
-        crate::Store::consumers(&self.inner, account).await
-    }
-
-    async fn drop_consumer(
-        &self,
-        account: &AccountId,
-        consumer: &ConsumerName,
-    ) -> Result<bool, StoreError> {
-        crate::Store::drop_consumer(&self.inner, account, consumer).await
-    }
-
-    async fn message_ids(
-        &self,
-        account: &AccountId,
-        after: Option<&MessageId>,
-        limit: u32,
-    ) -> Result<Vec<MessageId>, StoreError> {
-        crate::Store::message_ids(&self.inner, account, after, limit).await
-    }
-
-    async fn status(&self, account: &AccountId) -> Result<Option<AccountStatus>, StoreError> {
-        crate::Store::status(&self.inner, account).await
-    }
-
-    async fn accounts(&self) -> Result<Vec<AccountId>, StoreError> {
-        crate::Store::accounts(&self.inner).await
-    }
-
-    async fn resume(
-        &self,
-        account: &AccountId,
-        now: Timestamp,
-    ) -> Result<ResumeOutcome, StoreError> {
-        crate::Store::resume(&self.inner, account, now).await
-    }
-
-    async fn forget(&self, account: &AccountId) -> Result<ForgetOutcome, StoreError> {
-        crate::Store::forget(&self.inner, account).await
-    }
-
-    async fn admit(
-        &self,
-        account: &AccountId,
-        request: &ActionRequest,
-        now: Timestamp,
-    ) -> Result<u32, StoreError> {
-        crate::Store::admit(&self.inner, account, request, now).await
-    }
-
-    async fn prioritise(
-        &self,
-        account: &AccountId,
-        ids: &[MessageId],
-        now: Timestamp,
-    ) -> Result<Prioritised, StoreError> {
-        crate::Store::prioritise(&self.inner, account, ids, now).await
-    }
-
-    async fn refresh_facts(
-        &self,
-        account: &AccountId,
-        updates: &[FactsUpdate],
-    ) -> Result<u32, StoreError> {
-        crate::Store::refresh_facts(&self.inner, account, updates).await
-    }
-
-    async fn record_deleted(
-        &self,
-        account: &AccountId,
-        deletions: &[(MessageId, DeletionEvidence)],
-        now: Timestamp,
-    ) -> Result<u32, StoreError> {
-        crate::Store::record_deleted(&self.inner, account, deletions, now).await
-    }
-
-    async fn message_ids_labelled(
-        &self,
-        account: &AccountId,
-        label: &LabelId,
-        after: Option<&MessageId>,
-        limit: u32,
-    ) -> Result<Vec<MessageId>, StoreError> {
-        crate::Store::message_ids_labelled(&self.inner, account, label, after, limit).await
-    }
-
-    async fn messages(
-        &self,
-        account: &AccountId,
-        ids: &[MessageId],
-    ) -> Result<Vec<MessageView>, StoreError> {
-        crate::Store::messages(&self.inner, account, ids).await
-    }
-
-    async fn threads(
-        &self,
-        account: &AccountId,
-        ids: &[ThreadId],
-    ) -> Result<Vec<ThreadView>, StoreError> {
-        crate::Store::threads(&self.inner, account, ids).await
-    }
-
-    async fn locate(
-        &self,
-        account: &AccountId,
-        ids: &[MessageId],
-    ) -> Result<Vec<(MessageId, Located)>, StoreError> {
-        crate::Store::locate(&self.inner, account, ids).await
-    }
-
-    async fn labels(&self, account: &AccountId) -> Result<Vec<Label>, StoreError> {
-        crate::Store::labels(&self.inner, account).await
-    }
-
-    async fn user_labels_oldest_first(
-        &self,
-        account: &AccountId,
-    ) -> Result<Vec<mailtide::ids::LabelId>, StoreError> {
-        crate::Store::user_labels_oldest_first(&self.inner, account).await
-    }
-
-    async fn record_label(&self, account: &AccountId, op: &LabelOp) -> Result<(), StoreError> {
-        crate::Store::record_label(&self.inner, account, op).await
-    }
-
-    async fn label_generation(&self, account: &AccountId) -> Result<u64, StoreError> {
-        crate::Store::label_generation(&self.inner, account).await
-    }
-
-    async fn record_draft(
-        &self,
-        account: &AccountId,
-        write: &DraftWrite,
-        now: Timestamp,
-    ) -> Result<DraftRecorded, StoreError> {
-        crate::Store::record_draft(&self.inner, account, write, now).await
-    }
-
-    async fn write_submission(
-        &self,
-        account: &AccountId,
-        generation: u64,
-        write: &SubmissionWrite,
-        now: Timestamp,
-    ) -> Result<SubmissionWritten, StoreError> {
-        crate::Store::write_submission(&self.inner, account, generation, write, now).await
-    }
-
-    async fn submission(
-        &self,
-        account: &AccountId,
-        key: &SubmissionKey,
-    ) -> Result<Option<SubmissionRow>, StoreError> {
-        crate::Store::submission(&self.inner, account, key).await
-    }
-
-    async fn submissions(
-        &self,
-        account: &AccountId,
-        after: Option<&SubmissionKey>,
-        states: &[SubmissionState],
-        limit: u32,
-    ) -> Result<Vec<SubmissionRow>, StoreError> {
-        crate::Store::submissions(&self.inner, account, after, states, limit).await
-    }
-
-    async fn drafts(
-        &self,
-        account: &AccountId,
-        after: Option<&DraftId>,
-        limit: u32,
-    ) -> Result<Vec<DraftView>, StoreError> {
-        crate::Store::drafts(&self.inner, account, after, limit).await
-    }
-
-    async fn draft(
-        &self,
-        account: &AccountId,
-        id: &DraftId,
-    ) -> Result<Option<DraftView>, StoreError> {
-        crate::Store::draft(&self.inner, account, id).await
-    }
-}
+crate::delegate_store!(SqliteStore, inner);
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mailtide::revision::StateSeq;
+    use crate::Store;
+    use mailtide::commit::{Commit, CommitOutcome};
+    use mailtide::ids::{AccountId, EngineVersion, MessageId, ThreadId, Timestamp};
+    use mailtide::jobs::AttemptId;
+    use mailtide::mirror::FactsUpdate;
+    use mailtide::outbox::ActionRequest;
+    use mailtide::revision::{ChangeFeed, ConsumerName, FeedPosition, Retention, StateSeq};
+    use mailtide::state::StoreSnapshot;
+    use mailtide::thread::ThreadView;
 
     #[tokio::test]
     async fn passes_the_conformance_suite() {
@@ -1296,8 +1042,10 @@ mod tests {
                 migration.version
             ),
         ];
-        // Revert the newest queue before rolling back the audit.
+        // Revert newer migrations before rolling back the audit.
         [
+            "DROP INDEX IF EXISTS mailtide_jobs_message",
+            "DELETE FROM mailtide_schema WHERE version = 13",
             "DELETE FROM mailtide_jobs WHERE kind = 5",
             "DELETE FROM mailtide_changes WHERE change LIKE '{\"SubmissionChanged\"%'",
             "DROP TABLE mailtide_send_tokens",
@@ -1626,5 +1374,117 @@ mod tests {
         let read = populate(&store).await;
         assert_eq!(read.len(), 2);
         assert_eq!(views(&store).await, read);
+    }
+
+    #[tokio::test]
+    async fn sqlite_connect_rejects_postgres_urls() {
+        assert!(matches!(
+            SqliteStore::connect("postgres://user:pass@localhost/db").await,
+            Err(StoreError::Misconfigured(_))
+        ));
+        assert!(matches!(
+            SqliteStore::connect("postgresql://user:pass@localhost/db").await,
+            Err(StoreError::Misconfigured(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn migration_13_adds_jobs_message_index_used_by_lookups() {
+        use crate::sql::SCHEMA_VERSION;
+        assert_eq!(SCHEMA_VERSION, 13);
+        let store = SqliteStore::connect("sqlite::memory:")
+            .await
+            .expect("store");
+        store.migrate().await.expect("migrate");
+        assert_eq!(
+            store
+                .inner
+                .text_for_tests(
+                    "SELECT CAST(COUNT(*) AS TEXT) FROM sqlite_master
+                     WHERE type = 'index' AND name = 'mailtide_jobs_message'",
+                )
+                .await
+                .expect("index count"),
+            "1"
+        );
+        let plan = store
+            .inner
+            .plan_for_tests(
+                "SELECT kind, message, priority, failed_attempts, state, due_at, attempt, failure
+                 FROM mailtide_jobs WHERE account = $1 AND message = $2",
+                &["a@example.com", "m1"],
+            )
+            .await
+            .expect("plan");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("mailtide_jobs_message")),
+            "{plan:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn noop_track_does_not_bump_global_generation_and_status_counts_match() {
+        let store = SqliteStore::connect("sqlite::memory:")
+            .await
+            .expect("store");
+        store.migrate().await.expect("migrate");
+        let account = AccountId("a@example.com".into());
+        let first = store.track_new(&account).await.expect("track_new");
+        assert!(matches!(
+            first,
+            mailtide::status::TrackOutcome::Tracked { .. }
+        ));
+        let gen_before = store
+            .inner
+            .text_for_tests(
+                "SELECT CAST(generation AS TEXT) FROM mailtide_generation WHERE singleton = 1",
+            )
+            .await
+            .expect("gen before");
+        assert_eq!(
+            store.track_new(&account).await.expect("track_new noop"),
+            mailtide::status::TrackOutcome::AlreadyTracked
+        );
+        assert_eq!(
+            store
+                .track(&account, 9_999_999_999_999_999)
+                .await
+                .expect("track noop"),
+            mailtide::status::TrackOutcome::AlreadyTracked
+        );
+        let gen_after = store
+            .inner
+            .text_for_tests(
+                "SELECT CAST(generation AS TEXT) FROM mailtide_generation WHERE singleton = 1",
+            )
+            .await
+            .expect("gen after");
+        assert_eq!(
+            gen_before, gen_after,
+            "no-op track must not bump mailtide_generation"
+        );
+
+        // Status on an empty tracked account returns 0 counts (COALESCE handles NULL SUM).
+        let empty_status = store
+            .status(&account)
+            .await
+            .expect("status")
+            .expect("tracked");
+        assert_eq!(empty_status.messages, 0);
+        assert_eq!(empty_status.pending_imports, 0);
+        assert_eq!(empty_status.unverified, 0);
+        assert_eq!(empty_status.jobs, mailtide::status::JobCounts::default());
+
+        // Populate messages + multi-intent thread + jobs and verify status & threads.
+        let _ = populate(&store).await;
+        let status = store
+            .status(&account)
+            .await
+            .expect("status")
+            .expect("tracked");
+        assert_eq!(status.messages, 5);
+        assert_eq!(status.pending_imports, 1);
+        assert!(status.jobs.ready >= 1);
     }
 }

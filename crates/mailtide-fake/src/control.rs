@@ -4,16 +4,19 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{Method, StatusCode};
+use http::{HeaderMap, Method, StatusCode};
 use mailtide_mime::{Address, ComposeOptions, MessageId, OutgoingMessage, Purpose};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use url::{Host, Url};
 
 use crate::gmail::{parse_query, pct_decode, query_first};
-use crate::seed::{SeedSpec, import_eml_dir, populate};
+use crate::persist::{AccountDelta, PersistAck};
+use crate::seed::{SeedSpec, apply_eml_import, apply_prepared_seed, prepare_eml_dir, prepare_seed};
 use crate::server::{AppContext, HttpReply, json_reply, text_reply};
 use crate::state::{
     AccountFaults, AccountState, DropSendMode, GlobalFaults, InjectMessage, RefusalFault,
@@ -26,8 +29,13 @@ pub(crate) async fn handle(
     method: Method,
     path: &str,
     query_str: &str,
+    headers: &HeaderMap,
     body_bytes: Bytes,
 ) -> HttpReply {
+    if let Some(rejected) = check_csrf_guard(&method, headers, &body_bytes) {
+        return rejected;
+    }
+
     let subpath = path.strip_prefix("/_control").unwrap_or(path);
     let parts: Vec<&str> = subpath.split('/').filter(|s| !s.is_empty()).collect();
     let query = parse_query(query_str);
@@ -100,6 +108,84 @@ pub(crate) async fn handle(
     }
 }
 
+/// Prevent cross-site / simple-request CSRF against mutating `/_control/*` routes.
+fn check_csrf_guard(method: &Method, headers: &HeaderMap, body_bytes: &Bytes) -> Option<HttpReply> {
+    if !matches!(
+        *method,
+        Method::POST | Method::PATCH | Method::DELETE | Method::PUT
+    ) {
+        return None;
+    }
+
+    if let Some(sec_fetch_site) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        && sec_fetch_site.eq_ignore_ascii_case("cross-site")
+    {
+        return Some(err_reply(
+            StatusCode::FORBIDDEN,
+            "Cross-site control request rejected",
+        ));
+    }
+
+    if let Some(origin) = headers.get(http::header::ORIGIN) {
+        let Ok(origin_str) = origin.to_str() else {
+            return Some(err_reply(StatusCode::FORBIDDEN, "Invalid Origin header"));
+        };
+        if !is_loopback_origin(origin_str) {
+            return Some(err_reply(
+                StatusCode::FORBIDDEN,
+                "Non-loopback Origin rejected",
+            ));
+        }
+    }
+
+    if !body_bytes.is_empty() {
+        let is_json = headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|ct| ct.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
+        if !is_json {
+            return Some(err_reply(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json",
+            ));
+        }
+    }
+
+    None
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let Ok(url) = Url::parse(origin.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn enqueue_meta_if_enabled(
+    ctx: &Arc<AppContext>,
+    email: &str,
+    meta: crate::state::AccountMeta,
+) -> PersistAck {
+    if ctx.persist.is_enabled() {
+        ctx.persist
+            .enqueue_delta(AccountDelta::meta_only(email.to_owned(), meta))
+    } else {
+        PersistAck::noop()
+    }
+}
+
 fn handle_status(ctx: &Arc<AppContext>) -> HttpReply {
     let bursts = ctx.bursts.lock().expect("bursts lock");
     let guard = ctx.state.lock().expect("state lock");
@@ -120,7 +206,14 @@ fn handle_status(ctx: &Arc<AppContext>) -> HttpReply {
 }
 
 async fn handle_reset(ctx: &Arc<AppContext>, body_bytes: &Bytes) -> HttpReply {
-    let body: Value = serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
+    let body: Value = if body_bytes.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(body_bytes) {
+            Ok(v) => v,
+            Err(_) => return err_reply(StatusCode::BAD_REQUEST, "Invalid reset JSON"),
+        }
+    };
     let target = body
         .get("account")
         .and_then(Value::as_str)
@@ -129,17 +222,17 @@ async fn handle_reset(ctx: &Arc<AppContext>, body_bytes: &Bytes) -> HttpReply {
     {
         let mut bursts = ctx.bursts.lock().expect("bursts lock");
         if let Some(ref email) = target {
-            if let Some(handle) = bursts.remove(email) {
+            if let Some((_, handle)) = bursts.remove(email) {
                 handle.abort();
             }
         } else {
-            for (_, handle) in std::mem::take(&mut *bursts) {
+            for (_, (_, handle)) in std::mem::take(&mut *bursts) {
                 handle.abort();
             }
         }
     }
 
-    {
+    let ack = {
         let mut guard = ctx.state.lock().expect("state lock");
         if let Some(ref email) = target {
             guard.accounts.remove(email);
@@ -148,9 +241,10 @@ async fn handle_reset(ctx: &Arc<AppContext>, body_bytes: &Bytes) -> HttpReply {
             guard.global_faults = GlobalFaults::default();
             guard.request_log.clear();
         }
-    }
+        ctx.persist.enqueue_clear(target.clone())
+    };
 
-    ctx.persist.clear(target.as_deref()).await;
+    ack.finish().await;
     json_reply(
         StatusCode::OK,
         &json!({ "reset": target.unwrap_or_else(|| "all".to_owned()) }),
@@ -218,7 +312,9 @@ fn handle_accounts_list(ctx: &Arc<AppContext>) -> HttpReply {
 }
 
 async fn handle_account_create(ctx: &Arc<AppContext>, body_bytes: &Bytes) -> HttpReply {
-    let body: Value = serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
+    let Ok(body) = serde_json::from_slice::<Value>(body_bytes) else {
+        return err_reply(StatusCode::BAD_REQUEST, "Invalid JSON body");
+    };
     let Some(email) = body
         .get("email")
         .and_then(Value::as_str)
@@ -227,14 +323,13 @@ async fn handle_account_create(ctx: &Arc<AppContext>, body_bytes: &Bytes) -> Htt
     else {
         return err_reply(StatusCode::BAD_REQUEST, "email is required");
     };
-    let (summary, meta) = {
+    let (summary, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let (acc, _) = guard.ensure_account(&email);
-        (acc.summary(false), acc.meta())
+        let ack = enqueue_meta_if_enabled(ctx, &email, acc.meta());
+        (acc.summary(false), ack)
     };
-    ctx.persist
-        .save_delta(&email, &meta, &[], &[], &[], &[], &[], &[])
-        .await;
+    ack.finish().await;
     json_reply(StatusCode::OK, &summary)
 }
 
@@ -360,36 +455,40 @@ async fn handle_inject_message(
         .labels
         .unwrap_or_else(|| vec!["INBOX".to_owned(), "UNREAD".to_owned()]);
 
-    let saved = {
+    let (msg_id, thread_id, msg_labels, history_id, should_push, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let paused = guard.global_faults.push_paused;
         let (acc, _) = guard.ensure_account(&email);
         let (msg, ev) = acc.add_message(input.id, input.thread_id, labels, input.date_ms, raw);
         let should_push = !paused && !acc.faults.push_paused;
-        (acc.meta(), msg, ev, acc.history_id, should_push)
+        let msg_id = msg.id.clone();
+        let thread_id = msg.thread_id.clone();
+        let msg_labels = msg.labels.clone();
+        let history_id = acc.history_id;
+        let ack = ctx.persist.enqueue_delta(AccountDelta {
+            email: email.clone(),
+            meta: Box::new(acc.meta()),
+            upsert_messages: vec![msg],
+            delete_messages: Vec::new(),
+            upsert_drafts: Vec::new(),
+            delete_drafts: Vec::new(),
+            append_history: vec![ev],
+            append_sent: Vec::new(),
+            prune_history_below: None,
+        });
+        (msg_id, thread_id, msg_labels, history_id, should_push, ack)
     };
-    ctx.persist
-        .save_delta(
-            &email,
-            &saved.0,
-            std::slice::from_ref(&saved.1),
-            &[],
-            &[],
-            &[],
-            &[saved.2],
-            &[],
-        )
-        .await;
-    if saved.4 {
-        ctx.push.notify(email, saved.3);
+    ack.finish().await;
+    if should_push {
+        ctx.push.notify(email, history_id);
     }
     json_reply(
         StatusCode::OK,
         &json!({
-            "id": saved.1.id,
-            "thread_id": saved.1.thread_id,
-            "history_id": saved.3,
-            "labels": saved.1.labels,
+            "id": msg_id,
+            "thread_id": thread_id,
+            "history_id": history_id,
+            "labels": msg_labels,
         }),
     )
 }
@@ -412,7 +511,7 @@ async fn handle_external_modify(
     let Ok(body) = serde_json::from_slice::<ExternalModifyBody>(body_bytes) else {
         return err_reply(StatusCode::BAD_REQUEST, "Invalid modify body");
     };
-    let saved = {
+    let (msg_id, labels, history_id, should_push, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let paused = guard.global_faults.push_paused;
         let Some(acc) = guard.accounts.get_mut(&email) else {
@@ -421,66 +520,74 @@ async fn handle_external_modify(
         let Some((msg, evs)) = acc.modify_labels(mid, &body.add_labels, &body.remove_labels) else {
             return err_reply(StatusCode::NOT_FOUND, "Message not found");
         };
-        let should_push = !paused && !acc.faults.push_paused;
-        (acc.meta(), msg, evs, acc.history_id, should_push)
+        let should_push = !paused && !acc.faults.push_paused && !evs.is_empty();
+        let msg_id = msg.id.clone();
+        let labels = msg.labels.clone();
+        let history_id = acc.history_id;
+        let ack = if evs.is_empty() {
+            PersistAck::noop()
+        } else {
+            ctx.persist.enqueue_delta(AccountDelta {
+                email: email.clone(),
+                meta: Box::new(acc.meta()),
+                upsert_messages: vec![msg],
+                delete_messages: Vec::new(),
+                upsert_drafts: Vec::new(),
+                delete_drafts: Vec::new(),
+                append_history: evs,
+                append_sent: Vec::new(),
+                prune_history_below: None,
+            })
+        };
+        (msg_id, labels, history_id, should_push, ack)
     };
-    ctx.persist
-        .save_delta(
-            &email,
-            &saved.0,
-            std::slice::from_ref(&saved.1),
-            &[],
-            &[],
-            &[],
-            &saved.2,
-            &[],
-        )
-        .await;
-    if saved.4 {
-        ctx.push.notify(email, saved.3);
+    ack.finish().await;
+    if should_push {
+        ctx.push.notify(email, history_id);
     }
     json_reply(
         StatusCode::OK,
         &json!({
-            "id": saved.1.id,
-            "labels": saved.1.labels,
-            "history_id": saved.3,
+            "id": msg_id,
+            "labels": labels,
+            "history_id": history_id,
         }),
     )
 }
 
 async fn handle_external_delete(ctx: &Arc<AppContext>, raw_email: &str, mid: &str) -> HttpReply {
     let email = raw_email.trim().to_ascii_lowercase();
-    let saved = {
+    let (history_id, should_push, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let paused = guard.global_faults.push_paused;
         let Some(acc) = guard.accounts.get_mut(&email) else {
             return err_reply(StatusCode::NOT_FOUND, "Account not found");
         };
-        let Some(ev) = acc.delete_message(mid) else {
+        let Some((ev, deleted_drafts)) = acc.delete_message_with_drafts(mid) else {
             return err_reply(StatusCode::NOT_FOUND, "Message not found");
         };
         let should_push = !paused && !acc.faults.push_paused;
-        (acc.meta(), ev, acc.history_id, should_push)
+        let history_id = acc.history_id;
+        let ack = ctx.persist.enqueue_delta(AccountDelta {
+            email: email.clone(),
+            meta: Box::new(acc.meta()),
+            upsert_messages: Vec::new(),
+            delete_messages: vec![mid.to_owned()],
+            upsert_drafts: Vec::new(),
+            delete_drafts: deleted_drafts,
+            append_history: vec![ev],
+            append_sent: Vec::new(),
+            prune_history_below: None,
+        });
+        (history_id, should_push, ack)
     };
-    ctx.persist
-        .save_delta(
-            &email,
-            &saved.0,
-            &[],
-            &[mid.to_owned()],
-            &[],
-            &[],
-            &[saved.1],
-            &[],
-        )
-        .await;
-    if saved.3 {
-        ctx.push.notify(email, saved.2);
+    ack.finish().await;
+    if should_push {
+        ctx.push.notify(email, history_id);
     }
     json_reply(
         StatusCode::OK,
-        &json!({ "deleted": mid, "history_id": saved.2 }),
+        &json!({ "deleted": mid, "history_id": history_id }),
     )
 }
 
@@ -493,6 +600,61 @@ struct ThreadReplyBody {
     labels: Option<Vec<String>>,
 }
 
+fn build_thread_reply_raw(
+    email: &str,
+    thread_msgs: &[crate::state::StoredMessage],
+    input: &ThreadReplyBody,
+) -> Result<Vec<u8>, String> {
+    let latest = thread_msgs
+        .last()
+        .ok_or_else(|| "Thread not found".to_owned())?;
+    let sender_raw = input.from.clone().unwrap_or_else(|| {
+        thread_msgs
+            .iter()
+            .rev()
+            .find(|m| !m.from.to_ascii_lowercase().contains(email))
+            .map_or_else(|| "contact@example.com".to_owned(), |m| m.from.clone())
+    });
+    let from_addr = parse_single_address(&sender_raw);
+    let mut outgoing = OutgoingMessage::new(from_addr, now_ms().div_euclid(1000));
+    outgoing.to.push(Address {
+        name: None,
+        email: email.to_owned(),
+    });
+    let subject = input.subject.clone().unwrap_or_else(|| {
+        if latest.subject.to_ascii_lowercase().starts_with("re:") {
+            latest.subject.clone()
+        } else {
+            format!("Re: {}", latest.subject)
+        }
+    });
+    outgoing.subject = Some(subject);
+    if let Ok(irt) = MessageId::parse(&latest.rfc822_message_id) {
+        outgoing.in_reply_to = Some(irt);
+    }
+    for m in thread_msgs {
+        if let Ok(parsed) = MessageId::parse(&m.rfc822_message_id) {
+            outgoing.references.push(parsed);
+        }
+    }
+    outgoing.text = Some(
+        input
+            .body
+            .clone()
+            .unwrap_or_else(|| "Thanks for the update! Following up here.".to_owned()),
+    );
+    outgoing.html.clone_from(&input.html);
+    mailtide_mime::compose(
+        &outgoing,
+        &ComposeOptions {
+            purpose: Purpose::Draft,
+            max_bytes: None,
+        },
+    )
+    .map(|c| c.raw)
+    .map_err(|e| format!("compose failed: {e}"))
+}
+
 async fn handle_thread_reply(
     ctx: &Arc<AppContext>,
     raw_email: &str,
@@ -503,7 +665,7 @@ async fn handle_thread_reply(
     let Ok(input) = serde_json::from_slice::<ThreadReplyBody>(body_bytes) else {
         return err_reply(StatusCode::BAD_REQUEST, "Invalid reply payload");
     };
-    let saved = {
+    let (msg_id, thread_id, history_id, should_push, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let paused = guard.global_faults.push_paused;
         let Some(acc) = guard.accounts.get_mut(&email) else {
@@ -519,53 +681,8 @@ async fn handle_thread_reply(
             return err_reply(StatusCode::NOT_FOUND, "Thread not found");
         }
         thread_msgs.sort_by_key(|m| m.internal_date_ms);
-        let latest = thread_msgs.last().expect("non-empty");
-
-        let sender_raw = input.from.clone().unwrap_or_else(|| {
-            thread_msgs
-                .iter()
-                .rev()
-                .find(|m| !m.from.to_ascii_lowercase().contains(&email))
-                .map_or_else(|| "contact@example.com".to_owned(), |m| m.from.clone())
-        });
-        let from_addr = parse_single_address(&sender_raw);
-        let mut outgoing = OutgoingMessage::new(from_addr, now_ms().div_euclid(1000));
-        outgoing.to.push(Address {
-            name: None,
-            email: email.clone(),
-        });
-        let subject = input.subject.unwrap_or_else(|| {
-            if latest.subject.to_ascii_lowercase().starts_with("re:") {
-                latest.subject.clone()
-            } else {
-                format!("Re: {}", latest.subject)
-            }
-        });
-        outgoing.subject = Some(subject);
-        if let Ok(irt) = MessageId::parse(&latest.rfc822_message_id) {
-            outgoing.in_reply_to = Some(irt);
-        }
-        for m in &thread_msgs {
-            if let Ok(parsed) = MessageId::parse(&m.rfc822_message_id) {
-                outgoing.references.push(parsed);
-            }
-        }
-        outgoing.text = Some(
-            input
-                .body
-                .unwrap_or_else(|| "Thanks for the update! Following up here.".to_owned()),
-        );
-        outgoing.html = input.html;
-        let raw = mailtide_mime::compose(
-            &outgoing,
-            &ComposeOptions {
-                purpose: Purpose::Draft,
-                max_bytes: None,
-            },
-        )
-        .map_err(|e| format!("compose failed: {e}"));
-        let raw = match raw {
-            Ok(c) => c.raw,
+        let raw = match build_thread_reply_raw(&email, &thread_msgs, &input) {
+            Ok(raw) => raw,
             Err(e) => return err_reply(StatusCode::BAD_REQUEST, &e),
         };
         let labels = input
@@ -573,30 +690,33 @@ async fn handle_thread_reply(
             .unwrap_or_else(|| vec!["INBOX".to_owned(), "UNREAD".to_owned()]);
         let (msg, ev) = acc.add_message(None, Some(tid.to_owned()), labels, Some(now_ms()), raw);
         let should_push = !paused && !acc.faults.push_paused;
-        (acc.meta(), msg, ev, acc.history_id, should_push)
+        let msg_id = msg.id.clone();
+        let thread_id = msg.thread_id.clone();
+        let history_id = acc.history_id;
+        let ack = ctx.persist.enqueue_delta(AccountDelta {
+            email: email.clone(),
+            meta: Box::new(acc.meta()),
+            upsert_messages: vec![msg],
+            delete_messages: Vec::new(),
+            upsert_drafts: Vec::new(),
+            delete_drafts: Vec::new(),
+            append_history: vec![ev],
+            append_sent: Vec::new(),
+            prune_history_below: None,
+        });
+        (msg_id, thread_id, history_id, should_push, ack)
     };
 
-    ctx.persist
-        .save_delta(
-            &email,
-            &saved.0,
-            std::slice::from_ref(&saved.1),
-            &[],
-            &[],
-            &[],
-            &[saved.2],
-            &[],
-        )
-        .await;
-    if saved.4 {
-        ctx.push.notify(email, saved.3);
+    ack.finish().await;
+    if should_push {
+        ctx.push.notify(email, history_id);
     }
     json_reply(
         StatusCode::OK,
         &json!({
-            "id": saved.1.id,
-            "thread_id": saved.1.thread_id,
-            "history_id": saved.3,
+            "id": msg_id,
+            "thread_id": thread_id,
+            "history_id": history_id,
         }),
     )
 }
@@ -611,15 +731,31 @@ async fn handle_seed(ctx: &Arc<AppContext>, raw_email: &str, body_bytes: &Bytes)
             Err(e) => return err_reply(StatusCode::BAD_REQUEST, &format!("Invalid SeedSpec: {e}")),
         }
     };
-    let (result, snapshot, should_push) = {
+    let email_for_seed = email.clone();
+    let prepared =
+        match tokio::task::spawn_blocking(move || prepare_seed(&email_for_seed, &spec)).await {
+            Ok(p) => p,
+            Err(e) => {
+                return err_reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("seed task failed: {e}"),
+                );
+            }
+        };
+    let (result, should_push, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let paused = guard.global_faults.push_paused;
         let (acc, _) = guard.ensure_account(&email);
-        let res = populate(acc, &spec);
+        let res = apply_prepared_seed(acc, prepared);
         let should_push = !paused && !acc.faults.push_paused;
-        (res, acc.clone(), should_push)
+        let ack = if ctx.persist.is_enabled() {
+            ctx.persist.enqueue_account(acc.clone())
+        } else {
+            PersistAck::noop()
+        };
+        (res, should_push, ack)
     };
-    ctx.persist.save_account(&snapshot).await;
+    ack.finish().await;
     if should_push {
         ctx.push.notify(email, result.history_id);
     }
@@ -643,19 +779,30 @@ async fn handle_import_eml(
         return err_reply(StatusCode::BAD_REQUEST, "dir is required");
     };
     let dir = PathBuf::from(&body.dir);
-    let (result, snapshot, should_push) = {
+    let prepared = match tokio::task::spawn_blocking(move || prepare_eml_dir(&dir)).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return err_reply(StatusCode::BAD_REQUEST, &e),
+        Err(e) => {
+            return err_reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("import-eml task failed: {e}"),
+            );
+        }
+    };
+    let (result, should_push, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let paused = guard.global_faults.push_paused;
         let (acc, _) = guard.ensure_account(&email);
-        match import_eml_dir(acc, &dir, &body.labels) {
-            Ok(res) => {
-                let should_push = !paused && !acc.faults.push_paused;
-                (res, acc.clone(), should_push)
-            }
-            Err(e) => return err_reply(StatusCode::BAD_REQUEST, &e),
-        }
+        let res = apply_eml_import(acc, prepared, &body.labels);
+        let should_push = !paused && !acc.faults.push_paused;
+        let ack = if ctx.persist.is_enabled() {
+            ctx.persist.enqueue_account(acc.clone())
+        } else {
+            PersistAck::noop()
+        };
+        (res, should_push, ack)
     };
-    ctx.persist.save_account(&snapshot).await;
+    ack.finish().await;
     if should_push && result.imported > 0 {
         ctx.push.notify(email, result.history_id);
     }
@@ -683,6 +830,76 @@ fn default_burst_interval() -> u64 {
     200
 }
 
+struct BurstTaskSpec {
+    email: String,
+    generation: u64,
+    count: usize,
+    interval_ms: u64,
+    thread_id: Option<String>,
+    from: String,
+    subject_prefix: String,
+}
+
+async fn run_burst_task(ctx: Arc<AppContext>, spec: BurstTaskSpec) {
+    for idx in 1..=spec.count {
+        let input = InjectMessage {
+            thread_id: spec.thread_id.clone(),
+            from: Some(spec.from.clone()),
+            to: vec![spec.email.clone()],
+            subject: Some(format!("{} #{idx}/{}", spec.subject_prefix, spec.count)),
+            text: Some(format!(
+                "Live burst message {idx} of {} delivered at {}.",
+                spec.count,
+                now_ms()
+            )),
+            date_ms: Some(now_ms()),
+            ..InjectMessage::default()
+        };
+        if let Ok(raw) = build_raw_message(&spec.email, &input) {
+            let (history_id, should_push, ack) = {
+                let mut guard = ctx.state.lock().expect("state lock");
+                let paused = guard.global_faults.push_paused;
+                let (acc, _) = guard.ensure_account(&spec.email);
+                let (msg, ev) = acc.add_message(
+                    None,
+                    input.thread_id,
+                    vec!["INBOX".to_owned(), "UNREAD".to_owned()],
+                    input.date_ms,
+                    raw,
+                );
+                let should_push = !paused && !acc.faults.push_paused;
+                let history_id = acc.history_id;
+                let ack = ctx.persist.enqueue_delta(AccountDelta {
+                    email: spec.email.clone(),
+                    meta: Box::new(acc.meta()),
+                    upsert_messages: vec![msg],
+                    delete_messages: Vec::new(),
+                    upsert_drafts: Vec::new(),
+                    delete_drafts: Vec::new(),
+                    append_history: vec![ev],
+                    append_sent: Vec::new(),
+                    prune_history_below: None,
+                });
+                (history_id, should_push, ack)
+            };
+            ack.finish().await;
+            if should_push {
+                ctx.push.notify(spec.email.clone(), history_id);
+            }
+        }
+        if idx < spec.count {
+            tokio::time::sleep(Duration::from_millis(spec.interval_ms)).await;
+        }
+    }
+    let mut bursts = ctx.bursts.lock().expect("bursts lock");
+    if bursts
+        .get(&spec.email)
+        .is_some_and(|(g, _)| *g == spec.generation)
+    {
+        bursts.remove(&spec.email);
+    }
+}
+
 fn handle_burst_start(ctx: &Arc<AppContext>, raw_email: &str, body_bytes: &Bytes) -> HttpReply {
     let email = raw_email.trim().to_ascii_lowercase();
     let body: BurstBody = if body_bytes.is_empty() {
@@ -702,81 +919,29 @@ fn handle_burst_start(ctx: &Arc<AppContext>, raw_email: &str, body_bytes: &Bytes
     let count = body.count.clamp(1, 5000);
     let interval_ms = body.interval_ms.max(10);
 
-    // Cancel any existing burst on this account.
+    // Hold `bursts` lock across cancel + spawn + insert, keyed by a monotonic generation ID,
+    // so a fast-finishing or superseded burst can neither stick `burst_active` nor remove a newer burst.
     {
         let mut bursts = ctx.bursts.lock().expect("bursts lock");
-        if let Some(prev) = bursts.remove(&email) {
+        if let Some((_, prev)) = bursts.remove(&email) {
             prev.abort();
         }
-    }
-
-    let ctx_clone = Arc::clone(ctx);
-    let email_clone = email.clone();
-    let thread_id = body.thread_id;
-    let from = body
-        .from
-        .unwrap_or_else(|| "Burst Sender <burst@example.com>".to_owned());
-    let subject_prefix = body
-        .subject_prefix
-        .unwrap_or_else(|| "Burst update".to_owned());
-
-    let handle = tokio::spawn(async move {
-        for idx in 1..=count {
-            let input = InjectMessage {
-                thread_id: thread_id.clone(),
-                from: Some(from.clone()),
-                to: vec![email_clone.clone()],
-                subject: Some(format!("{subject_prefix} #{idx}/{count}")),
-                text: Some(format!(
-                    "Live burst message {idx} of {count} delivered at {}.",
-                    now_ms()
-                )),
-                date_ms: Some(now_ms()),
-                ..InjectMessage::default()
-            };
-            if let Ok(raw) = build_raw_message(&email_clone, &input) {
-                let saved = {
-                    let mut guard = ctx_clone.state.lock().expect("state lock");
-                    let paused = guard.global_faults.push_paused;
-                    let (acc, _) = guard.ensure_account(&email_clone);
-                    let (msg, ev) = acc.add_message(
-                        None,
-                        input.thread_id,
-                        vec!["INBOX".to_owned(), "UNREAD".to_owned()],
-                        input.date_ms,
-                        raw,
-                    );
-                    let should_push = !paused && !acc.faults.push_paused;
-                    (acc.meta(), msg, ev, acc.history_id, should_push)
-                };
-                ctx_clone
-                    .persist
-                    .save_delta(
-                        &email_clone,
-                        &saved.0,
-                        &[saved.1],
-                        &[],
-                        &[],
-                        &[],
-                        &[saved.2],
-                        &[],
-                    )
-                    .await;
-                if saved.4 {
-                    ctx_clone.push.notify(email_clone.clone(), saved.3);
-                }
-            }
-            if idx < count {
-                tokio::time::sleep(Duration::from_millis(interval_ms)).await;
-            }
-        }
-        let mut bursts = ctx_clone.bursts.lock().expect("bursts lock");
-        bursts.remove(&email_clone);
-    });
-
-    {
-        let mut bursts = ctx.bursts.lock().expect("bursts lock");
-        bursts.insert(email.clone(), handle.abort_handle());
+        let generation = ctx.burst_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let spec = BurstTaskSpec {
+            email: email.clone(),
+            generation,
+            count,
+            interval_ms,
+            thread_id: body.thread_id,
+            from: body
+                .from
+                .unwrap_or_else(|| "Burst Sender <burst@example.com>".to_owned()),
+            subject_prefix: body
+                .subject_prefix
+                .unwrap_or_else(|| "Burst update".to_owned()),
+        };
+        let handle = tokio::spawn(run_burst_task(Arc::clone(ctx), spec));
+        bursts.insert(email.clone(), (generation, handle.abort_handle()));
     }
 
     json_reply(
@@ -794,7 +959,7 @@ fn handle_burst_stop(ctx: &Arc<AppContext>, raw_email: &str) -> HttpReply {
     let email = raw_email.trim().to_ascii_lowercase();
     let stopped = {
         let mut bursts = ctx.bursts.lock().expect("bursts lock");
-        bursts.remove(&email).is_some_and(|h| {
+        bursts.remove(&email).is_some_and(|(_, h)| {
             h.abort();
             true
         })
@@ -814,6 +979,9 @@ fn handle_drafts_list(ctx: &Arc<AppContext>, raw_email: &str) -> HttpReply {
         .filter_map(|(did, mid)| {
             let msg = acc.messages.get(mid)?;
             let parsed = mailtide_mime::parse(&msg.raw).ok();
+            let has_html = mailtide_mime::parts(&msg.raw)
+                .iter()
+                .any(|p| p.content_type.eq_ignore_ascii_case("text/html"));
             Some(json!({
                 "draft_id": did,
                 "message_id": mid,
@@ -823,7 +991,7 @@ fn handle_drafts_list(ctx: &Arc<AppContext>, raw_email: &str) -> HttpReply {
                 "cc": msg.cc,
                 "snippet": msg.snippet,
                 "text": parsed.as_ref().and_then(|p| p.text.as_deref()),
-                "has_html": parsed.as_ref().and_then(|p| p.html.as_ref()).is_some(),
+                "has_html": has_html,
                 "tracking_id": mailtide_mime::tracking_id(&msg.raw),
             }))
         })
@@ -860,36 +1028,39 @@ async fn handle_external_draft_create(
         Ok(r) => r,
         Err(e) => return err_reply(StatusCode::BAD_REQUEST, &e),
     };
-    let saved = {
+    let (did, msg_id, thread_id, history_id, should_push, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let paused = guard.global_faults.push_paused;
         let (acc, _) = guard.ensure_account(&email);
         let (did, msg, ev) = acc.create_draft(&raw, input.message.thread_id, input.web_client);
         let should_push = !paused && !acc.faults.push_paused;
-        (acc.meta(), did, msg, ev, acc.history_id, should_push)
+        let msg_id = msg.id.clone();
+        let thread_id = msg.thread_id.clone();
+        let history_id = acc.history_id;
+        let ack = ctx.persist.enqueue_delta(AccountDelta {
+            email: email.clone(),
+            meta: Box::new(acc.meta()),
+            upsert_messages: vec![msg],
+            delete_messages: Vec::new(),
+            upsert_drafts: vec![(did.clone(), msg_id.clone())],
+            delete_drafts: Vec::new(),
+            append_history: vec![ev],
+            append_sent: Vec::new(),
+            prune_history_below: None,
+        });
+        (did, msg_id, thread_id, history_id, should_push, ack)
     };
-    ctx.persist
-        .save_delta(
-            &email,
-            &saved.0,
-            std::slice::from_ref(&saved.2),
-            &[],
-            &[(saved.1.clone(), saved.2.id.clone())],
-            &[],
-            &[saved.3],
-            &[],
-        )
-        .await;
-    if saved.5 {
-        ctx.push.notify(email, saved.4);
+    ack.finish().await;
+    if should_push {
+        ctx.push.notify(email, history_id);
     }
     json_reply(
         StatusCode::OK,
         &json!({
-            "draft_id": saved.1,
-            "message_id": saved.2.id,
-            "thread_id": saved.2.thread_id,
-            "history_id": saved.4,
+            "draft_id": did,
+            "message_id": msg_id,
+            "thread_id": thread_id,
+            "history_id": history_id,
         }),
     )
 }
@@ -907,6 +1078,97 @@ struct WebDraftEditBody {
     keep_tracking_id: bool,
 }
 
+fn build_web_draft_edit_raw(
+    email: &str,
+    old_msg: &crate::state::StoredMessage,
+    edit: WebDraftEditBody,
+) -> Result<(Vec<u8>, bool), String> {
+    let mime_parsed = mailtide_mime::parse(&old_msg.raw).ok();
+    let mut outgoing = OutgoingMessage::new(
+        Address {
+            name: None,
+            email: email.to_owned(),
+        },
+        now_ms().div_euclid(1000),
+    );
+    let to_list = edit.to.unwrap_or_else(|| old_msg.to.clone());
+    let cc_list = edit.cc.unwrap_or_else(|| old_msg.cc.clone());
+    outgoing.to = to_list.iter().map(|s| parse_single_address(s)).collect();
+    outgoing.cc = cc_list.iter().map(|s| parse_single_address(s)).collect();
+    if let Some(bcc_list) = edit.bcc {
+        outgoing.bcc = bcc_list.iter().map(|s| parse_single_address(s)).collect();
+    } else if let Some(ref p) = mime_parsed {
+        for (k, v) in &p.headers {
+            if k.eq_ignore_ascii_case("Bcc") {
+                outgoing.bcc.extend(mailtide_mime::parse_addresses(v));
+            }
+        }
+    }
+    outgoing.subject = Some(edit.subject.unwrap_or_else(|| old_msg.subject.clone()));
+
+    // Preserve In-Reply-To and References just as Gmail Web does.
+    if let Some(ref p) = mime_parsed {
+        for (k, v) in &p.headers {
+            if k.eq_ignore_ascii_case("In-Reply-To")
+                && let Ok(mid) = MessageId::parse(v)
+            {
+                outgoing.in_reply_to = Some(mid);
+            } else if k.eq_ignore_ascii_case("References") {
+                for token in v.split_whitespace() {
+                    if let Ok(mid) = MessageId::parse(token) {
+                        outgoing.references.push(mid);
+                    }
+                }
+            }
+        }
+    }
+    if edit.keep_tracking_id {
+        outgoing.tracking_id = mailtide_mime::tracking_id(&old_msg.raw);
+    }
+
+    let existing_text = mime_parsed
+        .as_ref()
+        .and_then(|p| p.text.clone())
+        .unwrap_or_default();
+    let had_real_html = mailtide_mime::parts(&old_msg.raw)
+        .iter()
+        .any(|p| p.content_type.eq_ignore_ascii_case("text/html"));
+    let explicit_body = edit.body.is_some();
+    outgoing.text = Some(
+        edit.body
+            .unwrap_or_else(|| format!("{existing_text}\n\n[Edited externally in Gmail Web]")),
+    );
+    outgoing.html = match edit.html {
+        Some(html) => Some(html),
+        None if explicit_body || !had_real_html => None,
+        None => mime_parsed
+            .as_ref()
+            .and_then(|p| p.html.as_ref())
+            .map(|h| format!("{h}<p>[Edited externally in Gmail Web]</p>")),
+    };
+
+    if let Some(p) = mime_parsed {
+        for att in p.attachments {
+            if att.content_id.is_some() && outgoing.html.is_some() {
+                outgoing.inline.push(att);
+            } else {
+                outgoing.attachments.push(att);
+            }
+        }
+    }
+
+    let raw = mailtide_mime::compose(
+        &outgoing,
+        &ComposeOptions {
+            purpose: Purpose::Draft,
+            max_bytes: None,
+        },
+    )
+    .map_err(|e| format!("compose failed: {e}"))?
+    .raw;
+    Ok((raw, !edit.keep_tracking_id))
+}
+
 async fn handle_web_draft_edit(
     ctx: &Arc<AppContext>,
     raw_email: &str,
@@ -917,7 +1179,7 @@ async fn handle_web_draft_edit(
     let Ok(edit) = serde_json::from_slice::<WebDraftEditBody>(body_bytes) else {
         return err_reply(StatusCode::BAD_REQUEST, "Invalid web-edit payload");
     };
-    let saved = {
+    let (msg_id, thread_id, history_id, should_push, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let paused = guard.global_faults.push_paused;
         let Some(acc) = guard.accounts.get_mut(&email) else {
@@ -930,107 +1192,51 @@ async fn handle_web_draft_edit(
             return err_reply(StatusCode::NOT_FOUND, "Draft message not found");
         };
 
-        let mime_parsed = mailtide_mime::parse(&old_msg.raw).ok();
-        let mut outgoing = OutgoingMessage::new(
-            Address {
-                name: None,
-                email: email.clone(),
-            },
-            now_ms().div_euclid(1000),
-        );
-        let to_list = edit.to.unwrap_or_else(|| old_msg.to.clone());
-        let cc_list = edit.cc.unwrap_or_else(|| old_msg.cc.clone());
-        outgoing.to = to_list.iter().map(|s| parse_single_address(s)).collect();
-        outgoing.cc = cc_list.iter().map(|s| parse_single_address(s)).collect();
-        if let Some(bcc_list) = edit.bcc {
-            outgoing.bcc = bcc_list.iter().map(|s| parse_single_address(s)).collect();
-        }
-        outgoing.subject = Some(edit.subject.unwrap_or_else(|| old_msg.subject.clone()));
-
-        // Preserve In-Reply-To and References just as Gmail Web does.
-        if let Some(ref p) = mime_parsed {
-            for (k, v) in &p.headers {
-                if k.eq_ignore_ascii_case("In-Reply-To")
-                    && let Ok(mid) = MessageId::parse(v)
-                {
-                    outgoing.in_reply_to = Some(mid);
-                } else if k.eq_ignore_ascii_case("References") {
-                    for token in v.split_whitespace() {
-                        if let Ok(mid) = MessageId::parse(token) {
-                            outgoing.references.push(mid);
-                        }
-                    }
-                }
-            }
-        }
-        if edit.keep_tracking_id {
-            outgoing.tracking_id = mailtide_mime::tracking_id(&old_msg.raw);
-        }
-        let existing_text = mime_parsed
-            .as_ref()
-            .and_then(|p| p.text.clone())
-            .unwrap_or_default();
-        outgoing.text = Some(
-            edit.body
-                .unwrap_or_else(|| format!("{existing_text}\n\n[Edited externally in Gmail Web]")),
-        );
-        outgoing.html = edit.html.or_else(|| mime_parsed.and_then(|p| p.html));
-
-        let raw = match mailtide_mime::compose(
-            &outgoing,
-            &ComposeOptions {
-                purpose: Purpose::Draft,
-                max_bytes: None,
-            },
-        ) {
-            Ok(c) => c.raw,
-            Err(e) => return err_reply(StatusCode::BAD_REQUEST, &format!("compose failed: {e}")),
+        let (raw, strip_tracking) = match build_web_draft_edit_raw(&email, &old_msg, edit) {
+            Ok(pair) => pair,
+            Err(e) => return err_reply(StatusCode::BAD_REQUEST, &e),
         };
 
         let Some((deleted_mid, new_msg, evs)) =
-            acc.update_draft(did, &raw, Some(old_msg.thread_id), !edit.keep_tracking_id)
+            acc.update_draft(did, &raw, Some(old_msg.thread_id), strip_tracking)
         else {
             return err_reply(StatusCode::NOT_FOUND, "Draft not found");
         };
         let should_push = !paused && !acc.faults.push_paused;
-        (
-            acc.meta(),
-            deleted_mid,
-            new_msg,
-            evs,
-            acc.history_id,
-            should_push,
-        )
+        let msg_id = new_msg.id.clone();
+        let thread_id = new_msg.thread_id.clone();
+        let history_id = acc.history_id;
+        let ack = ctx.persist.enqueue_delta(AccountDelta {
+            email: email.clone(),
+            meta: Box::new(acc.meta()),
+            upsert_messages: vec![new_msg],
+            delete_messages: vec![deleted_mid],
+            upsert_drafts: vec![(did.to_owned(), msg_id.clone())],
+            delete_drafts: Vec::new(),
+            append_history: evs,
+            append_sent: Vec::new(),
+            prune_history_below: None,
+        });
+        (msg_id, thread_id, history_id, should_push, ack)
     };
-    ctx.persist
-        .save_delta(
-            &email,
-            &saved.0,
-            std::slice::from_ref(&saved.2),
-            &[saved.1],
-            &[(did.to_owned(), saved.2.id.clone())],
-            &[],
-            &saved.3,
-            &[],
-        )
-        .await;
-    if saved.5 {
-        ctx.push.notify(email, saved.4);
+    ack.finish().await;
+    if should_push {
+        ctx.push.notify(email, history_id);
     }
     json_reply(
         StatusCode::OK,
         &json!({
             "draft_id": did,
-            "message_id": saved.2.id,
-            "thread_id": saved.2.thread_id,
-            "history_id": saved.4,
+            "message_id": msg_id,
+            "thread_id": thread_id,
+            "history_id": history_id,
         }),
     )
 }
 
 async fn handle_web_draft_send(ctx: &Arc<AppContext>, raw_email: &str, did: &str) -> HttpReply {
     let email = raw_email.trim().to_ascii_lowercase();
-    let saved = {
+    let (msg_id, thread_id, history_id, should_push, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let paused = guard.global_faults.push_paused;
         let Some(acc) = guard.accounts.get_mut(&email) else {
@@ -1040,44 +1246,39 @@ async fn handle_web_draft_send(ctx: &Arc<AppContext>, raw_email: &str, did: &str
             return err_reply(StatusCode::NOT_FOUND, "Draft not found");
         };
         let should_push = !paused && !acc.faults.push_paused;
-        (
-            acc.meta(),
-            old_mid,
-            sent_msg,
-            evs,
-            rec,
-            acc.history_id,
-            should_push,
-        )
+        let msg_id = sent_msg.id.clone();
+        let thread_id = sent_msg.thread_id.clone();
+        let history_id = acc.history_id;
+        let ack = ctx.persist.enqueue_delta(AccountDelta {
+            email: email.clone(),
+            meta: Box::new(acc.meta()),
+            upsert_messages: vec![sent_msg],
+            delete_messages: vec![old_mid],
+            upsert_drafts: Vec::new(),
+            delete_drafts: vec![did.to_owned()],
+            append_history: evs,
+            append_sent: vec![rec],
+            prune_history_below: None,
+        });
+        (msg_id, thread_id, history_id, should_push, ack)
     };
-    ctx.persist
-        .save_delta(
-            &email,
-            &saved.0,
-            std::slice::from_ref(&saved.2),
-            &[saved.1],
-            &[],
-            &[did.to_owned()],
-            &saved.3,
-            &[saved.4],
-        )
-        .await;
-    if saved.6 {
-        ctx.push.notify(email, saved.5);
+    ack.finish().await;
+    if should_push {
+        ctx.push.notify(email, history_id);
     }
     json_reply(
         StatusCode::OK,
         &json!({
-            "sent_message_id": saved.2.id,
-            "thread_id": saved.2.thread_id,
-            "history_id": saved.5,
+            "sent_message_id": msg_id,
+            "thread_id": thread_id,
+            "history_id": history_id,
         }),
     )
 }
 
 async fn handle_web_draft_discard(ctx: &Arc<AppContext>, raw_email: &str, did: &str) -> HttpReply {
     let email = raw_email.trim().to_ascii_lowercase();
-    let saved = {
+    let (history_id, should_push, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let paused = guard.global_faults.push_paused;
         let Some(acc) = guard.accounts.get_mut(&email) else {
@@ -1087,27 +1288,27 @@ async fn handle_web_draft_discard(ctx: &Arc<AppContext>, raw_email: &str, did: &
             return err_reply(StatusCode::NOT_FOUND, "Draft not found");
         };
         let should_push = !paused && !acc.faults.push_paused;
-        (acc.meta(), old_mid, ev, acc.history_id, should_push)
+        let history_id = acc.history_id;
+        let ack = ctx.persist.enqueue_delta(AccountDelta {
+            email: email.clone(),
+            meta: Box::new(acc.meta()),
+            upsert_messages: Vec::new(),
+            delete_messages: vec![old_mid],
+            upsert_drafts: Vec::new(),
+            delete_drafts: vec![did.to_owned()],
+            append_history: ev.into_iter().collect(),
+            append_sent: Vec::new(),
+            prune_history_below: None,
+        });
+        (history_id, should_push, ack)
     };
-    let hist: Vec<_> = saved.2.into_iter().collect();
-    ctx.persist
-        .save_delta(
-            &email,
-            &saved.0,
-            &[],
-            &[saved.1],
-            &[],
-            &[did.to_owned()],
-            &hist,
-            &[],
-        )
-        .await;
-    if saved.4 {
-        ctx.push.notify(email, saved.3);
+    ack.finish().await;
+    if should_push {
+        ctx.push.notify(email, history_id);
     }
     json_reply(
         StatusCode::OK,
-        &json!({ "discarded": did, "history_id": saved.3 }),
+        &json!({ "discarded": did, "history_id": history_id }),
     )
 }
 
@@ -1117,36 +1318,51 @@ async fn handle_external_label_create(
     body_bytes: &Bytes,
 ) -> HttpReply {
     let email = raw_email.trim().to_ascii_lowercase();
-    let body: Value = serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
-    let Some(name) = body.get("name").and_then(Value::as_str) else {
+    let Ok(body) = serde_json::from_slice::<Value>(body_bytes) else {
+        return err_reply(StatusCode::BAD_REQUEST, "Invalid JSON body");
+    };
+    let Some(name) = body
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
         return err_reply(StatusCode::BAD_REQUEST, "name is required");
     };
     let color = body.get("color").filter(|v| !v.is_null()).cloned();
-    let (def, meta) = {
+    let (def, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let (acc, _) = guard.ensure_account(&email);
         let lid = acc.ensure_label(name, color);
-        (acc.labels[&lid].clone(), acc.meta())
+        let Some(def) = acc.labels.get(&lid).cloned() else {
+            return err_reply(StatusCode::INTERNAL_SERVER_ERROR, "Label creation failed");
+        };
+        let ack = enqueue_meta_if_enabled(ctx, &email, acc.meta());
+        (def, ack)
     };
-    ctx.persist
-        .save_delta(&email, &meta, &[], &[], &[], &[], &[], &[])
-        .await;
+    ack.finish().await;
     json_reply(StatusCode::OK, &def)
 }
 
 async fn handle_expire_history(ctx: &Arc<AppContext>, raw_email: &str) -> HttpReply {
     let email = raw_email.trim().to_ascii_lowercase();
-    let (history_id, floor, meta, should_push) = {
+    let (history_id, floor, should_push, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let paused = guard.global_faults.push_paused;
         let (acc, _) = guard.ensure_account(&email);
         acc.expire_history();
         let should_push = !paused && !acc.faults.push_paused;
-        (acc.history_id, acc.history_floor, acc.meta(), should_push)
+        let history_id = acc.history_id;
+        let floor = acc.history_floor;
+        let ack = if ctx.persist.is_enabled() {
+            let mut delta = AccountDelta::meta_only(email.clone(), acc.meta());
+            delta.prune_history_below = Some(floor);
+            ctx.persist.enqueue_delta(delta)
+        } else {
+            PersistAck::noop()
+        };
+        (history_id, floor, should_push, ack)
     };
-    ctx.persist
-        .save_delta(&email, &meta, &[], &[], &[], &[], &[], &[])
-        .await;
+    ack.finish().await;
     if should_push {
         ctx.push.notify(email, history_id);
     }
@@ -1198,15 +1414,14 @@ async fn handle_account_faults(
     let Ok(patch) = serde_json::from_slice::<AccountFaultsPatch>(body_bytes) else {
         return err_reply(StatusCode::BAD_REQUEST, "Invalid faults patch JSON");
     };
-    let (faults, meta) = {
+    let (faults, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let (acc, _) = guard.ensure_account(&email);
         apply_fault_patch(acc, patch);
-        (acc.faults.clone(), acc.meta())
+        let ack = enqueue_meta_if_enabled(ctx, &email, acc.meta());
+        (acc.faults.clone(), ack)
     };
-    ctx.persist
-        .save_delta(&email, &meta, &[], &[], &[], &[], &[], &[])
-        .await;
+    ack.finish().await;
     json_reply(StatusCode::OK, &faults)
 }
 
@@ -1254,15 +1469,14 @@ fn apply_fault_patch(acc: &mut AccountState, patch: AccountFaultsPatch) {
 
 async fn handle_clear_account_faults(ctx: &Arc<AppContext>, raw_email: &str) -> HttpReply {
     let email = raw_email.trim().to_ascii_lowercase();
-    let (faults, meta) = {
+    let (faults, ack) = {
         let mut guard = ctx.state.lock().expect("state lock");
         let (acc, _) = guard.ensure_account(&email);
         acc.faults = AccountFaults::clean();
-        (acc.faults.clone(), acc.meta())
+        let ack = enqueue_meta_if_enabled(ctx, &email, acc.meta());
+        (acc.faults.clone(), ack)
     };
-    ctx.persist
-        .save_delta(&email, &meta, &[], &[], &[], &[], &[], &[])
-        .await;
+    ack.finish().await;
     json_reply(StatusCode::OK, &faults)
 }
 

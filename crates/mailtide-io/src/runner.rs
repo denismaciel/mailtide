@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use tracing::Instrument as _;
 
 use mailtide::command::{Command, CommandKind, GmailCall, GmailRequest};
@@ -28,6 +30,7 @@ use mailtide::search::SearchScope;
 use mailtide::status::{AccountStatus, ForgetOutcome, ResumeOutcome, Status, TrackOutcome};
 use mailtide::thread::ThreadView;
 use mailtide::{Engine, EngineConfig};
+use mailtide_gmail::errors::ClassifiedError;
 use mailtide_gmail::request::{self, RequestConfig};
 use mailtide_gmail::{decode, errors, headers};
 use mailtide_store::{Store, StoreError};
@@ -221,6 +224,26 @@ pub struct SyncReport {
     pub status: Option<Status>,
 }
 
+/// Per-command metric delta accumulated by concurrent in-flight tasks.
+#[derive(Clone, Copy, Default)]
+struct CommandMetrics {
+    imported: u32,
+    gmail_requests: u32,
+    failed_requests: u32,
+    last_failure: Option<&'static str>,
+}
+
+impl SyncReport {
+    fn merge(&mut self, metrics: CommandMetrics) {
+        self.imported += metrics.imported;
+        self.gmail_requests += metrics.gmail_requests;
+        self.failed_requests += metrics.failed_requests;
+        if let Some(failure) = metrics.last_failure {
+            self.last_failure = Some(failure);
+        }
+    }
+}
+
 /// Why a run stopped (review #16): expected outcomes, not errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
@@ -412,7 +435,7 @@ const DIRECT_CALL: CommandId = CommandId {
 /// One Gmail response, decoded into the engine's terms.
 enum Outcome {
     Event(EventKind),
-    Failed(Failure),
+    Failed(Failure, Option<ClassifiedError>),
     NotSent(Failure),
     DispatchExpired,
     /// The request may have reached Gmail, but no answer came back (a
@@ -420,6 +443,15 @@ enum Outcome {
     Unanswered(String),
     /// Gmail answered but the content couldn't be stored.
     StoreFailed(BlobError),
+}
+
+/// Commands that can execute concurrently in the engine loop.
+enum AsyncCommand {
+    Gmail(GmailCall),
+    DeleteBlob {
+        account: AccountId,
+        message: MessageId,
+    },
 }
 
 /// What the quota gate made of one request.
@@ -439,6 +471,7 @@ pub(crate) struct DirectCallResponse {
     pub(crate) cleanup: Option<RunError>,
     pub(crate) retry_at: Option<Timestamp>,
     pub(crate) not_sent: bool,
+    pub(crate) classified: Option<ClassifiedError>,
 }
 
 #[derive(Clone, Copy)]
@@ -930,7 +963,7 @@ where
         ids: &[MessageId],
         budget: Duration,
     ) -> Result<Vec<(MessageId, Checked)>, RunError> {
-        let deadline = Instant::now() + budget;
+        let deadline = crate::deadline_from_now(budget);
         let views = self
             .store
             .messages(account, ids)
@@ -1100,19 +1133,18 @@ where
             request,
             priority,
         };
-        let mut report = SyncReport::default();
+        let mut metrics = CommandMetrics::default();
         let (outcome, mut cleanup) = loop {
             match self
-                .attempt(DIRECT_CALL, &call, &mut report, send_before)
+                .attempt(DIRECT_CALL, &call, &mut metrics, send_before)
                 .await?
             {
                 Attempt::Done { outcome, cleanup } => break (outcome, cleanup),
                 Attempt::Deferred(until) => {
-                    let wait = Duration::from_millis(
-                        u64::try_from(until.0 - self.clock.now().0).unwrap_or(0),
-                    );
+                    let wait = crate::duration_until(until, self.clock.now());
                     if !matches!(timing, DirectTiming::WaitUntil(deadline)
-                        if self.clock.can_wait() && Instant::now() + wait < deadline)
+                        if self.clock.can_wait()
+                            && crate::fits_before_deadline(Instant::now(), wait, deadline))
                     {
                         return Err(CallError::Deferred(QuotaDeferred { until }));
                     }
@@ -1122,11 +1154,18 @@ where
         };
         let mut retry_at = None;
         let not_sent = matches!(outcome, Outcome::NotSent(_));
+        let mut classified = None;
         let outcome = match outcome {
             Outcome::Event(event) => Ok(event),
             Outcome::Unanswered(detail) => Err(CallError::OutcomeUnknown(detail)),
             Outcome::DispatchExpired => return cleanup.map_or(Ok(None), |error| Err(error.into())),
-            Outcome::Failed(failure) | Outcome::NotSent(failure) => Err(self
+            Outcome::Failed(failure, details) => {
+                classified = details;
+                Err(self
+                    .direct_failure(account, failure, &mut cleanup, &mut retry_at)
+                    .await)
+            }
+            Outcome::NotSent(failure) => Err(self
                 .direct_failure(account, failure, &mut cleanup, &mut retry_at)
                 .await),
             Outcome::StoreFailed(error) => match blob_failure(error) {
@@ -1141,6 +1180,7 @@ where
             cleanup,
             retry_at,
             not_sent,
+            classified,
         }))
     }
 
@@ -1159,7 +1199,8 @@ where
                 let seed = mailtide::ids::stable_hash(account.as_str().as_bytes())
                     ^ u64::try_from(now.0).unwrap_or(0);
                 if let Some(cooldown) = Backoff::DEFAULT.cooldown(&failure, account, now, seed) {
-                    let deadline = Some(Instant::now() + self.config.writes.request_timeout);
+                    let deadline =
+                        Some(crate::deadline_from_now(self.config.writes.request_timeout));
                     match before_budget(deadline, self.quota.cool_down_until(cooldown)).await {
                         None => {
                             cleanup.get_or_insert(RunError::Quota(
@@ -1340,9 +1381,9 @@ where
                 | TimerKind::Drafts
                 | TimerKind::Audit => false,
             })
-            .map(|(_, at)| Duration::from_millis(u64::try_from(at.0 - now.0).unwrap_or(0)))
+            .map(|(_, at)| crate::duration_until(*at, now))
             .min()
-            .filter(|wait| Instant::now() + *wait < deadline)
+            .filter(|wait| crate::fits_before_deadline(Instant::now(), *wait, deadline))
     }
 
     async fn run_inner(
@@ -1353,7 +1394,7 @@ where
     ) -> Result<RunOutcome, RunError> {
         let started = Instant::now();
         let mut reported = started;
-        let deadline = started + budget;
+        let deadline = crate::checked_deadline(started, budget);
         let Some(mut engine) = self.claim_engine(account).await? else {
             return Ok(RunOutcome {
                 report: SyncReport::default(),
@@ -1366,22 +1407,15 @@ where
         };
         let mut queue: VecDeque<Command> = engine.start(self.clock.now()).into();
         let mut timers: BTreeMap<TimerKind, Timestamp> = BTreeMap::new();
+        let mut in_flight = FuturesUnordered::new();
         loop {
             while let Some(command) = queue.pop_front() {
                 if let Some(stop) = stopped(&engine) {
-                    // The engine stopped (blocked or superseded) but may have
-                    // queued guarded commits, e.g. the block itself: apply
-                    // them so the outcome is durable; the store rejects any
-                    // that are stale.
+                    drop(in_flight);
                     queue.push_front(command);
-                    let refused = self.flush_commits(&mut queue, &mut report).await?;
-                    // A block the store refused never happened: another
-                    // engine holds the account.
-                    let stop = match (stop, refused) {
-                        (StopReason::Blocked(_), Some(_)) => StopReason::Superseded,
-                        (stop, _) => stop,
-                    };
-                    return Ok(finish(report, &engine, stop));
+                    return self
+                        .finish_stopped(&mut queue, &mut report, &engine, stop)
+                        .await;
                 }
                 // Complete the durable effects of responses already received.
                 if Instant::now() >= deadline
@@ -1392,54 +1426,54 @@ where
                 {
                     continue;
                 }
-                if let Some(progress) = progress
-                    && reported.elapsed() >= PROGRESS_EVERY
-                {
-                    reported = Instant::now();
-                    progress(&Progress {
-                        commits: report.commits,
-                        imported: report.imported,
-                        gmail_requests: report.gmail_requests,
-                        elapsed: started.elapsed(),
-                    });
-                }
+                maybe_report_progress(progress, &mut reported, &report, started);
                 let id = command.id;
                 match command.kind {
                     CommandKind::Schedule { timer, at } => {
                         timers.insert(timer, at);
                     }
                     CommandKind::ReportStatus(status) => report.status = Some(status),
-                    kind @ (CommandKind::Gmail(_)
-                    | CommandKind::Commit(_)
+                    CommandKind::Gmail(call) => {
+                        in_flight.push(self.execute_async(id, AsyncCommand::Gmail(call)));
+                    }
+                    CommandKind::DeleteBlob { account, message } => {
+                        in_flight.push(
+                            self.execute_async(id, AsyncCommand::DeleteBlob { account, message }),
+                        );
+                    }
+                    kind @ (CommandKind::Commit(_)
                     | CommandKind::AdvanceAudit(_)
                     | CommandKind::ClaimJobs { .. }
-                    | CommandKind::DeleteBlob { .. }
                     | CommandKind::RunSubmissions { .. }) => {
-                        if let Some(event) = self.execute(id, kind, &mut report, deadline).await? {
-                            enqueue_followups(
-                                &mut queue,
-                                engine.handle(Event {
-                                    now: self.clock.now(),
-                                    kind: event,
-                                }),
-                            );
+                        if let Some(event) =
+                            self.execute_sync(id, kind, &mut report, deadline).await?
+                        {
+                            feed_event(&mut engine, &mut queue, self.clock.now(), event);
                         }
                     }
                 }
             }
             if let Some(stop) = stopped(&engine) {
+                drop(in_flight);
                 return Ok(finish(report, &engine, stop));
+            }
+            if !in_flight.is_empty() {
+                if let Some(result) =
+                    next_in_flight(&mut in_flight, progress, &mut reported, &report, started).await
+                {
+                    let (event, metrics) = result?;
+                    report.merge(metrics);
+                    if let Some(event) = event {
+                        feed_event(&mut engine, &mut queue, self.clock.now(), event);
+                    }
+                }
+                continue;
             }
             if Instant::now() >= deadline {
                 return Ok(finish(report, &engine, StopReason::BudgetExhausted));
             }
             let clock = self.clock.now();
-            let due: Vec<TimerKind> = timers
-                .iter()
-                .filter(|(_, at)| **at <= clock)
-                .map(|(timer, _)| *timer)
-                .collect();
-            if due.is_empty() {
+            if !fire_due_timers(&mut timers, &mut engine, &mut queue, clock) {
                 if let Some(wait) = self.due_soon(&timers, clock, deadline) {
                     pause(wait, progress, &report, started).await;
                     reported = Instant::now();
@@ -1448,14 +1482,22 @@ where
                 let stop = idle_stop(&engine, timers.values().copied().min(), clock);
                 return Ok(finish(report, &engine, stop));
             }
-            for timer in due {
-                timers.remove(&timer);
-                queue.extend(engine.handle(Event {
-                    now: clock,
-                    kind: EventKind::TimerFired { timer },
-                }));
-            }
         }
+    }
+
+    async fn finish_stopped(
+        &self,
+        queue: &mut VecDeque<Command>,
+        report: &mut SyncReport,
+        engine: &Engine,
+        stop: StopReason,
+    ) -> Result<RunOutcome, RunError> {
+        let refused = self.flush_commits(queue, report).await?;
+        let stop = match (stop, refused) {
+            (StopReason::Blocked(_), Some(_)) => StopReason::Superseded,
+            (stop, _) => stop,
+        };
+        Ok(finish(std::mem::take(report), engine, stop))
     }
 
     /// Apply the queued commits of a stopped engine; drop everything else.
@@ -1468,7 +1510,7 @@ where
         while let Some(command) = queue.pop_front() {
             if matches!(command.kind, CommandKind::Commit(_))
                 && let Some(EventKind::CommitRejected { reason, .. }) = self
-                    .execute(command.id, command.kind, report, Instant::now())
+                    .execute_sync(command.id, command.kind, report, Instant::now())
                     .await?
             {
                 refused = Some(reason);
@@ -1477,8 +1519,45 @@ where
         Ok(refused)
     }
 
-    /// Perform one command; `None` if it produces no event.
-    async fn execute(
+    /// Execute one concurrently-runnable command (`Gmail` or `DeleteBlob`).
+    async fn execute_async(
+        &self,
+        id: CommandId,
+        kind: AsyncCommand,
+    ) -> Result<(Option<EventKind>, CommandMetrics), RunError> {
+        let mut metrics = CommandMetrics::default();
+        match kind {
+            AsyncCommand::Gmail(call) => {
+                let event = self.gmail(id, call, &mut metrics).await?;
+                Ok((Some(event), metrics))
+            }
+            AsyncCommand::DeleteBlob { account, message } => {
+                match self.blobs.delete(&blob_key(&account, &message)).await {
+                    Ok(()) => Ok((Some(EventKind::BlobDeleted { command: id }), metrics)),
+                    Err(BlobError::Misconfigured(detail)) => Err(RunError::Blobs(detail)),
+                    Err(error) => {
+                        // Report the failure so Engine::on_failed frees the
+                        // running_jobs slot and retries the cleanup job with
+                        // backoff. No error text: it can carry the object path.
+                        tracing::warn!("blob delete failed; it is retried");
+                        metrics.failed_requests += 1;
+                        metrics.last_failure = Some("blob_store");
+                        Ok((
+                            Some(EventKind::RequestFailed {
+                                command: id,
+                                failure: blob_failure(error)?,
+                            }),
+                            metrics,
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Perform one serialized command (`Commit`, `AdvanceAudit`, `ClaimJobs`,
+    /// `RunSubmissions`); `None` if it produces no event.
+    async fn execute_sync(
         &self,
         id: CommandId,
         kind: CommandKind,
@@ -1486,7 +1565,6 @@ where
         deadline: Instant,
     ) -> Result<Option<EventKind>, RunError> {
         match kind {
-            CommandKind::Gmail(call) => self.gmail(id, call, report).await.map(Some),
             CommandKind::AdvanceAudit(request) => self
                 .store
                 .advance_audit(&request)
@@ -1555,17 +1633,10 @@ where
                     refresh,
                 }))
             }
-            CommandKind::DeleteBlob { account, message } => {
-                if let Ok(()) = self.blobs.delete(&blob_key(&account, &message)).await {
-                    Ok(Some(EventKind::BlobDeleted { command: id }))
-                } else {
-                    // The job stays claimed; the next run releases and
-                    // retries it. No error text: it can carry the object path.
-                    tracing::warn!("blob delete failed; it is retried");
-                    Ok(None)
-                }
-            }
-            CommandKind::Schedule { .. } | CommandKind::ReportStatus(_) => Ok(None),
+            CommandKind::Gmail(_)
+            | CommandKind::DeleteBlob { .. }
+            | CommandKind::Schedule { .. }
+            | CommandKind::ReportStatus(_) => Ok(None),
         }
     }
 
@@ -1594,7 +1665,7 @@ where
         &self,
         command: CommandId,
         call: GmailCall,
-        report: &mut SyncReport,
+        metrics: &mut CommandMetrics,
     ) -> Result<EventKind, RunError> {
         if matches!(call.request, GmailRequest::MessagesSend { .. }) {
             return Err(RunError::Invariant(
@@ -1611,7 +1682,7 @@ where
                 }),
             });
         }
-        let outcome = match self.attempt(command, &call, report, None).await? {
+        let outcome = match self.attempt(command, &call, metrics, None).await? {
             Attempt::Deferred(until) => return Ok(EventKind::RequestDeferred { command, until }),
             Attempt::Done {
                 cleanup: Some(error),
@@ -1624,7 +1695,7 @@ where
         };
         match outcome {
             Outcome::Event(event) => Ok(event),
-            Outcome::Failed(failure) | Outcome::NotSent(failure) => {
+            Outcome::Failed(failure, _) | Outcome::NotSent(failure) => {
                 Ok(EventKind::RequestFailed { command, failure })
             }
             Outcome::DispatchExpired => Err(RunError::Invariant("engine dispatch expired")),
@@ -1669,7 +1740,7 @@ where
         &self,
         command: CommandId,
         call: &GmailCall,
-        report: &mut SyncReport,
+        metrics: &mut CommandMetrics,
         send_before: Option<DispatchDeadline>,
     ) -> Result<Attempt, RunError> {
         let topic = match (&call.request, &self.config.watch) {
@@ -1714,64 +1785,28 @@ where
         };
         let sent = Instant::now();
         let outcome = self
-            .perform(call, command, &topic, label_context, report, send_before)
+            .perform(call, command, &topic, label_context, metrics, send_before)
             .await;
         let duration_ms = u64::try_from(sent.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match &outcome {
-            Outcome::Event(EventKind::AuditPageMalformed { .. }) => {
-                request_failed(report, &call.request, "malformed_page", duration_ms);
-            }
-            Outcome::Event(_) => tracing::debug!(
-                request = request_kind(&call.request),
-                cost = call.cost.0,
-                duration_ms,
-                "gmail request"
-            ),
-            Outcome::Failed(Failure::NotFound)
-                if matches!(call.request, GmailRequest::GetLabel { .. }) => {}
-            Outcome::Failed(failure) | Outcome::NotSent(failure) => {
-                request_failed(report, &call.request, failure_kind(failure), duration_ms);
-            }
-            // For retrying, an unanswered request is a transient failure.
-            Outcome::Unanswered(_) => {
-                request_failed(report, &call.request, "transient", duration_ms);
-            }
-            // No error text: it can carry the object path.
-            Outcome::StoreFailed(error) => {
-                report.failed_requests += 1;
-                report.last_failure = Some("blob_store");
-                tracing::warn!(
-                    request = request_kind(&call.request),
-                    error = if matches!(error, BlobError::Misconfigured(_)) {
-                        "misconfigured"
-                    } else {
-                        "unavailable"
-                    },
-                    "blob write failed"
-                );
-            }
-            Outcome::DispatchExpired => {}
-        }
+        record_attempt_outcome(metrics, &call.request, &outcome, duration_ms);
         let bytes = match &outcome {
             Outcome::Event(EventKind::MessageImported { message, .. }) => message.size,
-            Outcome::Event(_)
-            | Outcome::Failed(_)
-            | Outcome::NotSent(_)
-            | Outcome::DispatchExpired
-            | Outcome::Unanswered(_)
-            | Outcome::StoreFailed(_) => 0,
+            _ => 0,
         };
         // After a possible send, preserve the disposition even past the
         // budget. Otherwise an expired budget can abandon the unused lease.
-        let raw_send = matches!(call.request, GmailRequest::MessagesSend { .. });
-        let release_budget = if raw_send {
-            Some(Instant::now() + self.config.writes.request_timeout)
+        let send_request = matches!(
+            call.request,
+            GmailRequest::MessagesSend { .. } | GmailRequest::SendDraft { .. }
+        );
+        let release_budget = if send_request {
+            Some(crate::deadline_from_now(self.config.writes.request_timeout))
         } else {
             budget.filter(|_| matches!(&outcome, Outcome::DispatchExpired | Outcome::NotSent(_)))
         };
         let cleanup = held.release(bytes, self.clock.now(), release_budget).await;
         let cleanup = cleanup.or_else(|| {
-            (raw_send && held.lease.is_some())
+            (send_request && held.lease.is_some())
                 .then(|| RunError::Quota("send lease release exceeded the request timeout".into()))
         });
         Ok(Attempt::Done { outcome, cleanup })
@@ -1783,7 +1818,7 @@ where
         command: CommandId,
         topic: &str,
         label_context: (u64, Vec<LabelId>),
-        report: &mut SyncReport,
+        metrics: &mut CommandMetrics,
         send_before: Option<DispatchDeadline>,
     ) -> Outcome {
         let account = &call.account;
@@ -1800,45 +1835,75 @@ where
         let config = RequestConfig {
             watch_topic: topic.to_owned(),
         };
+        let requests = request::build(gmail_request, &config);
+        let total_requests = requests.len();
+        let multi_modify = total_requests > 1 && matches!(gmail_request, GmailRequest::Modify(_));
         let mut last = None;
-        for http in request::build(gmail_request, &config) {
-            if last.is_none() && send_before.is_some_and(DispatchDeadline::expired) {
+        let mut any_sent = false;
+        let mut not_found = 0_usize;
+        for http in requests {
+            if !any_sent && send_before.is_some_and(DispatchDeadline::expired) {
                 return Outcome::DispatchExpired;
             }
-            report.gmail_requests += 1;
+            metrics.gmail_requests += 1;
             let transport = self.transport.send(http, &token);
-            let reply = if matches!(gmail_request, GmailRequest::MessagesSend { .. }) {
+            let reply = if matches!(
+                gmail_request,
+                GmailRequest::MessagesSend { .. } | GmailRequest::SendDraft { .. }
+            ) {
                 tokio::time::timeout(self.config.writes.request_timeout, transport)
                     .await
                     .unwrap_or_else(|_| {
-                        Err(TransportError::OutcomeUnknown(
-                            "messages.send timed out".into(),
-                        ))
+                        Err(TransportError::OutcomeUnknown(format!(
+                            "{} timed out",
+                            request_kind(gmail_request)
+                        )))
                     })
             } else {
                 transport.await
             };
             let response = match reply {
                 Ok(response) => response,
-                Err(TransportError::NotSent(detail)) if last.is_none() => {
+                Err(TransportError::NotSent(detail)) if !any_sent => {
                     return Outcome::NotSent(transient(detail));
                 }
-                Err(TransportError::NotSent(detail)) => return Outcome::Failed(transient(detail)),
+                Err(TransportError::NotSent(detail)) => {
+                    return Outcome::Failed(transient(detail), None);
+                }
                 Err(TransportError::OutcomeUnknown(detail)) => return Outcome::Unanswered(detail),
             };
+            any_sent = true;
             if response.status == 401 {
                 // The token was rejected: the next call mints a fresh one.
                 self.tokens.invalidate(account);
             }
             if !response.is_success() {
+                if multi_modify && response.status == 404 {
+                    not_found += 1;
+                    continue;
+                }
                 return refused(&response, gmail_request, command);
             }
             last = Some(response);
         }
+        if multi_modify && not_found > 0 {
+            if not_found == total_requests {
+                return Outcome::Failed(Failure::NotFound, None);
+            }
+            return Outcome::Failed(
+                Failure::Blocking(BlockingFailure {
+                    class: Blocking::Permanent,
+                    detail: format!(
+                        "404 notFound {not_found} of {total_requests} messages not found"
+                    ),
+                }),
+                None,
+            );
+        }
         let Some(response) = last else {
-            return Outcome::Failed(transient("no request built".into()));
+            return Outcome::Failed(transient("no request built".into()), None);
         };
-        self.decode_response(call, command, &response, label_context, report)
+        self.decode_response(call, command, response, label_context, metrics)
             .await
     }
 
@@ -1846,12 +1911,17 @@ where
         &self,
         call: &GmailCall,
         command: CommandId,
-        response: &mailtide_gmail::http::HttpResponse,
+        response: mailtide_gmail::http::HttpResponse,
         label_context: (u64, Vec<LabelId>),
-        report: &mut SyncReport,
+        metrics: &mut CommandMetrics,
     ) -> Outcome {
         let account = &call.account;
         let gmail_request = &call.request;
+        if let GmailRequest::ImportMessage { id } = gmail_request {
+            return self
+                .decode_import(account, command, id, response.body, metrics)
+                .await;
+        }
         let body = response.body.as_slice();
         let decoded = match gmail_request {
             GmailRequest::GetProfile => {
@@ -1872,18 +1942,10 @@ where
                 Ok(message) if message.id == *id => {
                     Ok(EventKind::MessageFetched { command, message })
                 }
-                Ok(message) => return Outcome::Failed(mismatch(id, &message.id)),
+                Ok(message) => return Outcome::Failed(mismatch(id, &message.id), None),
                 Err(error) => Err(error),
             },
-            // Check the identity before writing anything: a body naming
-            // another message must not be stored under its key.
-            GmailRequest::ImportMessage { id } => match decode::message_raw(body) {
-                Ok(raw) if raw.observation.id == *id => {
-                    return self.import(account, command, raw, report).await;
-                }
-                Ok(raw) => return Outcome::Failed(mismatch(id, &raw.observation.id)),
-                Err(error) => Err(error),
-            },
+            GmailRequest::ImportMessage { .. } => unreachable!("handled above"),
             GmailRequest::ListLabels => {
                 decode::labels_list(body).map(|labels| EventKind::LabelsListed {
                     command,
@@ -1904,7 +1966,7 @@ where
                     EventKind::LabelFetched { command, label }
                 })),
             GmailRequest::GetLabel { .. } => {
-                return Outcome::Failed(transient("unexpected labels.get status".into()));
+                return Outcome::Failed(transient("unexpected labels.get status".into()), None);
             }
             GmailRequest::CreateLabel(_) | GmailRequest::PatchLabel { .. } => {
                 mailtide_gmail::labels::label(body)
@@ -1925,7 +1987,7 @@ where
             | GmailRequest::DeleteDraft { .. }
             | GmailRequest::SendDraft { .. } => match decode_draft(command, gmail_request, body) {
                 Ok(decoded) => decoded,
-                Err(failure) => return Outcome::Failed(failure),
+                Err(failure) => return Outcome::Failed(failure, None),
             },
         };
         match decoded {
@@ -1934,9 +1996,10 @@ where
                 Outcome::Event(EventKind::AuditPageMalformed { command })
             }
             // An unusable catalogue can heal on the next listing.
-            Err(error) if matches!(gmail_request, GmailRequest::ListLabels) => {
-                Outcome::Failed(transient(format!("unusable label listing: {error:?}")))
-            }
+            Err(error) if matches!(gmail_request, GmailRequest::ListLabels) => Outcome::Failed(
+                transient(format!("unusable label listing: {error:?}")),
+                None,
+            ),
             // A success whose answer does not decode may still have changed
             // the mailbox: never report it as refused.
             Err(error) if changes_mailbox(gmail_request) => {
@@ -1945,11 +2008,45 @@ where
             // A malformed body won't heal by waiting: refuse it for good
             // (a job blocks; a sync request blocks the account for an
             // operator) instead of re-fetching forever.
-            Err(error) => Outcome::Failed(Failure::Blocking(BlockingFailure {
+            Err(error) => Outcome::Failed(
+                Failure::Blocking(BlockingFailure {
+                    class: Blocking::Permanent,
+                    detail: format!("undecodable response: {error:?}"),
+                }),
+                None,
+            ),
+        }
+    }
+
+    /// Decode a raw message response off the async executor, verify its id,
+    /// and store it.
+    async fn decode_import(
+        &self,
+        account: &AccountId,
+        command: CommandId,
+        id: &MessageId,
+        body: Vec<u8>,
+        metrics: &mut CommandMetrics,
+    ) -> Outcome {
+        let decoded = tokio::task::spawn_blocking(move || decode::message_raw(&body))
+            .await
+            .map_err(|_| {
+                decode::DecodeError::InvalidJson("raw message decode task panicked".into())
+            });
+        let error = match decoded {
+            Ok(Ok(raw)) if raw.observation.id == *id => {
+                return self.import(account, command, raw, metrics).await;
+            }
+            Ok(Ok(raw)) => return Outcome::Failed(mismatch(id, &raw.observation.id), None),
+            Ok(Err(error)) | Err(error) => error,
+        };
+        Outcome::Failed(
+            Failure::Blocking(BlockingFailure {
                 class: Blocking::Permanent,
                 detail: format!("undecodable response: {error:?}"),
-            })),
-        }
+            }),
+            None,
+        )
     }
 
     /// Store the raw content durably, then report it (review C2).
@@ -1958,16 +2055,17 @@ where
         account: &AccountId,
         command: CommandId,
         raw: decode::RawMessage,
-        report: &mut SyncReport,
+        metrics: &mut CommandMetrics,
     ) -> Outcome {
         let key = blob_key(account, &raw.observation.id);
-        if let Err(error) = self.blobs.put(&key, raw.rfc822.clone()).await {
+        let bytes = Bytes::from(raw.rfc822);
+        if let Err(error) = self.blobs.put_bytes(&key, bytes.clone()).await {
             return Outcome::StoreFailed(error);
         }
-        report.imported += 1;
-        let headers = headers::facts(&raw.rfc822, raw.snippet.as_deref());
-        let size = u64::try_from(raw.rfc822.len()).unwrap_or(u64::MAX);
-        let facts = self.extract_facts(raw.rfc822).await;
+        metrics.imported += 1;
+        let headers = headers::facts(&bytes, raw.snippet.as_deref());
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let facts = self.extract_facts(bytes).await;
         Outcome::Event(EventKind::MessageImported {
             command,
             message: Box::new(ImportedMessage {
@@ -1984,7 +2082,7 @@ where
     /// The facts of the bytes just stored, parsed off the async workers. An
     /// import never fails because of a message's shape: if the extractor
     /// gives up, the message is imported without facts.
-    async fn extract_facts(&self, stored: Vec<u8>) -> Option<Box<MessageFacts>> {
+    async fn extract_facts(&self, stored: Bytes) -> Option<Box<MessageFacts>> {
         let extract = self.extract;
         let extracted = tokio::task::spawn_blocking(move || extract(&stored)).await;
         if extracted.is_err() {
@@ -2102,12 +2200,13 @@ fn refused(
     command: CommandId,
 ) -> Outcome {
     if matches!(request, GmailRequest::MessagesSend { .. }) {
-        return match errors::classify_send(response) {
-            Some(failure) => Outcome::Failed(failure),
+        return match errors::classify_send_detailed(response) {
+            Some(classified) => Outcome::Failed(classified.failure.clone(), Some(classified)),
             None => Outcome::Unanswered(format!("messages.send returned HTTP {}", response.status)),
         };
     }
-    match (errors::classify(response), request) {
+    let classified = errors::classify_detailed(response);
+    match (&classified.failure, request) {
         (Failure::NotFound, GmailRequest::ListHistory { .. }) => {
             Outcome::Event(EventKind::HistoryExpired { command })
         }
@@ -2135,7 +2234,7 @@ fn refused(
         {
             Outcome::Event(EventKind::LabelNameTaken { command })
         }
-        (failure, _) => Outcome::Failed(failure),
+        _ => Outcome::Failed(classified.failure.clone(), Some(classified)),
     }
 }
 
@@ -2173,19 +2272,136 @@ fn blob_failure(error: BlobError) -> Result<Failure, RunError> {
 /// Count and log a failed request (its class only: Gmail's error text can
 /// quote data).
 fn request_failed(
-    report: &mut SyncReport,
+    metrics: &mut CommandMetrics,
     request: &GmailRequest,
     failure: &'static str,
     duration_ms: u64,
 ) {
-    report.failed_requests += 1;
-    report.last_failure = Some(failure);
+    metrics.failed_requests += 1;
+    metrics.last_failure = Some(failure);
     tracing::warn!(
         request = request_kind(request),
         failure,
         duration_ms,
         "gmail request failed"
     );
+}
+
+fn record_attempt_outcome(
+    metrics: &mut CommandMetrics,
+    request: &GmailRequest,
+    outcome: &Outcome,
+    duration_ms: u64,
+) {
+    match outcome {
+        Outcome::Event(EventKind::AuditPageMalformed { .. }) => {
+            request_failed(metrics, request, "malformed_page", duration_ms);
+        }
+        Outcome::Event(_) => tracing::debug!(
+            request = request_kind(request),
+            cost = mailtide::quota::cost(request).0,
+            duration_ms,
+            "gmail request"
+        ),
+        Outcome::Failed(Failure::NotFound, _)
+            if matches!(request, GmailRequest::GetLabel { .. }) => {}
+        Outcome::Failed(failure, _) | Outcome::NotSent(failure) => {
+            request_failed(metrics, request, failure_kind(failure), duration_ms);
+        }
+        // For retrying, an unanswered request is a transient failure.
+        Outcome::Unanswered(_) => {
+            request_failed(metrics, request, "transient", duration_ms);
+        }
+        // No error text: it can carry the object path.
+        Outcome::StoreFailed(error) => {
+            metrics.failed_requests += 1;
+            metrics.last_failure = Some("blob_store");
+            tracing::warn!(
+                request = request_kind(request),
+                error = if matches!(error, BlobError::Misconfigured(_)) {
+                    "misconfigured"
+                } else {
+                    "unavailable"
+                },
+                "blob write failed"
+            );
+        }
+        Outcome::DispatchExpired => {}
+    }
+}
+
+async fn next_in_flight<F, T>(
+    in_flight: &mut FuturesUnordered<F>,
+    progress: Option<&(dyn Fn(&Progress) + Sync)>,
+    reported: &mut Instant,
+    report: &SyncReport,
+    started: Instant,
+) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    if let Some(progress_cb) = progress {
+        loop {
+            let next_tick = crate::checked_deadline(*reported, PROGRESS_EVERY);
+            tokio::select! {
+                biased;
+                item = in_flight.next() => return item,
+                () = tokio::time::sleep_until(next_tick.into()) => {
+                    *reported = Instant::now();
+                    progress_cb(&Progress {
+                        commits: report.commits,
+                        imported: report.imported,
+                        gmail_requests: report.gmail_requests,
+                        elapsed: started.elapsed(),
+                    });
+                }
+            }
+        }
+    }
+    in_flight.next().await
+}
+
+fn fire_due_timers(
+    timers: &mut BTreeMap<TimerKind, Timestamp>,
+    engine: &mut Engine,
+    queue: &mut VecDeque<Command>,
+    now: Timestamp,
+) -> bool {
+    let due: Vec<TimerKind> = timers
+        .iter()
+        .filter(|(_, at)| **at <= now)
+        .map(|(timer, _)| *timer)
+        .collect();
+    if due.is_empty() {
+        return false;
+    }
+    for timer in due {
+        timers.remove(&timer);
+        queue.extend(engine.handle(Event {
+            now,
+            kind: EventKind::TimerFired { timer },
+        }));
+    }
+    true
+}
+
+fn maybe_report_progress(
+    progress: Option<&(dyn Fn(&Progress) + Sync)>,
+    reported: &mut Instant,
+    report: &SyncReport,
+    started: Instant,
+) {
+    if let Some(progress) = progress
+        && reported.elapsed() >= PROGRESS_EVERY
+    {
+        *reported = Instant::now();
+        progress(&Progress {
+            commits: report.commits,
+            imported: report.imported,
+            gmail_requests: report.gmail_requests,
+            elapsed: started.elapsed(),
+        });
+    }
 }
 
 /// Whether `request` changes the mailbox. Read-only mode refuses these
@@ -2217,6 +2433,10 @@ fn changes_mailbox(request: &GmailRequest) -> bool {
         | GmailRequest::Search(_)
         | GmailRequest::GetLabel { .. } => false,
     }
+}
+
+fn feed_event(engine: &mut Engine, queue: &mut VecDeque<Command>, now: Timestamp, kind: EventKind) {
+    enqueue_followups(queue, engine.handle(Event { now, kind }));
 }
 
 fn enqueue_followups(queue: &mut VecDeque<Command>, commands: Vec<Command>) {
@@ -2261,7 +2481,7 @@ async fn pause(
     report: &SyncReport,
     started: Instant,
 ) {
-    let until = Instant::now() + wait;
+    let until = crate::deadline_from_now(wait);
     while Instant::now() < until {
         let step = PROGRESS_EVERY.min(until.saturating_duration_since(Instant::now()));
         tokio::time::sleep(step).await;
@@ -2358,6 +2578,335 @@ mod tests {
                 .await;
             assert_eq!(answer, Err(CallError::ReadOnly));
         }
+    }
+
+    struct FailingDeleteBlobs {
+        mode: BlobError,
+        delete_calls: std::sync::atomic::AtomicU32,
+    }
+
+    impl BlobStore for FailingDeleteBlobs {
+        async fn put(
+            &self,
+            _key: &mailtide::ids::BlobRef,
+            _bytes: Vec<u8>,
+        ) -> Result<(), BlobError> {
+            Ok(())
+        }
+        async fn get(&self, _key: &mailtide::ids::BlobRef) -> Result<Vec<u8>, BlobError> {
+            Err(BlobError::NotFound)
+        }
+        async fn delete(&self, _key: &mailtide::ids::BlobRef) -> Result<(), BlobError> {
+            self.delete_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(self.mode.clone())
+        }
+        async fn delete_account(&self, _account: &AccountId) -> Result<u64, BlobError> {
+            Ok(0)
+        }
+    }
+
+    struct EmptyHistory;
+
+    impl GmailTransport for EmptyHistory {
+        async fn send(
+            &self,
+            request: HttpRequest,
+            _token: &AccessToken,
+        ) -> Result<HttpResponse, TransportError> {
+            let body = if request.path.ends_with("/history") {
+                r#"{"historyId":"10"}"#
+            } else if request.path.ends_with("/labels") {
+                r#"{"labels":[{"id":"INBOX","name":"INBOX","type":"system"},{"id":"SENT","name":"SENT","type":"system"},{"id":"TRASH","name":"TRASH","type":"system"},{"id":"SPAM","name":"SPAM","type":"system"},{"id":"DRAFT","name":"DRAFT","type":"system"}]}"#
+            } else if request.path.ends_with("/drafts") {
+                r#"{"drafts":[]}"#
+            } else {
+                r#"{"historyId":"10"}"#
+            };
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    async fn store_with_blob_cleanups() -> MemoryStore {
+        use mailtide::commit::{Commit, CursorMove, DeletionEvidence, JobPlan, MessageOp};
+        use mailtide::ids::CommitId;
+        use mailtide_store::Store as _;
+
+        let at = Timestamp(1_000);
+        let plan = JobPlan {
+            priority: Priority::Live,
+            import_due_at: at,
+            draft_import_due_at: at,
+            verify_due_at: at,
+            cleanup_due_at: at,
+            deliver_due_at: at,
+            confirm_due_at: at,
+            draft_refresh_due_at: at,
+        };
+        let store = MemoryStore::tracking(&[account()]);
+        let snap = store
+            .claim(&account(), ENGINE_VERSION)
+            .await
+            .expect("claim");
+        let ids = ["m1", "m2", "m3", "m4", "m5", "m6"];
+        let seed = Commit {
+            id: CommitId {
+                epoch: snap.epoch,
+                seq: 1,
+            },
+            account: account(),
+            epoch: snap.epoch,
+            account_generation: snap.account_generation,
+            engine_version: ENGINE_VERSION,
+            cursor: Some(CursorMove {
+                expected: None,
+                to: HistoryId(10),
+            }),
+            claim: None,
+            sync: Some(mailtide::state::SyncState::Live),
+            messages: ids
+                .iter()
+                .map(|id| MessageOp::MarkImported {
+                    observation: mailtide::gmail::MessageObservation {
+                        id: MessageId((*id).into()),
+                        thread_id: ThreadId(format!("t-{id}")),
+                        labels: mailtide::labels::set(["INBOX"]),
+                        checkpoint: HistoryId(10),
+                    },
+                    blob: blob_key(&account(), &MessageId((*id).into())),
+                    size: 10,
+                    internal_date: at,
+                    headers: Box::default(),
+                    facts: None,
+                })
+                .collect(),
+            labels: Vec::new(),
+            account_ops: Vec::new(),
+            job_plan: plan,
+            jobs: Vec::new(),
+            intents: Vec::new(),
+            drafts: Vec::new(),
+        };
+        store.apply(&seed).await.expect("seed");
+        let del = Commit {
+            id: CommitId {
+                epoch: snap.epoch,
+                seq: 2,
+            },
+            account: account(),
+            epoch: snap.epoch,
+            account_generation: snap.account_generation,
+            engine_version: ENGINE_VERSION,
+            cursor: None,
+            claim: None,
+            sync: None,
+            messages: ids
+                .iter()
+                .map(|id| MessageOp::Tombstone {
+                    id: MessageId((*id).into()),
+                    evidence: DeletionEvidence::History { at: HistoryId(11) },
+                })
+                .collect(),
+            labels: Vec::new(),
+            account_ops: Vec::new(),
+            job_plan: plan,
+            jobs: Vec::new(),
+            intents: Vec::new(),
+            drafts: Vec::new(),
+        };
+        store.apply(&del).await.expect("tombstone");
+        store
+    }
+
+    struct SeqTransport {
+        statuses: std::sync::Mutex<VecDeque<u16>>,
+        paths: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl GmailTransport for SeqTransport {
+        async fn send(
+            &self,
+            request: HttpRequest,
+            _token: &AccessToken,
+        ) -> Result<HttpResponse, TransportError> {
+            self.paths.lock().expect("lock").push(request.path);
+            let status = self
+                .statuses
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .expect("status");
+            Ok(HttpResponse {
+                status,
+                headers: Vec::new(),
+                body: if status == 200 {
+                    b"{}".to_vec()
+                } else {
+                    br#"{"error":{"code":404,"message":"Not found","errors":[{"reason":"notFound"}]}}"#.to_vec()
+                },
+            })
+        }
+    }
+
+    fn static_tokens() -> StaticTokens {
+        StaticTokens(BTreeMap::from([(
+            account(),
+            AccessToken {
+                secret: "tok".into(),
+                expires_at: Timestamp(i64::MAX),
+            },
+        )]))
+    }
+
+    fn seq_runner(
+        statuses: &[u16],
+    ) -> Runner<MemoryStore, ObjectBlobs, SeqTransport, LocalGate, StaticTokens> {
+        Runner::new(
+            MemoryStore::tracking(&[account()]),
+            ObjectBlobs::memory(),
+            SeqTransport {
+                statuses: std::sync::Mutex::new(statuses.iter().copied().collect()),
+                paths: std::sync::Mutex::new(Vec::new()),
+            },
+            LocalGate::new(Budget::GMAIL_DEFAULT),
+            static_tokens(),
+            RunnerConfig {
+                access: Access::ReadWrite,
+                engine: EngineConfig::default(),
+                watch: WatchMode::Disabled,
+                log_accounts: LogAccounts::default(),
+                writes: WriteSettings::default(),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn delete_blob_transient_failure_frees_slot_and_misconfigured_fails_run() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let config = RunnerConfig {
+            access: Access::ReadWrite,
+            engine: EngineConfig::default(),
+            watch: WatchMode::Disabled,
+            log_accounts: LogAccounts::default(),
+            writes: WriteSettings::default(),
+        };
+
+        // 1. Transient failure: frees slots so all 6 (> JOB_CONCURRENCY=4) cleanup jobs run.
+        let transient_runner = Runner::new(
+            store_with_blob_cleanups().await,
+            FailingDeleteBlobs {
+                mode: BlobError::Unavailable("s3 timeout".into()),
+                delete_calls: AtomicU32::new(0),
+            },
+            EmptyHistory,
+            LocalGate::new(Budget::GMAIL_DEFAULT),
+            static_tokens(),
+            config.clone(),
+        )
+        .with_clock(crate::Clock::from_fn(|| Timestamp(2_000)));
+        let outcome = transient_runner
+            .run(&account(), Duration::from_secs(5))
+            .await
+            .expect("transient delete failure does not abort run");
+        assert!(matches!(outcome.stop, StopReason::Idle { next: Some(_) }));
+        assert_eq!(
+            transient_runner.blobs().delete_calls.load(Ordering::SeqCst),
+            6,
+            "all 6 cleanup jobs ran (> JOB_CONCURRENCY=4), proving no leaked slots"
+        );
+
+        // 2. Misconfigured blob store: fails the run immediately with RunError::Blobs.
+        let misconfigured_runner = Runner::new(
+            store_with_blob_cleanups().await,
+            FailingDeleteBlobs {
+                mode: BlobError::Misconfigured("bad bucket".into()),
+                delete_calls: AtomicU32::new(0),
+            },
+            EmptyHistory,
+            LocalGate::new(Budget::GMAIL_DEFAULT),
+            static_tokens(),
+            config,
+        )
+        .with_clock(crate::Clock::from_fn(|| Timestamp(2_000)));
+        let err = misconfigured_runner
+            .run(&account(), Duration::from_secs(5))
+            .await
+            .expect_err("misconfigured blob store aborts run");
+        assert_eq!(err, RunError::Blobs("bad bucket".into()));
+    }
+
+    #[tokio::test]
+    async fn multi_request_modify_group_handles_partial_and_total_404_safely() {
+        let group = ModifyGroup {
+            messages: vec![MessageId("m1".into()), MessageId("m2".into())],
+            add: Vec::new(),
+            remove: vec![LabelId("INBOX".into())],
+            versions: Vec::new(),
+        };
+
+        // Partial 404 (m1=200, m2=404): must NOT return NotFound (would tombstone m1).
+        let r1 = seq_runner(&[200, 404]);
+        let res1 = r1
+            .direct_call(
+                &account(),
+                GmailRequest::Modify(group.clone()),
+                Priority::Foreground,
+                crate::deadline_from_now(Duration::from_secs(5)),
+            )
+            .await;
+        assert!(matches!(res1, Err(CallError::Refused(_))), "{res1:?}");
+        assert_eq!(r1.transport().paths.lock().expect("lock").len(), 2);
+
+        // Partial 404 first (m1=404, m2=200): m2 still gets modified (partial progress preserved).
+        let r2 = seq_runner(&[404, 200]);
+        let res2 = r2
+            .direct_call(
+                &account(),
+                GmailRequest::Modify(group.clone()),
+                Priority::Foreground,
+                crate::deadline_from_now(Duration::from_secs(5)),
+            )
+            .await;
+        assert!(matches!(res2, Err(CallError::Refused(_))), "{res2:?}");
+        assert_eq!(r2.transport().paths.lock().expect("lock").len(), 2);
+
+        // All 404 (m1=404, m2=404): returns CallError::NotFound.
+        let r3 = seq_runner(&[404, 404]);
+        let res3 = r3
+            .direct_call(
+                &account(),
+                GmailRequest::Modify(group),
+                Priority::Foreground,
+                crate::deadline_from_now(Duration::from_secs(5)),
+            )
+            .await;
+        assert_eq!(res3, Err(CallError::NotFound));
+    }
+
+    #[test]
+    fn checked_deadline_and_timestamp_helpers_never_overflow() {
+        let now = Instant::now();
+        let far = crate::checked_deadline(now, Duration::MAX);
+        assert!(far > now);
+        assert!(!crate::fits_before_deadline(now, Duration::MAX, far));
+        assert!(crate::fits_before_deadline(
+            now,
+            Duration::from_secs(1),
+            far
+        ));
+        assert_eq!(
+            crate::duration_until(Timestamp(i64::MAX), Timestamp(i64::MIN)),
+            Duration::from_millis(u64::try_from(i64::MAX).expect("i64::MAX fits in u64"))
+        );
+        assert_eq!(
+            crate::duration_until(Timestamp(10), Timestamp(20)),
+            Duration::ZERO
+        );
     }
 }
 

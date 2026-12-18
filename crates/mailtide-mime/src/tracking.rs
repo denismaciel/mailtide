@@ -52,24 +52,32 @@ pub fn tracking_headers(raw: &[u8]) -> usize {
 
 /// The values of the `X-Mailtide-Id` fields of the header block, unfolded.
 fn tracking_fields(raw: &[u8]) -> impl Iterator<Item = Vec<u8>> {
-    let mut fields: Vec<Vec<u8>> = Vec::new();
+    let mut values: Vec<Vec<u8>> = Vec::new();
+    let mut active = false;
     for line in raw.split(|&byte| byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
             break;
         }
-        match (line.first(), fields.last_mut()) {
-            (Some(b' ' | b'\t'), Some(field)) => field.extend_from_slice(line),
-            _ => fields.push(line.to_vec()),
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            if active && let Some(value) = values.last_mut() {
+                value.extend_from_slice(line);
+            }
+            continue;
+        }
+        active = false;
+        if let Some(colon) = line.iter().position(|&byte| byte == b':') {
+            let (name, rest) = line.split_at(colon);
+            if name
+                .trim_ascii()
+                .eq_ignore_ascii_case(TRACKING_HEADER.as_bytes())
+            {
+                values.push(rest.get(1..).unwrap_or_default().to_vec());
+                active = true;
+            }
         }
     }
-    fields.into_iter().filter_map(|field| {
-        let colon = field.iter().position(|&byte| byte == b':')?;
-        let (name, value) = field.split_at(colon);
-        name.trim_ascii()
-            .eq_ignore_ascii_case(TRACKING_HEADER.as_bytes())
-            .then(|| value.get(1..).unwrap_or_default().to_vec())
-    })
+    values.into_iter()
 }
 
 #[cfg(test)]

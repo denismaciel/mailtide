@@ -156,6 +156,7 @@ def build_editable(wheel_directory, config_settings=None, metadata_directory=Non
         temporary = Path(handle.name)
     try:
         shutil.copyfile(artifact, temporary)
+        shutil.copymode(artifact, temporary)
         temporary.replace(destination)
     finally:
         temporary.unlink(missing_ok=True)

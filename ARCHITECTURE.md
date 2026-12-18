@@ -16,7 +16,7 @@ pure, and I/O lives in one driver crate.
                    │        └──▶ mailtide        (pure sans-IO engine)      │
                    │                                                         │
                    │ mailtide-sim   (Gmail simulator, tests only)            │
-                   │ mailtide-mime  (facts, part ranges and composition)     │
+                   │ mailtide-fake  (stateful HTTP fake Gmail server)        │
                    └─────────────────────────────────────────────────────────┘
 ```
 
@@ -30,12 +30,15 @@ pure, and I/O lives in one driver crate.
 | `mailtide-io` | no | Async driver: executes commands over HTTP, enforces the quota gate, writes blobs and extracts their facts at import, applies commits, runs the loop; reads one part with a ranged (or streamed) blob read; refreshes older facts | §3, §6.2, §8 | `routes/agent/index.ts`, `gmail-quota-store/client`, `mail-asset-cache` |
 | `mailtide-mime` | yes | MIME: the facts the driver stores at import, every part of a stored message with its byte range, chunked decoding of one part; composing outgoing messages (`compose`, the `X-Mailtide-Id` tracking id) | §4, §5.5 | `imap/parser.ts`, `driver/outgoing-mime.ts` |
 | `mailtide-sim` | yes | Deterministic Gmail simulator with fault injection, invariant checking, seeded replay | §12 | `imap/testing/memory-server.ts` |
+| `mailtide-fake` | no | Stateful multi-account fake Gmail HTTP server with SQLite persistence, `/_control` API, fault injection, push wakeups, and `/_ui` inspector (exposed via `mailtide.fake` and the `mailtide-fake` CLI) | — | — |
 | `mailtide-py` | — | PyO3 bindings: `mailtide._core` | §11 | — |
 
 ## Python (thin)
 
 `python/mailtide` re-exports `_core`, wraps the async runner's futures as
-coroutines (`_runner.py`), and ships `.pyi` stubs and `py.typed`.
+coroutines (`_runner.py`), ships `.pyi` stubs and `py.typed`, and provides
+`mailtide.fake` (Python wrapper + `mailtide-fake` CLI over `crates/mailtide-fake`)
+and `mailtide.testing` (`FakeGmail` and `ManualClock` helpers for host tests).
 A host:
 
 1. provides a `TokenSource` (e.g. Google domain-wide delegation) and config

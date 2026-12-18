@@ -92,11 +92,28 @@ pub fn same_name(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
+/// If `name` is nested under `ancestor` (case-insensitively and trimmed, as
+/// [`same_name`] compares names), return the suffix of `name.trim()` starting
+/// at the delimiter, keeping its original casing.
+fn strip_ancestor<'a>(name: &'a str, ancestor: &str) -> Option<&'a str> {
+    let name = name.trim();
+    let ancestor = ancestor.trim();
+    if ancestor.is_empty() {
+        return None;
+    }
+    let ancestor_lower = ancestor.to_lowercase();
+    for (idx, ch) in name.char_indices() {
+        if ch == DELIMITER && name[..idx].to_lowercase() == ancestor_lower {
+            return Some(&name[idx..]);
+        }
+    }
+    None
+}
+
 /// Whether `name` is nested, at any depth, under `ancestor`.
 #[must_use]
 pub fn is_under(name: &str, ancestor: &str) -> bool {
-    name.strip_prefix(ancestor)
-        .is_some_and(|rest| rest.starts_with(DELIMITER))
+    strip_ancestor(name, ancestor).is_some()
 }
 
 /// The labels nested, at any depth, under the label named `name`, deepest
@@ -119,12 +136,12 @@ pub fn sublabels<'a>(labels: &'a [Label], name: &str) -> Vec<&'a Label> {
 /// (`A/Subway` is not under `A/Sub`). In the order of `labels`.
 #[must_use]
 pub fn sublabel_renames(labels: &[Label], old: &str, new: &str) -> Vec<(LabelId, String)> {
+    let new = new.trim();
     labels
         .iter()
         .filter_map(|label| {
-            let rest = label.name.strip_prefix(old)?;
-            rest.starts_with(DELIMITER)
-                .then(|| (label.id.clone(), format!("{new}{rest}")))
+            let rest = strip_ancestor(&label.name, old)?;
+            Some((label.id.clone(), format!("{new}{rest}")))
         })
         .collect()
 }
@@ -183,14 +200,15 @@ pub fn plan_rename(
 /// else under `A`, else at the top). Labels at the top are left out.
 #[must_use]
 pub fn parents(labels: &[Label]) -> BTreeMap<LabelId, LabelId> {
-    let by_name: BTreeMap<&str, &LabelId> = labels
+    let by_name: BTreeMap<String, &LabelId> = labels
         .iter()
-        .map(|label| (label.name.as_str(), &label.id))
+        .map(|label| (label.name.trim().to_lowercase(), &label.id))
         .collect();
     labels
         .iter()
         .filter_map(|label| {
-            let mut name = label.name.as_str();
+            let normalized = label.name.trim().to_lowercase();
+            let mut name = normalized.as_str();
             while let Some(above) = parent(name) {
                 if let Some(id) = by_name.get(above) {
                     return Some((label.id.clone(), (*id).clone()));
@@ -305,6 +323,48 @@ mod tests {
             plan_rename(&labels, &id("1"), "AB"),
             Ok(vec![(id("2"), "AB/k".into())]),
             "a sibling name is not under it"
+        );
+    }
+
+    #[test]
+    fn hierarchy_helpers_are_case_insensitive_and_trimmed_and_preserve_suffix_case() {
+        let labels = [
+            label("1", " Work "),
+            label("2", "work/MyProject"),
+            label("3", "WORK/MyProject/Q1"),
+            label("4", "WorkSpace/Other"),
+        ];
+        assert!(is_under("work/MyProject", "Work"));
+        assert!(is_under("  WORK/MyProject/Q1  ", " work "));
+        assert!(!is_under("WorkSpace/Other", "Work"));
+        assert_eq!(
+            sublabels(&labels, "work")
+                .into_iter()
+                .map(|l| l.id.clone())
+                .collect::<Vec<_>>(),
+            vec![id("3"), id("2")]
+        );
+        assert_eq!(
+            sublabel_renames(&labels, "Work", "Archive"),
+            vec![
+                (id("2"), "Archive/MyProject".into()),
+                (id("3"), "Archive/MyProject/Q1".into()),
+            ]
+        );
+        assert_eq!(
+            plan_rename(&labels, &id("1"), "work/Nested"),
+            Err(RenameConflict::UnderItself)
+        );
+        assert_eq!(
+            plan_rename(&labels, &id("1"), " Archive "),
+            Ok(vec![
+                (id("2"), "Archive/MyProject".into()),
+                (id("3"), "Archive/MyProject/Q1".into()),
+            ])
+        );
+        assert_eq!(
+            parents(&labels),
+            BTreeMap::from([(id("2"), id("1")), (id("3"), id("2"))])
         );
     }
 }

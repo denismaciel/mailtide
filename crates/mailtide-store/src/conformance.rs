@@ -4386,7 +4386,7 @@ async fn draft_refresh_job<S: Store>(store: &S) -> Result<(), String> {
         every: std::time::Duration::from_mins(15),
     })];
     done.account_ops = vec![mailtide::commit::AccountOp::SetDraftsRefreshedAt(
-        Timestamp(6),
+        Timestamp(25_000),
     )];
     expect(
         matches!(apply(store, &done).await?, CommitOutcome::Applied { .. }),
@@ -4412,13 +4412,16 @@ async fn draft_refresh_job<S: Store>(store: &S) -> Result<(), String> {
         grace: std::time::Duration::from_hours(1),
         every: std::time::Duration::from_mins(15),
     })];
+    done.account_ops = vec![mailtide::commit::AccountOp::SetDraftsRefreshedAt(
+        Timestamp(20_000),
+    )];
     apply(store, &done).await?;
     let views = draft_views(store).await?;
     expect(views.len() == 2, &format!("both drafts listed: {views:?}"))?;
     let snapshot = claim(store).await?;
     expect(
-        snapshot.drafts_refreshed_at == Some(Timestamp(6)),
-        "the listing time survives",
+        snapshot.drafts_refreshed_at == Some(Timestamp(20_000)),
+        "the applied listing time survives, and the stale one did not advance it",
     )
 }
 

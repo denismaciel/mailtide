@@ -83,7 +83,7 @@ pub(crate) fn create(label: &NewLabel) -> HttpRequest {
     if let Some(color) = &label.color {
         body["color"] = color_json(color);
     }
-    with_body(Method::Post, format!("{USER}/labels"), &body)
+    HttpRequest::json(Method::Post, format!("{USER}/labels"), &body)
 }
 
 /// `labels.patch`: only the fields that change (a rename sends the name
@@ -111,7 +111,7 @@ pub(crate) fn patch(id: &LabelId, patch: &LabelPatch) -> HttpRequest {
             body.insert("color".into(), Value::Null);
         }
     }
-    with_body(
+    HttpRequest::json(
         Method::Patch,
         format!("{USER}/labels/{}", encode(&id.0)),
         &Value::Object(body),
@@ -120,21 +120,7 @@ pub(crate) fn patch(id: &LabelId, patch: &LabelPatch) -> HttpRequest {
 
 /// `labels.delete`: no body; Gmail answers 204.
 pub(crate) fn delete(id: &LabelId) -> HttpRequest {
-    HttpRequest {
-        method: Method::Delete,
-        path: format!("{USER}/labels/{}", encode(&id.0)),
-        query: Vec::new(),
-        body: None,
-    }
-}
-
-fn with_body(method: Method, path: String, body: &Value) -> HttpRequest {
-    HttpRequest {
-        method,
-        path,
-        query: Vec::new(),
-        body: Some(body.to_string().into_bytes()),
-    }
+    HttpRequest::delete(format!("{USER}/labels/{}", encode(&id.0)))
 }
 
 /// A label as Gmail sends it, in `labels.list` and as the answer to

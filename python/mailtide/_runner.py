@@ -225,15 +225,26 @@ class Runner:
         ``budget_s``; any left over are reported as ``deferred``."""
         if message_ids is None:
             message_ids = await self._sample(account, sample)
-        return await self._core.drift(account, message_ids, budget_s)
+        return await self._core.drift(account, message_ids, budget_s=budget_s)
 
     async def _sample(self, account: str, size: int) -> list[str]:
-        ids: list[str] = []
+        if size <= 0:
+            return []
+        reservoir: list[str] = []
+        seen = 0
         after: str | None = None
         while page := await self._core.message_ids(account, after, 1000):
-            ids.extend(page)
+            for message_id in page:
+                if len(reservoir) < size:
+                    reservoir.append(message_id)
+                else:
+                    slot = random.randint(0, seen)
+                    if slot < size:
+                        reservoir[slot] = message_id
+                seen += 1
             after = page[-1]
-        return random.sample(ids, min(size, len(ids)))
+        random.shuffle(reservoir)
+        return reservoir
 
     async def notify(self, account: str, history_id: int, budget_s: float = 60.0) -> NotifyResult:
         """The host verified a Gmail push (its own Pub/Sub handler) saying the

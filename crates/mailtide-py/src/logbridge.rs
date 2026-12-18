@@ -26,6 +26,9 @@ use tracing_subscriber::registry::{LookupSpan, Registry};
 
 /// Events waiting for the drain thread at most.
 const QUEUE: usize = 4096;
+/// Maximum events emitted per `Python::attach` batch so the GIL isn't held
+/// indefinitely under heavy logging.
+const BATCH_CAP: usize = 64;
 
 /// A field value, kept typed so JSON handlers emit numbers as numbers.
 #[derive(Debug, Clone)]
@@ -84,6 +87,19 @@ where
         attrs.record(&mut fields);
         if let Some(span) = ctx.span(id) {
             span.extensions_mut().insert(fields);
+        }
+    }
+
+    fn on_record(&self, id: &Id, values: &tracing::span::Record<'_>, ctx: Context<'_, S>) {
+        if let Some(span) = ctx.span(id) {
+            let mut extensions = span.extensions_mut();
+            if let Some(fields) = extensions.get_mut::<Fields>() {
+                values.record(fields);
+            } else {
+                let mut fields = Fields::default();
+                values.record(&mut fields);
+                extensions.insert(fields);
+            }
         }
     }
 
@@ -148,11 +164,7 @@ fn to_python<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>>
     })
 }
 
-fn emit(py: Python<'_>, logger: &str, record: &Record) -> PyResult<()> {
-    let logger = py
-        .import("logging")?
-        .getattr("getLogger")?
-        .call1((logger,))?;
+fn emit(py: Python<'_>, logger: &Bound<'_, PyAny>, record: &Record) -> PyResult<()> {
     let level = python_level(record.level);
     if !logger.call_method1("isEnabledFor", (level,))?.is_truthy()? {
         return Ok(());
@@ -169,11 +181,39 @@ fn emit(py: Python<'_>, logger: &str, record: &Record) -> PyResult<()> {
     Ok(())
 }
 
-fn drain(records: &Receiver<Record>, logger: &str, dropped: &AtomicU64) {
-    while let Ok(record) = records.recv() {
+fn get_logger<'py>(
+    py: Python<'py>,
+    name: &str,
+    cached: &mut Option<Py<PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if let Some(logger) = cached.as_ref() {
+        return Ok(logger.bind(py).clone());
+    }
+    let logger = py.import("logging")?.getattr("getLogger")?.call1((name,))?;
+    *cached = Some(logger.clone().unbind());
+    Ok(logger)
+}
+
+fn drain(records: &Receiver<Record>, logger_name: &str, dropped: &AtomicU64) {
+    let mut cached_logger: Option<Py<PyAny>> = None;
+    let mut batch = Vec::with_capacity(BATCH_CAP);
+    while let Ok(first) = records.recv() {
+        batch.clear();
+        batch.push(first);
+        while batch.len() < BATCH_CAP {
+            match records.try_recv() {
+                Ok(record) => batch.push(record),
+                Err(_) => break,
+            }
+        }
         Python::attach(|py| {
-            // A broken handler must not stop the bridge.
-            let _ = emit(py, logger, &record);
+            let Ok(logger) = get_logger(py, logger_name, &mut cached_logger) else {
+                return;
+            };
+            for record in batch.drain(..) {
+                // A broken handler must not stop the bridge.
+                let _ = emit(py, &logger, &record);
+            }
             let lost = dropped.swap(0, Ordering::Relaxed);
             if lost > 0 {
                 let note = Record {
@@ -181,7 +221,7 @@ fn drain(records: &Receiver<Record>, logger: &str, dropped: &AtomicU64) {
                     message: format!("mailtide dropped {lost} log events (queue full)"),
                     fields: BTreeMap::new(),
                 };
-                let _ = emit(py, logger, &note);
+                let _ = emit(py, &logger, &note);
             }
         });
     }
@@ -210,4 +250,44 @@ pub fn dispatch(verbosity: Verbosity, logger: String) -> tracing::Dispatch {
     // query and connection, which is noise for the host (and query text).
     let ours = filter_fn(|meta| meta.target().starts_with("mailtide"));
     tracing::Dispatch::new(Registry::default().with(layer.with_filter(filter.and(ours))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_record_captures_dynamic_span_fields() {
+        let (queue, records) = sync_channel(16);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let layer = PyLogLayer { queue, dropped };
+        let dispatch = tracing::Dispatch::new(Registry::default().with(layer));
+
+        tracing::dispatcher::with_default(&dispatch, || {
+            let span = tracing::info_span!(
+                target: "mailtide::test",
+                "run",
+                account = "acct1",
+                stop = tracing::field::Empty,
+                commits = 0u64,
+            );
+            let _guard = span.enter();
+            span.record("stop", "idle");
+            span.record("commits", 3u64);
+            tracing::info!(target: "mailtide::test", commits = 4u64, "run finished");
+        });
+
+        let record = records.try_recv().expect("event recorded");
+        assert_eq!(record.message, "run finished");
+        assert!(matches!(
+            record.fields.get("account"),
+            Some(Value::Str(s)) if s == "acct1"
+        ));
+        assert!(matches!(
+            record.fields.get("stop"),
+            Some(Value::Str(s)) if s == "idle"
+        ));
+        // Event's own field overrides the span field.
+        assert!(matches!(record.fields.get("commits"), Some(Value::U64(4))));
+    }
 }

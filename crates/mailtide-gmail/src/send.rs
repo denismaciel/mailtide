@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use mailtide::ids::{MessageId, ThreadId};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::decode::{self, DecodeError};
 use crate::http::{HttpRequest, Method};
@@ -22,34 +22,12 @@ pub(crate) fn request(raw: &[u8], thread_id: Option<&ThreadId>) -> HttpRequest {
         raw: URL_SAFE_NO_PAD.encode(raw),
         thread_id: thread_id.map(|id| id.0.as_str()),
     };
-    HttpRequest {
-        method: Method::Post,
-        path: format!("{USER}/messages/send"),
-        query: Vec::new(),
-        body: Some(serde_json::to_vec(&body).expect("string fields serialize")),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Receipt {
-    id: Option<String>,
-    thread_id: Option<String>,
+    HttpRequest::json(Method::Post, format!("{USER}/messages/send"), &body)
 }
 
 /// Read Gmail's receipt. A response needs both ids to acknowledge acceptance.
 pub fn receipt(body: &[u8]) -> Result<(MessageId, ThreadId), DecodeError> {
-    fn id(value: Option<String>, field: &'static str) -> Result<String, DecodeError> {
-        value
-            .filter(|value| !value.trim().is_empty())
-            .ok_or(DecodeError::MissingField(field))
-    }
-
-    let wire: Receipt = decode::json(body)?;
-    Ok((
-        MessageId(id(wire.id, "id")?),
-        ThreadId(id(wire.thread_id, "threadId")?),
-    ))
+    decode::message_receipt(body)
 }
 
 #[cfg(test)]

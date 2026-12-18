@@ -9,14 +9,7 @@
 //! Out-of-band control endpoints live under `/_control/...`, health under
 //! `/_health`, and a built-in web inspector under `/_ui`.
 
-#![allow(
-    clippy::missing_panics_doc,
-    clippy::too_many_lines,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss
-)]
+#![allow(clippy::missing_panics_doc)]
 
 mod control;
 mod gmail;

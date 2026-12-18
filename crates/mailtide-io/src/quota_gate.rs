@@ -63,6 +63,7 @@ pub const LEASE_MAX_AGE: std::time::Duration = std::time::Duration::from_mins(10
 pub struct LocalGate {
     budget: Budget,
     ledger: Mutex<Ledger>,
+    clock: crate::Clock,
 }
 
 impl LocalGate {
@@ -72,7 +73,15 @@ impl LocalGate {
         Self {
             budget,
             ledger: Mutex::new(Ledger::default()),
+            clock: crate::Clock::system(),
         }
+    }
+
+    /// Read abandonment timestamps from `clock` instead of the system clock.
+    #[must_use]
+    pub fn with_clock(mut self, clock: crate::Clock) -> Self {
+        self.clock = clock;
+        self
     }
 
     fn ledger(&self) -> Result<std::sync::MutexGuard<'_, Ledger>, GateError> {
@@ -111,7 +120,7 @@ impl QuotaGate for LocalGate {
 
     fn abandon(&self, lease: Lease) {
         if let Ok(mut ledger) = self.ledger() {
-            ledger.release(lease, 0, crate::now());
+            ledger.release(lease, 0, self.clock.now());
         }
     }
 }

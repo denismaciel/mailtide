@@ -104,3 +104,38 @@ def test_progress_reaches_the_callers_loop_and_context(gmail: tuple[Mailbox, str
     assert seen, "progress was reported"
     assert all(context == "heartbeat-me" and on_loop for _, context, on_loop in seen)
     assert [n for n, _, _ in seen] == sorted(n for n, _, _ in seen)
+
+
+def test_failing_clock_logs_warning_and_falls_back(gmail: tuple[Mailbox, str]) -> None:
+    mailbox, origin = gmail
+    mailbox.add("m1", ["INBOX"])
+    handler = Collect()
+    logger = logging.getLogger("mailtide.clock_test")
+    logger.addHandler(handler)
+    logger.setLevel(logging.WARNING)
+    calls = 0
+
+    def broken_clock() -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("secret-clock-detail")
+        return int(time.time() * 1000)
+
+    try:
+        config = dataclasses.replace(
+            make_config(origin), log=Log(level="warning", logger="mailtide.clock_test")
+        )
+        runner = mailtide.BlockingRunner(config, tokens, clock=broken_clock)
+        runner.migrate()
+        runner.track(ACCOUNT)
+        outcome = runner.run(ACCOUNT, budget_s=30)
+        assert outcome.stop == "idle"
+        wait_for(lambda: any("clock callback failed" in r.getMessage() for r in handler.records))
+        warning = next(r for r in handler.records if "clock callback failed" in r.getMessage())
+        assert warning.levelno == logging.WARNING
+        assert "secret-clock-detail" not in (
+            warning.getMessage() + repr(getattr(warning, "mailtide", {}))
+        )
+    finally:
+        logger.removeHandler(handler)

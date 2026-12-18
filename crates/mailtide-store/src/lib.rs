@@ -380,3 +380,295 @@ pub trait Store: Send + Sync {
         id: &DraftId,
     ) -> impl Future<Output = Result<Option<DraftView>, StoreError>> + Send;
 }
+
+/// Forward every [`Store`] method of `$ty` to `self.$field`.
+macro_rules! delegate_store {
+    ($ty:ty, $field:ident) => {
+        impl $crate::Store for $ty {
+            async fn track(
+                &self,
+                account: &mailtide::ids::AccountId,
+                generation: u64,
+            ) -> Result<mailtide::status::TrackOutcome, $crate::StoreError> {
+                $crate::Store::track(&self.$field, account, generation).await
+            }
+
+            async fn track_new(
+                &self,
+                account: &mailtide::ids::AccountId,
+            ) -> Result<mailtide::status::TrackOutcome, $crate::StoreError> {
+                $crate::Store::track_new(&self.$field, account).await
+            }
+
+            async fn claim(
+                &self,
+                account: &mailtide::ids::AccountId,
+                version: mailtide::ids::EngineVersion,
+            ) -> Result<mailtide::state::StoreSnapshot, $crate::StoreError> {
+                $crate::Store::claim(&self.$field, account, version).await
+            }
+
+            async fn apply(
+                &self,
+                commit: &mailtide::commit::Commit,
+            ) -> Result<mailtide::commit::CommitOutcome, $crate::StoreError> {
+                $crate::Store::apply(&self.$field, commit).await
+            }
+
+            async fn advance_audit(
+                &self,
+                request: &mailtide::audit::AuditRequest,
+            ) -> Result<mailtide::audit::AuditOutcome, $crate::StoreError> {
+                $crate::Store::advance_audit(&self.$field, request).await
+            }
+
+            async fn claim_jobs(
+                &self,
+                account: &mailtide::ids::AccountId,
+                claim: (mailtide::ids::Epoch, u64),
+                limit: u32,
+                now: mailtide::ids::Timestamp,
+                attempt: mailtide::jobs::AttemptId,
+                floor: mailtide::quota::Priority,
+            ) -> Result<mailtide::jobs::ClaimOutcome, $crate::StoreError> {
+                $crate::Store::claim_jobs(&self.$field, account, claim, limit, now, attempt, floor)
+                    .await
+            }
+
+            async fn changes(
+                &self,
+                account: &mailtide::ids::AccountId,
+                since: mailtide::revision::FeedCursor,
+                limit: u32,
+            ) -> Result<mailtide::revision::ChangeFeed, $crate::StoreError> {
+                $crate::Store::changes(&self.$field, account, since, limit).await
+            }
+
+            async fn compact(
+                &self,
+                account: &mailtide::ids::AccountId,
+                retention: &mailtide::revision::Retention,
+            ) -> Result<u64, $crate::StoreError> {
+                $crate::Store::compact(&self.$field, account, retention).await
+            }
+
+            async fn ack(
+                &self,
+                account: &mailtide::ids::AccountId,
+                consumer: &mailtide::revision::ConsumerName,
+                at: mailtide::revision::FeedPosition,
+                now: mailtide::ids::Timestamp,
+            ) -> Result<mailtide::revision::AckOutcome, $crate::StoreError> {
+                $crate::Store::ack(&self.$field, account, consumer, at, now).await
+            }
+
+            async fn consumers(
+                &self,
+                account: &mailtide::ids::AccountId,
+            ) -> Result<mailtide::revision::ConsumerList, $crate::StoreError> {
+                $crate::Store::consumers(&self.$field, account).await
+            }
+
+            async fn drop_consumer(
+                &self,
+                account: &mailtide::ids::AccountId,
+                consumer: &mailtide::revision::ConsumerName,
+            ) -> Result<bool, $crate::StoreError> {
+                $crate::Store::drop_consumer(&self.$field, account, consumer).await
+            }
+
+            async fn message_ids(
+                &self,
+                account: &mailtide::ids::AccountId,
+                after: Option<&mailtide::ids::MessageId>,
+                limit: u32,
+            ) -> Result<Vec<mailtide::ids::MessageId>, $crate::StoreError> {
+                $crate::Store::message_ids(&self.$field, account, after, limit).await
+            }
+
+            async fn admit(
+                &self,
+                account: &mailtide::ids::AccountId,
+                request: &mailtide::outbox::ActionRequest,
+                now: mailtide::ids::Timestamp,
+            ) -> Result<u32, $crate::StoreError> {
+                $crate::Store::admit(&self.$field, account, request, now).await
+            }
+
+            async fn prioritise(
+                &self,
+                account: &mailtide::ids::AccountId,
+                ids: &[mailtide::ids::MessageId],
+                now: mailtide::ids::Timestamp,
+            ) -> Result<mailtide::jobs::Prioritised, $crate::StoreError> {
+                $crate::Store::prioritise(&self.$field, account, ids, now).await
+            }
+
+            async fn record_deleted(
+                &self,
+                account: &mailtide::ids::AccountId,
+                deletions: &[(mailtide::ids::MessageId, mailtide::commit::DeletionEvidence)],
+                now: mailtide::ids::Timestamp,
+            ) -> Result<u32, $crate::StoreError> {
+                $crate::Store::record_deleted(&self.$field, account, deletions, now).await
+            }
+
+            async fn message_ids_labelled(
+                &self,
+                account: &mailtide::ids::AccountId,
+                label: &mailtide::ids::LabelId,
+                after: Option<&mailtide::ids::MessageId>,
+                limit: u32,
+            ) -> Result<Vec<mailtide::ids::MessageId>, $crate::StoreError> {
+                $crate::Store::message_ids_labelled(&self.$field, account, label, after, limit)
+                    .await
+            }
+
+            async fn status(
+                &self,
+                account: &mailtide::ids::AccountId,
+            ) -> Result<Option<mailtide::status::AccountStatus>, $crate::StoreError> {
+                $crate::Store::status(&self.$field, account).await
+            }
+
+            async fn accounts(&self) -> Result<Vec<mailtide::ids::AccountId>, $crate::StoreError> {
+                $crate::Store::accounts(&self.$field).await
+            }
+
+            async fn resume(
+                &self,
+                account: &mailtide::ids::AccountId,
+                now: mailtide::ids::Timestamp,
+            ) -> Result<mailtide::status::ResumeOutcome, $crate::StoreError> {
+                $crate::Store::resume(&self.$field, account, now).await
+            }
+
+            async fn forget(
+                &self,
+                account: &mailtide::ids::AccountId,
+            ) -> Result<mailtide::status::ForgetOutcome, $crate::StoreError> {
+                $crate::Store::forget(&self.$field, account).await
+            }
+
+            async fn refresh_facts(
+                &self,
+                account: &mailtide::ids::AccountId,
+                updates: &[mailtide::mirror::FactsUpdate],
+            ) -> Result<u32, $crate::StoreError> {
+                $crate::Store::refresh_facts(&self.$field, account, updates).await
+            }
+
+            async fn messages(
+                &self,
+                account: &mailtide::ids::AccountId,
+                ids: &[mailtide::ids::MessageId],
+            ) -> Result<Vec<mailtide::mirror::MessageView>, $crate::StoreError> {
+                $crate::Store::messages(&self.$field, account, ids).await
+            }
+
+            async fn threads(
+                &self,
+                account: &mailtide::ids::AccountId,
+                ids: &[mailtide::ids::ThreadId],
+            ) -> Result<Vec<mailtide::thread::ThreadView>, $crate::StoreError> {
+                $crate::Store::threads(&self.$field, account, ids).await
+            }
+
+            async fn locate(
+                &self,
+                account: &mailtide::ids::AccountId,
+                ids: &[mailtide::ids::MessageId],
+            ) -> Result<
+                Vec<(mailtide::ids::MessageId, mailtide::mirror::Located)>,
+                $crate::StoreError,
+            > {
+                $crate::Store::locate(&self.$field, account, ids).await
+            }
+
+            async fn labels(
+                &self,
+                account: &mailtide::ids::AccountId,
+            ) -> Result<Vec<mailtide::gmail::Label>, $crate::StoreError> {
+                $crate::Store::labels(&self.$field, account).await
+            }
+
+            async fn user_labels_oldest_first(
+                &self,
+                account: &mailtide::ids::AccountId,
+            ) -> Result<Vec<mailtide::ids::LabelId>, $crate::StoreError> {
+                $crate::Store::user_labels_oldest_first(&self.$field, account).await
+            }
+
+            async fn record_label(
+                &self,
+                account: &mailtide::ids::AccountId,
+                op: &mailtide::commit::LabelOp,
+            ) -> Result<(), $crate::StoreError> {
+                $crate::Store::record_label(&self.$field, account, op).await
+            }
+
+            async fn label_generation(
+                &self,
+                account: &mailtide::ids::AccountId,
+            ) -> Result<u64, $crate::StoreError> {
+                $crate::Store::label_generation(&self.$field, account).await
+            }
+
+            async fn record_draft(
+                &self,
+                account: &mailtide::ids::AccountId,
+                write: &mailtide::drafts::DraftWrite,
+                now: mailtide::ids::Timestamp,
+            ) -> Result<mailtide::drafts::DraftRecorded, $crate::StoreError> {
+                $crate::Store::record_draft(&self.$field, account, write, now).await
+            }
+
+            async fn write_submission(
+                &self,
+                account: &mailtide::ids::AccountId,
+                generation: u64,
+                write: &mailtide::submission::SubmissionWrite,
+                now: mailtide::ids::Timestamp,
+            ) -> Result<mailtide::submission::SubmissionWritten, $crate::StoreError> {
+                $crate::Store::write_submission(&self.$field, account, generation, write, now).await
+            }
+
+            async fn submission(
+                &self,
+                account: &mailtide::ids::AccountId,
+                key: &mailtide::submission::SubmissionKey,
+            ) -> Result<Option<mailtide::submission::SubmissionRow>, $crate::StoreError> {
+                $crate::Store::submission(&self.$field, account, key).await
+            }
+
+            async fn submissions(
+                &self,
+                account: &mailtide::ids::AccountId,
+                after: Option<&mailtide::submission::SubmissionKey>,
+                states: &[mailtide::submission::SubmissionState],
+                limit: u32,
+            ) -> Result<Vec<mailtide::submission::SubmissionRow>, $crate::StoreError> {
+                $crate::Store::submissions(&self.$field, account, after, states, limit).await
+            }
+
+            async fn drafts(
+                &self,
+                account: &mailtide::ids::AccountId,
+                after: Option<&mailtide::ids::DraftId>,
+                limit: u32,
+            ) -> Result<Vec<mailtide::drafts::DraftView>, $crate::StoreError> {
+                $crate::Store::drafts(&self.$field, account, after, limit).await
+            }
+
+            async fn draft(
+                &self,
+                account: &mailtide::ids::AccountId,
+                id: &mailtide::ids::DraftId,
+            ) -> Result<Option<mailtide::drafts::DraftView>, $crate::StoreError> {
+                $crate::Store::draft(&self.$field, account, id).await
+            }
+        }
+    };
+}
+
+pub(crate) use delegate_store;

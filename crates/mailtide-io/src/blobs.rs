@@ -72,6 +72,15 @@ pub trait BlobStore: Send + Sync {
         key: &BlobRef,
         bytes: Vec<u8>,
     ) -> impl Future<Output = Result<(), BlobError>> + Send;
+    /// Write shared [`bytes::Bytes`] at `key` durably without copying when the
+    /// backend accepts `Bytes` directly.
+    fn put_bytes(
+        &self,
+        key: &BlobRef,
+        bytes: bytes::Bytes,
+    ) -> impl Future<Output = Result<(), BlobError>> + Send {
+        async move { self.put(key, bytes.to_vec()).await }
+    }
     /// Read the content at `key`.
     fn get(&self, key: &BlobRef) -> impl Future<Output = Result<Vec<u8>, BlobError>> + Send;
     /// Read `range` of the content at `key`, with its whole length. The
@@ -195,6 +204,10 @@ impl ObjectBlobs {
         range: Range<u64>,
     ) -> Result<(u64, Option<object_store::GetResult>), BlobError> {
         let path = self.path(key);
+        if range.start > range.end {
+            let total = self.length(&path).await?;
+            return Err(BlobError::OutOfRange { total });
+        }
         if range.is_empty() {
             let total = self.length(&path).await?;
             return if range.start <= total {
@@ -233,9 +246,7 @@ impl ObjectBlobs {
     }
 
     fn path(&self, key: &BlobRef) -> Path {
-        key.0
-            .split('/')
-            .fold(self.prefix.clone(), |path, part| path.clone().join(part))
+        key.0.split('/').fold(self.prefix.clone(), Path::join)
     }
 }
 
@@ -245,6 +256,10 @@ fn unavailable(error: &object_store::Error) -> BlobError {
 
 impl BlobStore for ObjectBlobs {
     async fn put(&self, key: &BlobRef, bytes: Vec<u8>) -> Result<(), BlobError> {
+        self.put_bytes(key, bytes::Bytes::from(bytes)).await
+    }
+
+    async fn put_bytes(&self, key: &BlobRef, bytes: bytes::Bytes) -> Result<(), BlobError> {
         self.store
             .put(&self.path(key), PutPayload::from(bytes))
             .await
@@ -290,12 +305,16 @@ impl BlobStore for ObjectBlobs {
     async fn delete_account(&self, account: &AccountId) -> Result<u64, BlobError> {
         use futures_util::StreamExt as _;
         let prefix = self.prefix.clone().join(account.as_str());
-        let mut listing = self.store.list(Some(&prefix));
+        let locations = self
+            .store
+            .list(Some(&prefix))
+            .map(|meta| meta.map(|m| m.location))
+            .boxed();
+        let mut deletions = self.store.delete_stream(locations);
         let mut deleted = 0;
-        while let Some(meta) = listing.next().await {
-            let meta = meta.map_err(|e| unavailable(&e))?;
-            match self.store.delete(&meta.location).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => deleted += 1,
+        while let Some(result) = deletions.next().await {
+            match result {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => deleted += 1,
                 Err(e) => return Err(unavailable(&e)),
             }
         }
@@ -460,7 +479,13 @@ mod range_tests {
         assert_eq!(streamed, content[10..200]);
         let empty = blobs.get_range(&key, 256..256).await.expect("empty");
         assert_eq!((empty.bytes.len(), empty.total), (0, 256));
-        for past in [250..300, 300..310, 257..257] {
+        for past in [
+            250..300,
+            300..310,
+            257..257,
+            Range { start: 20, end: 10 },
+            Range { start: 1, end: 0 },
+        ] {
             assert_eq!(
                 blobs.get_range(&key, past.clone()).await,
                 Err(BlobError::OutOfRange { total: 256 }),

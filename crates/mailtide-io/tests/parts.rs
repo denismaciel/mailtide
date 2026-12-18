@@ -491,3 +491,22 @@ async fn a_blob_store_failure_mid_stream_ends_it_with_an_error() {
         "the error ends the stream"
     );
 }
+
+#[tokio::test]
+async fn read_part_rejects_excessive_encoded_range_before_reading_blob() {
+    let runner = runner(Counting::new(), MIXED).await;
+    let mut forged = summary(MIXED)[0];
+    // Claims decoded size 7 (fits in max_bytes=16), but requests a huge encoded slice.
+    forged.size = 7;
+    forged.length = 100_000;
+    let error = runner
+        .read_part(&account(), &m1(), &forged, 16)
+        .await
+        .expect_err("forged range rejected");
+    assert!(matches!(error, PartError::InvalidPart(_)), "{error:?}");
+    assert!(
+        runner.blobs().ranges().is_empty(),
+        "must reject before calling blobs().get_range()"
+    );
+    assert_eq!(runner.blobs().gets(), 0);
+}

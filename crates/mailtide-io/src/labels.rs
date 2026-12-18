@@ -225,7 +225,7 @@ where
             color: label.color.as_ref().map(checked_color).transpose()?,
             ..label
         };
-        let deadline = Instant::now() + budget;
+        let deadline = crate::deadline_from_now(budget);
         let name = label.name.clone();
         match self
             .direct_call(
@@ -278,7 +278,7 @@ where
         };
         self.tracked(account).await?;
         self.refuse_system(account, id, None).await?;
-        let deadline = Instant::now() + budget;
+        let deadline = crate::deadline_from_now(budget);
         let renames = match (&patch.name, sublabels) {
             (Some(name), Sublabels::Follow) => {
                 let listed = self.list(account, deadline).await?;
@@ -338,7 +338,7 @@ where
         self.writable().map_err(|_| LabelError::ReadOnly)?;
         self.tracked(account).await?;
         self.refuse_system(account, id, None).await?;
-        let deadline = Instant::now() + budget;
+        let deadline = crate::deadline_from_now(budget);
         let listed = self.list(account, deadline).await?;
         let mut deletion = LabelDeletion::default();
         let Some(label) = listed.iter().find(|label| &label.id == id) else {

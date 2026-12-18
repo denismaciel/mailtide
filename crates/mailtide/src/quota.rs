@@ -169,7 +169,7 @@ pub struct Ledger {
     spent: Vec<Spend>,
     leases: std::collections::BTreeMap<Lease, Held>,
     next_lease: u64,
-    day: i64,
+    day: Option<i64>,
     day_units: u64,
     day_bytes: std::collections::BTreeMap<AccountId, u64>,
     cooldowns: Vec<crate::retry::Cooldown>,
@@ -189,7 +189,8 @@ impl Ledger {
         if let Some(until) = self.cooldown_for(account, now) {
             return Admission::Deferred { until };
         }
-        let tomorrow = Timestamp((self.day + 1) * DAY_MILLIS);
+        let current_day = self.day.unwrap_or_else(|| now.0.div_euclid(DAY_MILLIS));
+        let tomorrow = Timestamp(current_day.saturating_add(1).saturating_mul(DAY_MILLIS));
         if self.day_units + u64::from(cost.0) > budget.project_per_day
             || self.day_bytes.get(account).copied().unwrap_or(0) >= budget.account_bytes_per_day
         {
@@ -205,12 +206,18 @@ impl Ledger {
             .sum();
         let project_units: u64 = self.spent.iter().map(|s| u64::from(s.units)).sum();
         let cost_units = u64::from(cost.0);
-        if account_units + cost_units > allowed(budget.account_per_minute, units_share) {
+        if budget.account_per_minute == 0
+            || (account_units > 0
+                && account_units + cost_units > allowed(budget.account_per_minute, units_share))
+        {
             return Admission::Deferred {
                 until: self.window_frees(Some(account), now),
             };
         }
-        if project_units + cost_units > allowed(budget.project_per_minute, units_share) {
+        if budget.project_per_minute == 0
+            || (project_units > 0
+                && project_units + cost_units > allowed(budget.project_per_minute, units_share))
+        {
             return Admission::Deferred {
                 until: self.window_frees(None, now),
             };
@@ -282,10 +289,14 @@ impl Ledger {
         self.spent.retain(|s| s.at > window_start);
         self.cooldowns.retain(|c| c.until > now);
         let day = now.0.div_euclid(DAY_MILLIS);
-        if day != self.day {
-            self.day = day;
-            self.day_units = 0;
-            self.day_bytes.clear();
+        match self.day {
+            None => self.day = Some(day),
+            Some(current) if day > current => {
+                self.day = Some(day);
+                self.day_units = 0;
+                self.day_bytes.clear();
+            }
+            Some(_) => {}
         }
     }
 
@@ -309,7 +320,7 @@ impl Ledger {
             .filter(|s| account.is_none_or(|a| &s.account == a))
             .map(|s| s.at.plus(MINUTE))
             .min()
-            .unwrap_or(now)
+            .unwrap_or_else(|| now.plus(MINUTE))
             .max(now.plus(Duration::from_millis(1)))
     }
 }
@@ -581,5 +592,80 @@ mod tests {
         assert_eq!(cost(&modify(9)), QuotaUnits(45));
         assert_eq!(cost(&modify(10)), QuotaUnits(50));
         assert_eq!(cost(&modify(1000)), QuotaUnits(50));
+    }
+
+    #[test]
+    fn backward_clock_skew_across_utc_midnight_does_not_wipe_daily_usage() {
+        let budget = Budget {
+            project_per_day: 100,
+            account_bytes_per_day: 500,
+            ..Budget::GMAIL_DEFAULT
+        };
+        let mut ledger = Ledger::default();
+        let a = account("a");
+        let after_midnight = Timestamp(DAY_MILLIS + 1_000);
+        let Admission::Granted(lease) = ledger.admit(
+            &budget,
+            &a,
+            QuotaUnits(80),
+            Priority::Foreground,
+            after_midnight,
+        ) else {
+            panic!("granted");
+        };
+        ledger.release(lease, 500, after_midnight);
+        // Clock skews backwards 2 seconds into the previous UTC day.
+        let before_midnight = Timestamp(DAY_MILLIS - 1_000);
+        assert!(matches!(
+            ledger.admit(
+                &budget,
+                &a,
+                QuotaUnits(30),
+                Priority::Foreground,
+                before_midnight
+            ),
+            Admission::Deferred { until } if until == Timestamp(2 * DAY_MILLIS)
+        ));
+        // Advancing to the next UTC day resets daily usage.
+        let next_day = Timestamp(2 * DAY_MILLIS);
+        assert!(matches!(
+            ledger.admit(&budget, &a, QuotaUnits(30), Priority::Foreground, next_day),
+            Admission::Granted(_)
+        ));
+    }
+
+    #[test]
+    fn oversized_request_on_empty_window_does_not_busy_loop() {
+        let a = account("a");
+        let now = Timestamp(1_000_000);
+        // Non-zero budget smaller than a single request's cost: admitted once
+        // on an empty window, then deferred until the minute rolls over.
+        let small = Budget {
+            account_per_minute: 50,
+            ..Budget::GMAIL_DEFAULT
+        };
+        let mut ledger = Ledger::default();
+        assert!(matches!(
+            ledger.admit(&small, &a, QuotaUnits(100), Priority::Backfill, now),
+            Admission::Granted(_)
+        ));
+        assert_eq!(
+            ledger.admit(&small, &a, QuotaUnits(100), Priority::Backfill, now),
+            Admission::Deferred {
+                until: now.plus(MINUTE)
+            }
+        );
+        // Zero budget defers by a full minute, never a 1ms busy-loop.
+        let zero = Budget {
+            account_per_minute: 0,
+            ..Budget::GMAIL_DEFAULT
+        };
+        let mut ledger = Ledger::default();
+        assert_eq!(
+            ledger.admit(&zero, &a, QuotaUnits(1), Priority::Foreground, now),
+            Admission::Deferred {
+                until: now.plus(MINUTE)
+            }
+        );
     }
 }

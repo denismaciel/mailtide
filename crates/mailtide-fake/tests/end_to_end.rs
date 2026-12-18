@@ -360,10 +360,20 @@ async fn web_draft_edit_and_dropped_send_and_history_expire() {
     server.shutdown().await;
 }
 
+fn remove_sqlite_files(base: &std::path::Path) {
+    let _ = std::fs::remove_file(base);
+    let mut wal = base.as_os_str().to_os_string();
+    wal.push("-wal");
+    let _ = std::fs::remove_file(wal);
+    let mut shm = base.as_os_str().to_os_string();
+    shm.push("-shm");
+    let _ = std::fs::remove_file(shm);
+}
+
 #[tokio::test]
 async fn sqlite_persistence_survives_server_restart() {
     let tmp = std::env::temp_dir().join(format!("mailtide-fake-test-{}.db", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
+    remove_sqlite_files(&tmp);
 
     {
         let server = FakeGmailServer::start(ServerConfig {
@@ -401,5 +411,5 @@ async fn sqlite_persistence_survives_server_restart() {
         server.shutdown().await;
     }
 
-    let _ = std::fs::remove_file(&tmp);
+    remove_sqlite_files(&tmp);
 }

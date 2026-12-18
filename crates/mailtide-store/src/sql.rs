@@ -167,7 +167,9 @@ const MIGRATIONS: &[&[&str]] = &[&[
     "CREATE TABLE mailtide_send_tokens (
        account TEXT NOT NULL, tracking_id TEXT NOT NULL, owner TEXT NOT NULL,
        PRIMARY KEY(account, tracking_id))",
-]];
+],
+// 13: message-keyed job lookups (`load_rows`, `load_account_jobs`).
+&["CREATE INDEX IF NOT EXISTS mailtide_jobs_message ON mailtide_jobs (account, message)"]];
 
 /// The schema version this build expects.
 #[allow(clippy::cast_possible_truncation)] // a handful of migrations, checked at compile time below
@@ -540,6 +542,8 @@ impl SqlStore {
             "mailtide_changes",
             "mailtide_consumers",
             "mailtide_drafts",
+            "mailtide_submissions",
+            "mailtide_send_tokens",
         ] {
             // Table names are constants, never input.
             sqlx::query(AssertSqlSafe(format!("DELETE FROM {table}")))
@@ -559,6 +563,19 @@ impl SqlStore {
 
     async fn begin(&self) -> Result<Transaction<'static, Any>, StoreError> {
         self.pool.begin().await.map_err(|e| unavailable(&e))
+    }
+
+    /// Begin a read-only transaction with snapshot isolation (`REPEATABLE READ
+    /// READ ONLY` on Postgres; standard read transaction on `SQLite`).
+    async fn begin_read_snapshot(&self) -> Result<Transaction<'static, Any>, StoreError> {
+        let mut tx = self.begin().await?;
+        if self.dialect == Dialect::Postgres {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| unavailable(&e))?;
+        }
+        Ok(tx)
     }
 
     /// The account row, locked for the transaction (Postgres).
@@ -687,8 +704,8 @@ impl SqlStore {
         sqlx::query(
             "INSERT INTO mailtide_accounts
                (account, epoch, engine_version, cursor, sync, watch_expiration, last_activity, cooldown, rng_seed, seq, log_floor, generation, labels_refreshed_at,
-                label_generation, deleted_labels, drafts_generation, drafts_refreshed_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+                label_generation, deleted_labels, drafts_generation, drafts_refreshed_at, audited_at, audit_progress, audit_schedule)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
              ON CONFLICT (account) DO UPDATE SET
                epoch = excluded.epoch, engine_version = excluded.engine_version, cursor = excluded.cursor,
                sync = excluded.sync, watch_expiration = excluded.watch_expiration,
@@ -696,7 +713,9 @@ impl SqlStore {
                rng_seed = excluded.rng_seed, seq = excluded.seq, log_floor = excluded.log_floor,
                generation = excluded.generation, labels_refreshed_at = excluded.labels_refreshed_at,
                label_generation = excluded.label_generation, deleted_labels = excluded.deleted_labels,
-               drafts_generation = excluded.drafts_generation, drafts_refreshed_at = excluded.drafts_refreshed_at",
+               drafts_generation = excluded.drafts_generation, drafts_refreshed_at = excluded.drafts_refreshed_at,
+               audited_at = excluded.audited_at, audit_progress = excluded.audit_progress,
+               audit_schedule = excluded.audit_schedule",
         )
         .bind(account.as_str())
         .bind(int("epoch", record.epoch.0)?)
@@ -727,6 +746,13 @@ impl SqlStore {
         )
         .bind(int("drafts_generation", record.drafts_generation)?)
         .bind(record.drafts_refreshed_at.map(|t| t.0))
+        .bind(record.audited_at.map(|t| t.0))
+        .bind(record.audit_progress.as_ref().map(json).transpose()?)
+        .bind(
+            (record.audit_schedule != mailtide::audit::AuditSchedule::default())
+                .then(|| json(&record.audit_schedule))
+                .transpose()?,
+        )
         .execute(&mut **tx)
         .await
         .map_err(|e| unavailable(&e))?;
@@ -1054,10 +1080,11 @@ impl SqlStore {
             }
         }
         let kinds: BTreeSet<&JobKind> = before.jobs.keys().chain(after.jobs.keys()).collect();
+        let mut changed_jobs = Vec::new();
         for kind in kinds {
             match (before.jobs.get(kind), after.jobs.get(kind)) {
                 (_, Some(job)) if before.jobs.get(kind) != Some(job) => {
-                    put_job(tx, account, job).await?;
+                    changed_jobs.push(job);
                 }
                 (Some(_), None) => {
                     let (code, message) = kind_code(kind);
@@ -1072,6 +1099,7 @@ impl SqlStore {
                 (_, Some(_)) | (None, None) => {}
             }
         }
+        put_jobs(tx, account, &changed_jobs).await?;
         write_seen(tx, account, before, after).await?;
         write_intents(tx, account, before, after).await?;
         write_drafts(tx, account, before, after).await?;
@@ -1099,18 +1127,44 @@ impl SqlStore {
     ) -> Result<TrackOutcome, StoreError> {
         self.ensure_schema().await?;
         let mut tx = self.begin().await?;
+        let exists = sqlx::query("SELECT 1 FROM mailtide_accounts WHERE account = $1")
+            .bind(account.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| unavailable(&e))?
+            .is_some();
+        if exists {
+            tx.rollback().await.map_err(|e| unavailable(&e))?;
+            return Ok(TrackOutcome::AlreadyTracked);
+        }
         let generation = if let Some(generation) = generation {
             sqlx::query("UPDATE mailtide_generation SET generation = $1 WHERE singleton = 1 AND generation < $1")
                 .bind(int("generation", generation)?).execute(&mut *tx).await.map_err(|e| unavailable(&e))?;
             generation
         } else {
-            let next = sqlx::query("UPDATE mailtide_generation SET generation = generation + 1 WHERE singleton = 1 RETURNING generation")
-                .fetch_one(&mut *tx).await.map_err(|e| unavailable(&e))?;
-            uint(
+            let sql = format!(
+                "SELECT generation FROM mailtide_generation WHERE singleton = 1{}",
+                self.lock_suffix()
+            );
+            // Only a constant lock clause is appended.
+            let row = sqlx::query(AssertSqlSafe(sql))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| unavailable(&e))?;
+            let current = uint(
                 "generation",
-                next.try_get("generation")
+                row.try_get("generation")
                     .map_err(|e| corrupt("generation", e))?,
-            )?
+            )?;
+            let next = current
+                .checked_add(1)
+                .ok_or_else(|| corrupt("generation", "overflow"))?;
+            sqlx::query("UPDATE mailtide_generation SET generation = $1 WHERE singleton = 1")
+                .bind(int("generation", next)?)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| unavailable(&e))?;
+            next
         };
         let initial = AccountRecord::new(account, generation);
         let inserted = sqlx::query(
@@ -1155,7 +1209,13 @@ impl SqlStore {
         if version < record.engine_version {
             return Err(StoreError::Rejected(Rejection::StaleVersion));
         }
-        record.epoch = Epoch(record.epoch.0 + 1);
+        record.epoch = Epoch(
+            record
+                .epoch
+                .0
+                .checked_add(1)
+                .ok_or_else(|| corrupt("epoch", "overflow"))?,
+        );
         record.engine_version = version;
         Self::write_account(&mut tx, account, &record, seq).await?;
         let label_ids = load_labels(&mut *tx, account)
@@ -1387,11 +1447,12 @@ impl SqlStore {
         limit: u32,
     ) -> Result<ChangeFeed, StoreError> {
         self.ensure_schema().await?;
+        let mut tx = self.begin_read_snapshot().await?;
         let row = sqlx::query(
             "SELECT log_floor, generation, seq FROM mailtide_accounts WHERE account = $1",
         )
         .bind(account.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| unavailable(&e))?;
         let (floor, generation, head) = match row {
@@ -1410,19 +1471,21 @@ impl SqlStore {
             None => (StateSeq(0), 0, StateSeq(0)),
         };
         if since.is_compacted(floor) {
+            tx.rollback().await.map_err(|e| unavailable(&e))?;
             return Ok(ChangeFeed::TooOld {
                 generation,
                 oldest: floor,
             });
         }
-        let mut page = self.change_page(account, since, limit).await?;
+        let mut page = Self::change_page(&mut tx, account, since, limit).await?;
+        tx.rollback().await.map_err(|e| unavailable(&e))?;
         page.generation = generation;
         page.head = head;
         Ok(ChangeFeed::Page(page))
     }
 
     async fn change_page(
-        &self,
+        tx: &mut Transaction<'static, Any>,
         account: &AccountId,
         since: FeedCursor,
         limit: u32,
@@ -1440,7 +1503,7 @@ impl SqlStore {
         .bind(int("since", since.seq.0)?)
         .bind(since.entry.map_or(i64::MAX, i64::from))
         .bind(i64::from(page_window(limit)))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **tx)
         .await
         .map_err(|e| unavailable(&e))?;
         let window = rows
@@ -1476,8 +1539,8 @@ impl SqlStore {
             .filter_map(|entry| with_content(&entry.change))
             .collect();
         // A page can hold a message's import and its refresh: both show the
-        // content as stored now.
-        let contents = self.contents(account, &imported).await?;
+        // content as stored now, from the same snapshot transaction.
+        let contents = Self::contents(tx, account, &imported).await?;
         for entry in &mut changes {
             if let Some(id) = with_content(&entry.change) {
                 entry.content = contents.get(&id).cloned();
@@ -1497,7 +1560,7 @@ impl SqlStore {
     /// held: one query per chunk of ids (a page can hold up to
     /// `MAX_FEED_PAGE` imports).
     async fn contents(
-        &self,
+        tx: &mut Transaction<'static, Any>,
         account: &AccountId,
         ids: &[MessageId],
     ) -> Result<BTreeMap<MessageId, StoredContent>, StoreError> {
@@ -1517,7 +1580,7 @@ impl SqlStore {
                 query = query.bind(id.0.as_str());
             }
             for row in query
-                .fetch_all(&self.pool)
+                .fetch_all(&mut **tx)
                 .await
                 .map_err(|e| unavailable(&e))?
             {
@@ -1969,37 +2032,54 @@ fn job_from_row(row: &AnyRow) -> Result<Job, StoreError> {
     })
 }
 
-async fn put_job(
+async fn put_jobs(
     tx: &mut Transaction<'static, Any>,
     account: &str,
-    job: &Job,
+    jobs: &[&Job],
 ) -> Result<(), StoreError> {
-    let (code, message) = kind_code(&job.kind);
-    let (state, due_at, attempt, failure) = match &job.state {
-        JobState::Ready { due_at } => ("ready", Some(due_at.0), None, None),
-        JobState::Deferred { due_at } => ("deferred", Some(due_at.0), None, None),
-        JobState::Running(attempt) => ("running", None, Some(attempt.0.cast_signed()), None),
-        JobState::Blocked(failure) => ("blocked", None, None, Some(json(failure)?)),
-    };
-    sqlx::query(
-        "INSERT INTO mailtide_jobs (account, kind, message, priority, failed_attempts, state, due_at, attempt, failure)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         ON CONFLICT (account, kind, message) DO UPDATE SET priority = excluded.priority,
-           failed_attempts = excluded.failed_attempts, state = excluded.state, due_at = excluded.due_at,
-           attempt = excluded.attempt, failure = excluded.failure",
-    )
-    .bind(account)
-    .bind(code)
-    .bind(message)
-    .bind(priority_code(job.priority))
-    .bind(i64::from(job.failed_attempts))
-    .bind(state)
-    .bind(due_at)
-    .bind(attempt)
-    .bind(failure)
-    .execute(&mut **tx)
-    .await
-    .map_err(|e| unavailable(&e))?;
+    for chunk in jobs.chunks(WRITE_CHUNK) {
+        let values = (0..chunk.len())
+            .map(|i| {
+                let first = 8 * i + 2;
+                let numbered: Vec<String> = (first..first + 8).map(|n| format!("${n}")).collect();
+                format!("($1, {})", numbered.join(", "))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        // Only numbered placeholders are interpolated; values are bound.
+        let mut query = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO mailtide_jobs (account, kind, message, priority, failed_attempts, state, due_at, attempt, failure)
+             VALUES {values}
+             ON CONFLICT (account, kind, message) DO UPDATE SET priority = excluded.priority,
+               failed_attempts = excluded.failed_attempts, state = excluded.state, due_at = excluded.due_at,
+               attempt = excluded.attempt, failure = excluded.failure"
+        )))
+        .bind(account);
+        for job in chunk {
+            let (code, message) = kind_code(&job.kind);
+            let (state, due_at, attempt, failure) = match &job.state {
+                JobState::Ready { due_at } => ("ready", Some(due_at.0), None, None),
+                JobState::Deferred { due_at } => ("deferred", Some(due_at.0), None, None),
+                JobState::Running(attempt) => {
+                    ("running", None, Some(attempt.0.cast_signed()), None)
+                }
+                JobState::Blocked(failure) => ("blocked", None, None, Some(json(failure)?)),
+            };
+            query = query
+                .bind(code)
+                .bind(message)
+                .bind(priority_code(job.priority))
+                .bind(i64::from(job.failed_attempts))
+                .bind(state)
+                .bind(due_at)
+                .bind(attempt)
+                .bind(failure);
+        }
+        query
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| unavailable(&e))?;
+    }
     Ok(())
 }
 
@@ -2049,20 +2129,33 @@ async fn write_seen(
 ) -> Result<(), StoreError> {
     let empty = BTreeSet::new();
     let ids: BTreeSet<&MessageId> = before.seen.keys().chain(after.seen.keys()).collect();
+    let mut added: Vec<(&MessageId, String)> = Vec::new();
     let mut removed: BTreeMap<&MessageId, Vec<&ListScope>> = BTreeMap::new();
     for id in ids {
         let old = before.seen.get(id).unwrap_or(&empty);
         let new = after.seen.get(id).unwrap_or(&empty);
         for scope in new.difference(old) {
-            sqlx::query("INSERT INTO mailtide_seen (account, id, scope) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
-                .bind(account)
-                .bind(id.0.as_str())
-                .bind(scope_code(scope))
-                .execute(&mut **tx)
-                .await
-                .map_err(|e| unavailable(&e))?;
+            added.push((id, scope_code(scope)));
         }
         removed.entry(id).or_default().extend(old.difference(new));
+    }
+    for chunk in added.chunks(WRITE_CHUNK) {
+        let values = (0..chunk.len())
+            .map(|i| format!("($1, ${}, ${})", 2 * i + 2, 2 * i + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // Only numbered placeholders are interpolated; values are bound.
+        let mut query = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO mailtide_seen (account, id, scope) VALUES {values} ON CONFLICT DO NOTHING"
+        )))
+        .bind(account);
+        for (id, scope) in chunk {
+            query = query.bind(id.0.as_str()).bind(scope.as_str());
+        }
+        query
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| unavailable(&e))?;
     }
     // Finishing a reconcile clears every message's marks: delete them by
     // scope in chunks, not one statement per row.
@@ -2273,8 +2366,9 @@ impl crate::Store for SqlStore {
 
     async fn consumers(&self, account: &AccountId) -> Result<ConsumerList, StoreError> {
         self.ensure_schema().await?;
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_read_snapshot().await?;
         let Some((record, _)) = self.load_account_unlocked(&mut tx, account).await? else {
+            tx.rollback().await.map_err(|e| unavailable(&e))?;
             return Ok(ConsumerList {
                 generation: 0,
                 floor: StateSeq(0),
@@ -2338,41 +2432,56 @@ impl crate::Store for SqlStore {
 
     async fn status(&self, account: &AccountId) -> Result<Option<AccountStatus>, StoreError> {
         self.ensure_schema().await?;
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_read_snapshot().await?;
         let Some((record, seq)) = self.load_account_unlocked(&mut tx, account).await? else {
+            tx.rollback().await.map_err(|e| unavailable(&e))?;
             return Ok(None);
         };
-        let messages = self
-            .count(
-                &mut tx,
-                "SELECT COUNT(*) AS n FROM mailtide_messages WHERE account = $1",
-                account,
-            )
-            .await?;
-        let pending_imports = self
-            .count(
-                &mut tx,
-                "SELECT COUNT(*) AS n FROM mailtide_messages WHERE account = $1 AND content IS NULL",
-                account,
-            )
-            .await?;
-        let unverified = self
-            .count(
-                &mut tx,
-                "SELECT COUNT(*) AS n FROM mailtide_messages WHERE account = $1 AND unverified IS NOT NULL",
-                account,
-            )
-            .await?;
+        let counts = sqlx::query(
+            "SELECT COUNT(*) AS messages,
+                    CAST(COALESCE(SUM(CASE WHEN content IS NULL THEN 1 ELSE 0 END), 0) AS BIGINT) AS pending_imports,
+                    CAST(COALESCE(SUM(CASE WHEN unverified IS NOT NULL THEN 1 ELSE 0 END), 0) AS BIGINT) AS unverified
+             FROM mailtide_messages WHERE account = $1",
+        )
+        .bind(account.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| unavailable(&e))?;
+        let messages = uint(
+            "messages",
+            counts
+                .try_get("messages")
+                .map_err(|e| corrupt("messages", e))?,
+        )?;
+        let pending_imports = uint(
+            "pending_imports",
+            counts
+                .try_get("pending_imports")
+                .map_err(|e| corrupt("pending_imports", e))?,
+        )?;
+        let unverified = uint(
+            "unverified",
+            counts
+                .try_get("unverified")
+                .map_err(|e| corrupt("unverified", e))?,
+        )?;
         let mut jobs = JobCounts::default();
         for row in sqlx::query(
-            "SELECT kind, message, priority, failed_attempts, state, due_at, attempt, failure FROM mailtide_jobs WHERE account = $1",
+            "SELECT state, COUNT(*) AS n FROM mailtide_jobs WHERE account = $1 GROUP BY state",
         )
         .bind(account.as_str())
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| unavailable(&e))?
         {
-            jobs.add(&job_from_row(&row)?.state);
+            let state: String = row.try_get("state").map_err(|e| corrupt("state", e))?;
+            let n = uint("count", row.try_get("n").map_err(|e| corrupt("count", e))?)?;
+            match state.as_str() {
+                "ready" | "deferred" => jobs.ready += n,
+                "running" => jobs.running += n,
+                "blocked" => jobs.blocked += n,
+                other => return Err(corrupt("state", other)),
+            }
         }
         let mut actions = ActionCounts::default();
         for row in sqlx::query("SELECT intent FROM mailtide_intents WHERE account = $1")
@@ -2776,14 +2885,19 @@ impl crate::Store for SqlStore {
                 .map_err(|e| unavailable(&e))?
             {
                 let id = MessageId(row.try_get("id").map_err(|e| corrupt("id", e))?);
+                let thread_id = ThreadId(
+                    row.try_get("thread_id")
+                        .map_err(|e| corrupt("thread_id", e))?,
+                );
+                let (_, intents) = match members.entry(thread_id).or_default().entry(id) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let record = message_from_row(entry.key(), &row)?;
+                        entry.insert((record, Vec::new()))
+                    }
+                };
                 let intent: Option<String> =
                     row.try_get("intent").map_err(|e| corrupt("intent", e))?;
-                let record = message_from_row(&id, &row)?;
-                let (_, intents) = members
-                    .entry(record.thread_id.clone())
-                    .or_default()
-                    .entry(id)
-                    .or_insert_with(|| (record, Vec::new()));
                 if let Some(text) = intent {
                     intents.push(parse::<Intent>("intent", &text)?);
                 }

@@ -16,6 +16,8 @@ pub const DEFAULT_ACCOUNT: &str = "alice@example.com";
 pub const TOKEN_PREFIX: &str = "fake:";
 
 const MAX_REQUEST_LOG: usize = 500;
+const MAX_HISTORY_EVENTS: usize = 50_000;
+const MAX_SENT_LOG: usize = 5_000;
 
 /// System labels created on every new account.
 const SYSTEM_LABELS: &[&str] = &[
@@ -39,17 +41,18 @@ const SYSTEM_LABELS: &[&str] = &[
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// Extract the account email from an `Authorization` header value.
 #[must_use]
 pub fn account_from_auth(header: Option<&str>) -> Option<String> {
     let raw = header?.trim();
-    let token = raw
-        .strip_prefix("Bearer ")
-        .or_else(|| raw.strip_prefix("bearer "))?
-        .trim();
+    let (scheme, rest) = raw.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
     if token.is_empty() {
         return None;
     }
@@ -455,6 +458,12 @@ impl AccountState {
             record,
         };
         self.history.push(event.clone());
+        if self.history.len() > MAX_HISTORY_EVENTS {
+            let excess = self.history.len() - MAX_HISTORY_EVENTS;
+            let last_dropped_id = self.history[excess - 1].id;
+            self.history.drain(..excess);
+            self.history_floor = self.history_floor.max(last_dropped_id + 1);
+        }
         event
     }
 
@@ -467,10 +476,22 @@ impl AccountState {
         date_ms: Option<i64>,
         raw: Vec<u8>,
     ) -> (StoredMessage, HistoryEvent) {
+        let parsed = derive_metadata(&raw, date_ms);
+        self.add_prepared_message(explicit_id, thread_id, labels, raw, parsed)
+    }
+
+    /// Add a message whose MIME metadata has already been derived off-lock.
+    pub(crate) fn add_prepared_message(
+        &mut self,
+        explicit_id: Option<String>,
+        thread_id: Option<String>,
+        labels: Vec<String>,
+        raw: Vec<u8>,
+        parsed: DerivedMeta,
+    ) -> (StoredMessage, HistoryEvent) {
         let id = explicit_id.unwrap_or_else(|| self.next_id("msg-"));
         let thread_id = thread_id.unwrap_or_else(|| format!("thr-{id}"));
         let dedup_labels = dedup_vec(labels);
-        let parsed = derive_metadata(&raw, date_ms);
         let event = self.record_history(json!({
             "messagesAdded": [{
                 "message": {
@@ -604,13 +625,35 @@ impl AccountState {
             tracking_id: mailtide_mime::tracking_id(&msg.raw),
         };
         self.sent_log.push(record.clone());
+        if self.sent_log.len() > MAX_SENT_LOG {
+            let excess = self.sent_log.len() - MAX_SENT_LOG;
+            self.sent_log.drain(..excess);
+        }
         record
     }
 
     /// Permanently delete a message and append a `messagesDeleted` history record.
     pub fn delete_message(&mut self, mid: &str) -> Option<HistoryEvent> {
+        self.delete_message_with_drafts(mid).map(|(ev, _)| ev)
+    }
+
+    /// Permanently delete a message, removing any dangling draft pointers, and return
+    /// both the `messagesDeleted` history event and any removed draft ids.
+    pub(crate) fn delete_message_with_drafts(
+        &mut self,
+        mid: &str,
+    ) -> Option<(HistoryEvent, Vec<String>)> {
         let removed = self.messages.remove(mid)?;
         self.faults.withheld_messages.remove(mid);
+        let deleted_drafts: Vec<String> = self
+            .drafts
+            .iter()
+            .filter(|(_, draft_mid)| draft_mid.as_str() == mid)
+            .map(|(did, _)| did.clone())
+            .collect();
+        for did in &deleted_drafts {
+            self.drafts.remove(did);
+        }
         let event = self.record_history(json!({
             "messagesDeleted": [{
                 "message": {
@@ -620,7 +663,7 @@ impl AccountState {
                 }
             }]
         }));
-        Some(event)
+        Some((event, deleted_drafts))
     }
 
     /// Modify labels on a message and emit `labelsAdded` / `labelsRemoved` history records.
@@ -657,20 +700,22 @@ impl AccountState {
             })));
         }
         let msg = self.messages.get_mut(mid)?;
-        for label in &added {
-            if !msg.labels.contains(label) {
-                msg.labels.push(label.clone());
+        if !events.is_empty() {
+            for label in &added {
+                if !msg.labels.contains(label) {
+                    msg.labels.push(label.clone());
+                }
             }
+            msg.labels.retain(|l| !removed.contains(l));
+            msg.history_id = self.history_id;
         }
-        msg.labels.retain(|l| !removed.contains(l));
-        msg.history_id = self.history_id;
         Some((msg.clone(), events))
     }
 
     /// Whether a label id is defined on this account.
     #[must_use]
     pub fn defines_label(&self, lid: &str) -> bool {
-        self.labels.contains_key(lid) || !lid.starts_with("Label_")
+        self.labels.contains_key(lid)
     }
 
     /// Existing label id holding `name` (case-insensitive, trimmed), excluding `other_than`.
@@ -743,6 +788,7 @@ impl AccountState {
     pub fn expire_history(&mut self) {
         self.history_id += 1;
         self.history_floor = self.history_id;
+        self.history.retain(|ev| ev.id >= self.history_floor);
     }
 
     /// Find matching messages for a Gmail `q=` search query (newest first).
@@ -996,11 +1042,12 @@ pub fn normalize_crlf(text: &str) -> String {
 /// Stamp Gmail's own `Message-ID` (and optionally strip `X-Mailtide-Id` to mimic Gmail Web).
 #[must_use]
 pub fn stamp_gmail_headers(raw: &[u8], seq: u64, strip_tracking: bool) -> Vec<u8> {
-    let (head_bytes, sep, body_bytes) = split_headers_body(raw);
+    let (head_bytes, _sep, body_bytes) = split_headers_body(raw);
     let head = String::from_utf8_lossy(head_bytes);
     let mut kept = Vec::new();
     let mut skipping = false;
-    for line in head.split("\r\n") {
+    for raw_line in head.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
         let is_continuation = line.starts_with(' ') || line.starts_with('\t');
         if is_continuation {
             if !skipping {
@@ -1017,8 +1064,11 @@ pub fn stamp_gmail_headers(raw: &[u8], seq: u64, strip_tracking: bool) -> Vec<u8
         }
     }
     let mut out = format!("Message-ID: <gmail-{seq:06x}@mail.gmail.com>\r\n").into_bytes();
-    out.extend_from_slice(kept.join("\r\n").as_bytes());
-    out.extend_from_slice(sep);
+    if !kept.is_empty() {
+        out.extend_from_slice(kept.join("\r\n").as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
     out.extend_from_slice(body_bytes);
     out
 }
@@ -1201,19 +1251,19 @@ fn matches_token(msg: &StoredMessage, token: &str, labels: &BTreeMap<String, Lab
             .to_ascii_lowercase()
             .trim_matches(|c| c == '<' || c == '>')
             .to_owned();
-        hay == needle || hay.contains(needle)
+        !needle.is_empty() && hay == needle
     } else if let Some(val) = tok.strip_prefix("is:") {
         match val {
             "unread" => msg.labels.iter().any(|l| l == "UNREAD"),
             "read" => !msg.labels.iter().any(|l| l == "UNREAD"),
             "starred" => msg.labels.iter().any(|l| l == "STARRED"),
             "important" => msg.labels.iter().any(|l| l == "IMPORTANT"),
-            _ => true,
+            _ => false,
         }
     } else if let Some(val) = tok.strip_prefix("has:") {
         match val {
             "attachment" => msg.has_attachment,
-            _ => true,
+            _ => false,
         }
     } else if let Some(val) = tok.strip_prefix("in:") {
         match val {
@@ -1244,4 +1294,123 @@ fn has_label_named(msg: &StoredMessage, wanted: &str, labels: &BTreeMap<String, 
             name == wanted || name == normalized || name.replace('/', "-") == wanted
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamp_gmail_headers_handles_lf_only_and_empty_kept() {
+        // LF-only input with Message-ID and X-Mailtide-Id stripped.
+        let lf = b"From: alice@example.com\nMessage-ID: <old@x>\nX-Mailtide-Id: track123\nSubject: Hi\n\nBody\n";
+        let stamped = String::from_utf8(stamp_gmail_headers(lf, 1, true)).expect("utf8");
+        assert!(stamped.starts_with("Message-ID: <gmail-000001@mail.gmail.com>\r\n"));
+        assert!(stamped.contains("From: alice@example.com\r\nSubject: Hi\r\n\r\nBody\n"));
+        assert!(!stamped.contains("<old@x>"));
+        assert!(!stamped.contains("track123"));
+
+        // When all original headers are dropped, no extra blank line is inserted before body.
+        let only_id = b"Message-ID: <only@x>\r\n\r\nHello world";
+        let stamped_empty = String::from_utf8(stamp_gmail_headers(only_id, 2, true)).expect("utf8");
+        assert_eq!(
+            stamped_empty,
+            "Message-ID: <gmail-000002@mail.gmail.com>\r\n\r\nHello world"
+        );
+    }
+
+    #[test]
+    fn delete_message_cleans_up_dangling_drafts() {
+        let mut acc = AccountState::new("alice@example.com".to_owned());
+        let raw = b"From: alice@example.com\r\nSubject: Draft\r\n\r\nHi\r\n";
+        let (did, msg, _) = acc.create_draft(raw, None, false);
+        assert_eq!(acc.drafts.get(&did), Some(&msg.id));
+
+        let (_, deleted_drafts) = acc
+            .delete_message_with_drafts(&msg.id)
+            .expect("delete message");
+        assert_eq!(deleted_drafts, vec![did.clone()]);
+        assert!(!acc.drafts.contains_key(&did));
+        assert!(!acc.messages.contains_key(&msg.id));
+    }
+
+    #[test]
+    fn modify_labels_noop_does_not_bump_message_history_id() {
+        let mut acc = AccountState::new("alice@example.com".to_owned());
+        let raw = b"From: a@example.com\r\nSubject: Test\r\n\r\nHi\r\n".to_vec();
+        let (msg, _) = acc.add_message(None, None, vec!["INBOX".to_owned()], None, raw.clone());
+        let orig_hid = msg.history_id;
+        // Advance account history_id with another message.
+        acc.add_message(None, None, vec!["INBOX".to_owned()], None, raw);
+        assert!(acc.history_id > orig_hid);
+
+        // No-op modify (adding INBOX which is already present, removing STARRED which isn't).
+        let (updated, events) = acc
+            .modify_labels(&msg.id, &["INBOX".to_owned()], &["STARRED".to_owned()])
+            .expect("modify");
+        assert!(events.is_empty());
+        assert_eq!(updated.history_id, orig_hid);
+    }
+
+    #[test]
+    fn defines_label_requires_known_label() {
+        let mut acc = AccountState::new("alice@example.com".to_owned());
+        assert!(acc.defines_label("INBOX"));
+        assert!(!acc.defines_label("NOT_A_REAL_LABEL"));
+        let created = acc.create_label("Work".to_owned(), None, None, None);
+        assert!(acc.defines_label(&created.id));
+    }
+
+    #[test]
+    fn expire_history_prunes_old_records() {
+        let mut acc = AccountState::new("alice@example.com".to_owned());
+        let raw = b"From: a@example.com\r\nSubject: Test\r\n\r\nHi\r\n".to_vec();
+        acc.add_message(None, None, vec!["INBOX".to_owned()], None, raw.clone());
+        acc.add_message(None, None, vec!["INBOX".to_owned()], None, raw);
+        assert_eq!(acc.history.len(), 2);
+
+        acc.expire_history();
+        assert!(acc.history.is_empty());
+        assert_eq!(acc.history_floor, acc.history_id);
+    }
+
+    #[test]
+    fn account_from_auth_is_rfc6750_case_insensitive() {
+        assert_eq!(
+            account_from_auth(Some("BEARER fake:Alice@Example.com")),
+            Some("alice@example.com".to_owned())
+        );
+        assert_eq!(
+            account_from_auth(Some("bEaReR   test-token")),
+            Some(DEFAULT_ACCOUNT.to_owned())
+        );
+        assert_eq!(account_from_auth(Some("Basic abc")), None);
+        assert_eq!(account_from_auth(Some("Bearer ")), None);
+    }
+
+    #[test]
+    fn search_rfc822msgid_exact_and_unknown_operators_false() {
+        let mut acc = AccountState::new("alice@example.com".to_owned());
+        let raw = b"From: a@example.com\r\nMessage-ID: <abc-123@example.com>\r\nSubject: Test\r\n\r\nBody\r\n".to_vec();
+        acc.add_message(None, None, vec!["INBOX".to_owned()], None, raw);
+
+        assert_eq!(
+            acc.search_messages("rfc822msgid:<abc-123@example.com>", &[], true)
+                .len(),
+            1
+        );
+        assert_eq!(
+            acc.search_messages("rfc822msgid:abc-123@example.com", &[], true)
+                .len(),
+            1
+        );
+        // Substring must NOT match.
+        assert_eq!(
+            acc.search_messages("rfc822msgid:abc-123", &[], true).len(),
+            0
+        );
+        // Unknown is: / has: operators return false.
+        assert_eq!(acc.search_messages("is:snoozed", &[], true).len(), 0);
+        assert_eq!(acc.search_messages("has:yellow-star", &[], true).len(), 0);
+    }
 }

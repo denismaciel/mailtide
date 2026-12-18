@@ -12,9 +12,9 @@ use mailtide::ids::MessageId;
 use mailtide::retry::{AccountProblem, Blocking, BlockingFailure, Retryable, RetryableFailure};
 use serde_json::json;
 
+use crate::errors::ClassifiedError;
 use crate::http::{HttpRequest, Method, encode};
-
-const USER: &str = "/gmail/v1/users/me";
+use crate::request::USER;
 
 /// The OAuth scope permanent deletion needs.
 pub const FULL_SCOPE: &str = "https://mail.google.com/";
@@ -22,12 +22,7 @@ pub const FULL_SCOPE: &str = "https://mail.google.com/";
 /// `DELETE /messages/{id}`: no body; Gmail answers 204.
 #[must_use]
 pub fn delete(id: &MessageId) -> HttpRequest {
-    HttpRequest {
-        method: Method::Delete,
-        path: format!("{USER}/messages/{}", encode(&id.0)),
-        query: Vec::new(),
-        body: None,
-    }
+    HttpRequest::delete(format!("{USER}/messages/{}", encode(&id.0)))
 }
 
 /// `POST /messages/batchDelete` with `{ids}` and nothing else: never a
@@ -35,12 +30,25 @@ pub fn delete(id: &MessageId) -> HttpRequest {
 #[must_use]
 pub fn batch_delete(ids: &[MessageId]) -> HttpRequest {
     let ids: Vec<&str> = ids.iter().map(|id| id.0.as_str()).collect();
-    HttpRequest {
-        method: Method::Post,
-        path: format!("{USER}/messages/batchDelete"),
-        query: Vec::new(),
-        body: Some(json!({ "ids": ids }).to_string().into_bytes()),
-    }
+    HttpRequest::json(
+        Method::Post,
+        format!("{USER}/messages/batchDelete"),
+        &json!({ "ids": ids }),
+    )
+}
+
+/// Whether Gmail refused a delete because the token lacks [`FULL_SCOPE`],
+/// checked from a structured [`ClassifiedError`].
+#[must_use]
+pub fn is_missing_scope(error: &ClassifiedError) -> bool {
+    error.is_missing_scope()
+}
+
+/// Whether Gmail's response leaves application uncertain (408 or 5xx),
+/// checked from a structured [`ClassifiedError`].
+#[must_use]
+pub fn response_may_have_applied(error: &ClassifiedError) -> bool {
+    error.may_have_applied()
 }
 
 /// Whether Gmail refused a delete because the token lacks [`FULL_SCOPE`].

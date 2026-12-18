@@ -654,13 +654,19 @@ fn is_seven_bit(bytes: &[u8]) -> bool {
 }
 
 /// Text mail-builder writes back exactly whichever encoding it picks: no
-/// bare CR or LF and no control character but tab, CR and LF (a 7bit choice
-/// would write those as they are).
+/// bare CR or LF and no control character (including DEL) but tab, CR and LF
+/// (a 7bit choice would write those as they are).
 fn is_exact_text(bytes: &[u8]) -> bool {
     !has_bare_line_end(bytes)
         && !bytes
             .iter()
-            .any(|&byte| byte < b' ' && !matches!(byte, b'\t' | b'\r' | b'\n'))
+            .any(|&byte| (byte < b' ' && !matches!(byte, b'\t' | b'\r' | b'\n')) || byte == 0x7F)
+}
+
+fn is_text_media_type(content_type: &str) -> bool {
+    content_type
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("text/"))
 }
 
 /// A text or HTML body, UTF-8, line ends already CRLF. mail-builder picks
@@ -715,7 +721,7 @@ impl<'a> Leaf<'a> {
             } else {
                 ("application/octet-stream", Encoding::Library)
             }
-        } else if part.content_type.starts_with("text/") && !is_exact_text(&part.bytes) {
+        } else if is_text_media_type(&part.content_type) && !is_exact_text(&part.bytes) {
             (
                 part.content_type.as_str(),
                 Encoding::Base64(MIME.encode(&part.bytes)),
@@ -735,7 +741,7 @@ impl<'a> Leaf<'a> {
     fn unencoded(&self) -> Option<&[u8]> {
         match &self.encoding {
             Encoding::Unencoded(bytes) => Some(bytes),
-            Encoding::Library if self.content_type.starts_with("text/") => Some(&self.part.bytes),
+            Encoding::Library if is_text_media_type(self.content_type) => Some(&self.part.bytes),
             Encoding::Library | Encoding::Base64(_) => None,
         }
     }
@@ -1760,5 +1766,42 @@ mod tests {
                 "case {case}"
             );
         }
+    }
+
+    #[test]
+    fn uppercase_text_attachment_and_del_control_byte_round_trip() {
+        let mut msg = message();
+        msg.text = Some("body\x7fwith-del".into());
+        msg.attachments = vec![part("TEXT/PLAIN", Some("note.txt"), b"hello\x7f\nworld")];
+        let raw = compose(&msg, &ComposeOptions::default())
+            .expect("compose")
+            .raw;
+        assert!(
+            !raw.contains(&0x7F),
+            "DEL (0x7F) must not be written raw in 7bit text"
+        );
+        let parsed = crate::parse(&raw).expect("parse");
+        assert_eq!(parsed.text.as_deref(), Some("body\x7fwith-del"));
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].bytes, b"hello\x7f\nworld");
+
+        // Boundary collision check also inspects uppercase TEXT/PLAIN leaves.
+        let mut msg = message();
+        msg.text = Some("hi".into());
+        let first_boundary = boundary(&msg, MIXED, &[]);
+        msg.attachments = vec![part(
+            "TEXT/PLAIN",
+            Some("b.txt"),
+            format!("contains {first_boundary}\r\n").as_bytes(),
+        )];
+        let raw = compose(&msg, &ComposeOptions::default())
+            .expect("compose")
+            .raw;
+        let parsed = crate::parse(&raw).expect("parse");
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(
+            parsed.attachments[0].bytes,
+            format!("contains {first_boundary}\r\n").as_bytes()
+        );
     }
 }

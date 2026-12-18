@@ -7,7 +7,7 @@ use mailtide_mime::{Address, Attachment, ComposeOptions, MessageId, OutgoingMess
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::state::{AccountState, now_ms};
+use crate::state::{AccountState, DerivedMeta, derive_metadata, now_ms};
 
 /// Parameters for generating a deterministic synthetic mailbox corpus.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,14 +142,26 @@ impl Rng {
         if bound <= 1 {
             return 0;
         }
-        (self.next_u64() as usize) % bound
+        let bound_u64 = u64::try_from(bound).unwrap_or(u64::MAX);
+        usize::try_from(self.next_u64() % bound_u64).unwrap_or(0)
     }
 
     fn chance(&mut self, ratio: f32) -> bool {
         let clamped = ratio.clamp(0.0, 1.0);
-        let draw = (self.next_u64() % 10_000) as f32 / 10_000.0;
+        let bucket = u16::try_from(self.next_u64() % 10_000).unwrap_or(0);
+        let draw = f32::from(bucket) / 10_000.0;
         draw < clamped
     }
+}
+
+fn random_offset_ms(raw_rand: u64, span_ms: i64) -> i64 {
+    let Ok(span) = u64::try_from(span_ms) else {
+        return 0;
+    };
+    if span == 0 {
+        return 0;
+    }
+    i64::try_from(raw_rand % span).unwrap_or(0)
 }
 
 const CONTACTS: &[(&str, &str)] = &[
@@ -220,235 +232,313 @@ fn sample_pdf(title: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Populate `account` with deterministic realistic threads, messages, labels, and drafts.
-pub fn populate(account: &mut AccountState, spec: &SeedSpec) -> SeedResult {
-    if spec.clear_first {
-        let email = account.email.clone();
-        *account = AccountState::new(email);
-    }
+struct PreparedSeedMessage {
+    labels: Vec<String>,
+    label_idx: Option<usize>,
+    raw: Vec<u8>,
+    derived: DerivedMeta,
+}
 
-    let mut rng = Rng::new(spec.seed);
-    let mut user_label_ids = Vec::with_capacity(spec.labels.len());
-    for (idx, name) in spec.labels.iter().enumerate() {
-        let (fg, bg) = LABEL_COLORS[idx % LABEL_COLORS.len()];
-        let lid = account.ensure_label(
-            name,
-            Some(json!({ "textColor": fg, "backgroundColor": bg })),
+struct PreparedSeedThread {
+    messages: Vec<PreparedSeedMessage>,
+}
+
+struct PreparedSeedDraft {
+    raw: Vec<u8>,
+    thread_index: Option<usize>,
+}
+
+/// CPU-heavy synthetic corpus generated off-lock before applying to an [`AccountState`].
+pub(crate) struct PreparedSeed {
+    clear_first: bool,
+    labels: Vec<String>,
+    threads: Vec<PreparedSeedThread>,
+    drafts: Vec<PreparedSeedDraft>,
+}
+
+struct ThreadSummary {
+    thread_index: usize,
+    sender_email: String,
+    subject: String,
+    rfc822_message_id: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_thread_messages(
+    account_email: &str,
+    spec: &SeedSpec,
+    rng: &mut Rng,
+    t_idx: usize,
+    base_now: i64,
+    span_ms: i64,
+    max_depth: usize,
+    recent_threads: &mut Vec<ThreadSummary>,
+) -> PreparedSeedThread {
+    let (sender_name, sender_email) = CONTACTS[rng.usize(CONTACTS.len())];
+    let base_subject = SUBJECTS[t_idx % SUBJECTS.len()];
+    let subject = if t_idx >= SUBJECTS.len() {
+        format!("{base_subject} ({})", t_idx + 1)
+    } else {
+        base_subject.to_owned()
+    };
+    let depth = 1 + rng.usize(max_depth);
+    let thread_start = base_now - random_offset_ms(rng.next_u64(), span_ms);
+    let is_unread = rng.chance(spec.unread_ratio);
+    let is_starred = rng.chance(spec.starred_ratio);
+    let is_archived = rng.chance(0.18);
+    let is_trash = !is_archived && rng.chance(0.03);
+    let is_spam = !is_archived && !is_trash && rng.chance(0.02);
+    let thread_label_idx = if !spec.labels.is_empty() && rng.chance(0.45) {
+        Some(rng.usize(spec.labels.len()))
+    } else {
+        None
+    };
+    let thread_has_att = rng.chance(spec.attachment_ratio);
+
+    let mut refs: Vec<MessageId> = Vec::new();
+    let mut prev_body = String::new();
+    let mut messages = Vec::with_capacity(depth);
+
+    for m_idx in 0..depth {
+        let msg_offset = i64::try_from(m_idx).unwrap_or(0).saturating_mul(3_600_000);
+        let msg_time = thread_start.saturating_add(msg_offset).min(base_now - 1000);
+        let from_self = m_idx % 2 == 1;
+        let raw = compose_seed_message(
+            account_email,
+            sender_name,
+            sender_email,
+            &subject,
+            spec,
+            rng,
+            t_idx,
+            m_idx,
+            msg_time,
+            from_self,
+            thread_has_att,
+            &mut refs,
+            &mut prev_body,
         );
-        user_label_ids.push(lid);
+
+        let mut labels = Vec::new();
+        if from_self {
+            labels.push("SENT".to_owned());
+        } else if is_trash {
+            labels.push("TRASH".to_owned());
+        } else if is_spam {
+            labels.push("SPAM".to_owned());
+        } else if !is_archived {
+            labels.push("INBOX".to_owned());
+        }
+        if is_unread && m_idx + 1 == depth && !from_self {
+            labels.push("UNREAD".to_owned());
+        }
+        if is_starred && m_idx + 1 == depth {
+            labels.push("STARRED".to_owned());
+        }
+
+        let derived = derive_metadata(&raw, Some(msg_time));
+        if m_idx + 1 == depth && recent_threads.len() < 16 {
+            recent_threads.push(ThreadSummary {
+                thread_index: t_idx,
+                sender_email: sender_email.to_owned(),
+                subject: subject.clone(),
+                rfc822_message_id: derived.rfc822_message_id.clone(),
+            });
+        }
+        messages.push(PreparedSeedMessage {
+            labels,
+            label_idx: thread_label_idx,
+            raw,
+            derived,
+        });
     }
 
-    let base_now = now_ms();
-    let span_ms = i64::from(spec.span_days.max(1)) * 86_400_000;
-    let max_depth = spec.max_messages_per_thread.max(1);
-    let mut messages_created = 0_usize;
-    let mut recent_threads: Vec<(String, String, String, String)> = Vec::new();
+    PreparedSeedThread { messages }
+}
 
-    for t_idx in 0..spec.threads {
-        let (sender_name, sender_email) = CONTACTS[rng.usize(CONTACTS.len())];
-        let base_subject = SUBJECTS[t_idx % SUBJECTS.len()];
-        let subject = if t_idx >= SUBJECTS.len() {
-            format!("{base_subject} ({})", t_idx + 1)
-        } else {
-            base_subject.to_owned()
-        };
-        let depth = 1 + rng.usize(max_depth);
-        let thread_start = base_now - (rng.next_u64() as i64).abs() % span_ms;
-        let is_unread = rng.chance(spec.unread_ratio);
-        let is_starred = rng.chance(spec.starred_ratio);
-        let is_archived = rng.chance(0.18);
-        let is_trash = !is_archived && rng.chance(0.03);
-        let is_spam = !is_archived && !is_trash && rng.chance(0.02);
-        let thread_label = if !user_label_ids.is_empty() && rng.chance(0.45) {
-            Some(user_label_ids[rng.usize(user_label_ids.len())].clone())
-        } else {
-            None
-        };
-        let thread_has_att = rng.chance(spec.attachment_ratio);
+#[allow(clippy::too_many_arguments)]
+fn compose_seed_message(
+    account_email: &str,
+    sender_name: &str,
+    sender_email: &str,
+    subject: &str,
+    spec: &SeedSpec,
+    rng: &mut Rng,
+    t_idx: usize,
+    m_idx: usize,
+    msg_time: i64,
+    from_self: bool,
+    thread_has_att: bool,
+    refs: &mut Vec<MessageId>,
+    prev_body: &mut String,
+) -> Vec<u8> {
+    let from_addr = if from_self {
+        Address {
+            name: Some("Account Owner".to_owned()),
+            email: account_email.to_owned(),
+        }
+    } else {
+        Address {
+            name: Some(sender_name.to_owned()),
+            email: sender_email.to_owned(),
+        }
+    };
+    let to_addr = if from_self {
+        Address {
+            name: Some(sender_name.to_owned()),
+            email: sender_email.to_owned(),
+        }
+    } else {
+        Address {
+            name: None,
+            email: account_email.to_owned(),
+        }
+    };
 
-        let mut thread_id: Option<String> = None;
-        let mut refs: Vec<MessageId> = Vec::new();
-        let mut prev_body = String::new();
-
-        for m_idx in 0..depth {
-            let msg_time = (thread_start + (m_idx as i64) * 3_600_000).min(base_now - 1000);
-            let from_self = m_idx % 2 == 1;
-            let from_addr = if from_self {
-                Address {
-                    name: Some("Account Owner".to_owned()),
-                    email: account.email.clone(),
-                }
-            } else {
-                Address {
-                    name: Some(sender_name.to_owned()),
-                    email: sender_email.to_owned(),
-                }
-            };
-            let to_addr = if from_self {
-                Address {
-                    name: Some(sender_name.to_owned()),
-                    email: sender_email.to_owned(),
-                }
-            } else {
-                Address {
-                    name: None,
-                    email: account.email.clone(),
-                }
-            };
-
-            let mut outgoing = OutgoingMessage::new(from_addr, msg_time.div_euclid(1000));
-            outgoing.to.push(to_addr);
-            if rng.chance(0.2) {
-                let (cc_name, cc_email) = CONTACTS[rng.usize(CONTACTS.len())];
-                if cc_email != sender_email && cc_email != account.email {
-                    outgoing.cc.push(Address {
-                        name: Some(cc_name.to_owned()),
-                        email: cc_email.to_owned(),
-                    });
-                }
-            }
-            outgoing.subject = Some(if m_idx == 0 {
-                subject.clone()
-            } else {
-                format!("Re: {subject}")
+    let mut outgoing = OutgoingMessage::new(from_addr, msg_time.div_euclid(1000));
+    outgoing.to.push(to_addr);
+    if rng.chance(0.2) {
+        let (cc_name, cc_email) = CONTACTS[rng.usize(CONTACTS.len())];
+        if cc_email != sender_email && cc_email != account_email {
+            outgoing.cc.push(Address {
+                name: Some(cc_name.to_owned()),
+                email: cc_email.to_owned(),
             });
-            let msg_rfc_id = format!("<seed-{}-{t_idx}-{m_idx}@mail.example>", spec.seed);
-            if let Ok(parsed_id) = MessageId::parse(&msg_rfc_id) {
-                outgoing.message_id = Some(parsed_id.clone());
-                if let Some(last) = refs.last() {
-                    outgoing.in_reply_to = Some(last.clone());
-                    outgoing.references.clone_from(&refs);
-                }
-                refs.push(parsed_id);
-            }
-
-            let p1 = PARAGRAPHS[rng.usize(PARAGRAPHS.len())];
-            let p2 = PARAGRAPHS[rng.usize(PARAGRAPHS.len())];
-            let body_text = if prev_body.is_empty() {
-                format!("Hi,\n\n{p1}\n\n{p2}\n\nBest,\n{sender_name}")
-            } else {
-                format!(
-                    "Thanks,\n\n{p1}\n\n> {}",
-                    prev_body.lines().take(3).collect::<Vec<_>>().join("\n> ")
-                )
-            };
-            p1.clone_into(&mut prev_body);
-            outgoing.text = Some(body_text.clone());
-
-            if rng.chance(spec.html_ratio) {
-                let include_cid = thread_has_att && m_idx == 0 && rng.chance(0.35);
-                let img_tag = if include_cid {
-                    outgoing.inline.push(Attachment {
-                        filename: Some("logo.png".to_owned()),
-                        content_type: "image/png".to_owned(),
-                        content_id: Some("inline-logo@example".to_owned()),
-                        bytes: TINY_PNG.to_vec(),
-                    });
-                    r#"<p><img src="cid:inline-logo@example" alt="logo" width="16" height="16"/></p>"#
-                } else {
-                    ""
-                };
-                outgoing.html = Some(format!(
-                    "<div style=\"font-family:sans-serif\"><p>{p1}</p><p>{p2}</p>{img_tag}</div>"
-                ));
-            }
-
-            if thread_has_att && m_idx == 0 {
-                if t_idx % 2 == 0 {
-                    outgoing.attachments.push(Attachment {
-                        filename: Some(format!("document-{}.pdf", t_idx + 1)),
-                        content_type: "application/pdf".to_owned(),
-                        content_id: None,
-                        bytes: sample_pdf(&format!("Document {}", t_idx + 1)),
-                    });
-                } else {
-                    outgoing.attachments.push(Attachment {
-                        filename: Some(format!("report-{}.csv", t_idx + 1)),
-                        content_type: "text/csv".to_owned(),
-                        content_id: None,
-                        bytes: format!(
-                            "item,amount,status\nalpha,{},ok\nbeta,{},pending\n",
-                            (t_idx + 1) * 100,
-                            (t_idx + 1) * 45
-                        )
-                        .into_bytes(),
-                    });
-                }
-            }
-
-            let raw = mailtide_mime::compose(
-                &outgoing,
-                &ComposeOptions {
-                    purpose: Purpose::Draft,
-                    max_bytes: None,
-                },
-            )
-            .map_or_else(
-                |_| {
-                    format!("From: {sender_email}\r\nSubject: {subject}\r\n\r\n{body_text}\r\n")
-                        .into_bytes()
-                },
-                |c| c.raw,
-            );
-
-            let mut labels = Vec::new();
-            if from_self {
-                labels.push("SENT".to_owned());
-            } else if is_trash {
-                labels.push("TRASH".to_owned());
-            } else if is_spam {
-                labels.push("SPAM".to_owned());
-            } else if !is_archived {
-                labels.push("INBOX".to_owned());
-            }
-            if is_unread && m_idx + 1 == depth && !from_self {
-                labels.push("UNREAD".to_owned());
-            }
-            if is_starred && m_idx + 1 == depth {
-                labels.push("STARRED".to_owned());
-            }
-            if let Some(ref lid) = thread_label {
-                labels.push(lid.clone());
-            }
-
-            let (stored, _) =
-                account.add_message(None, thread_id.clone(), labels, Some(msg_time), raw);
-            if thread_id.is_none() {
-                thread_id = Some(stored.thread_id.clone());
-            }
-            messages_created += 1;
-            if m_idx + 1 == depth && recent_threads.len() < 16 {
-                recent_threads.push((
-                    stored.thread_id,
-                    sender_email.to_owned(),
-                    subject.clone(),
-                    stored.rfc822_message_id,
-                ));
-            }
         }
     }
+    outgoing.subject = Some(if m_idx == 0 {
+        subject.to_owned()
+    } else {
+        format!("Re: {subject}")
+    });
+    let msg_rfc_id = format!("<seed-{}-{t_idx}-{m_idx}@mail.example>", spec.seed);
+    if let Ok(parsed_id) = MessageId::parse(&msg_rfc_id) {
+        outgoing.message_id = Some(parsed_id.clone());
+        if let Some(last) = refs.last() {
+            outgoing.in_reply_to = Some(last.clone());
+            outgoing.references.clone_from(refs);
+        }
+        refs.push(parsed_id);
+    }
 
-    let mut drafts_created = 0_usize;
-    for d_idx in 0..spec.draft_count {
+    let p1 = PARAGRAPHS[rng.usize(PARAGRAPHS.len())];
+    let p2 = PARAGRAPHS[rng.usize(PARAGRAPHS.len())];
+    let body_text = if prev_body.is_empty() {
+        format!("Hi,\n\n{p1}\n\n{p2}\n\nBest,\n{sender_name}")
+    } else {
+        format!(
+            "Thanks,\n\n{p1}\n\n> {}",
+            prev_body.lines().take(3).collect::<Vec<_>>().join("\n> ")
+        )
+    };
+    p1.clone_into(prev_body);
+    outgoing.text = Some(body_text.clone());
+
+    attach_seed_media(
+        &mut outgoing,
+        spec,
+        rng,
+        p1,
+        p2,
+        t_idx,
+        m_idx,
+        thread_has_att,
+    );
+
+    mailtide_mime::compose(
+        &outgoing,
+        &ComposeOptions {
+            purpose: Purpose::Draft,
+            max_bytes: None,
+        },
+    )
+    .map_or_else(
+        |_| {
+            format!("From: {sender_email}\r\nSubject: {subject}\r\n\r\n{body_text}\r\n")
+                .into_bytes()
+        },
+        |c| c.raw,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_seed_media(
+    outgoing: &mut OutgoingMessage,
+    spec: &SeedSpec,
+    rng: &mut Rng,
+    p1: &str,
+    p2: &str,
+    t_idx: usize,
+    m_idx: usize,
+    thread_has_att: bool,
+) {
+    if rng.chance(spec.html_ratio) {
+        let include_cid = thread_has_att && m_idx == 0 && rng.chance(0.35);
+        let img_tag = if include_cid {
+            outgoing.inline.push(Attachment {
+                filename: Some("logo.png".to_owned()),
+                content_type: "image/png".to_owned(),
+                content_id: Some("inline-logo@example".to_owned()),
+                bytes: TINY_PNG.to_vec(),
+            });
+            r#"<p><img src="cid:inline-logo@example" alt="logo" width="16" height="16"/></p>"#
+        } else {
+            ""
+        };
+        outgoing.html = Some(format!(
+            "<div style=\"font-family:sans-serif\"><p>{p1}</p><p>{p2}</p>{img_tag}</div>"
+        ));
+    }
+
+    if thread_has_att && m_idx == 0 {
+        if t_idx.is_multiple_of(2) {
+            outgoing.attachments.push(Attachment {
+                filename: Some(format!("document-{}.pdf", t_idx + 1)),
+                content_type: "application/pdf".to_owned(),
+                content_id: None,
+                bytes: sample_pdf(&format!("Document {}", t_idx + 1)),
+            });
+        } else {
+            outgoing.attachments.push(Attachment {
+                filename: Some(format!("report-{}.csv", t_idx + 1)),
+                content_type: "text/csv".to_owned(),
+                content_id: None,
+                bytes: format!(
+                    "item,amount,status\nalpha,{},ok\nbeta,{},pending\n",
+                    (t_idx + 1) * 100,
+                    (t_idx + 1) * 45
+                )
+                .into_bytes(),
+            });
+        }
+    }
+}
+
+fn build_seed_drafts(
+    account_email: &str,
+    draft_count: usize,
+    recent_threads: &[ThreadSummary],
+) -> Vec<PreparedSeedDraft> {
+    let mut drafts = Vec::with_capacity(draft_count);
+    for d_idx in 0..draft_count {
         let mut outgoing = OutgoingMessage::new(
             Address {
                 name: Some("Account Owner".to_owned()),
-                email: account.email.clone(),
+                email: account_email.to_owned(),
             },
             now_ms().div_euclid(1000),
         );
-        let thread = if d_idx < recent_threads.len() {
-            let (tid, recipient, subj, irt) = &recent_threads[d_idx];
+        let thread_index = if let Some(recent) = recent_threads.get(d_idx) {
             outgoing.to.push(Address {
                 name: None,
-                email: recipient.clone(),
+                email: recent.sender_email.clone(),
             });
-            outgoing.subject = Some(format!("Re: {subj}"));
-            if let Ok(parsed) = MessageId::parse(irt) {
+            outgoing.subject = Some(format!("Re: {}", recent.subject));
+            if let Ok(parsed) = MessageId::parse(&recent.rfc822_message_id) {
                 outgoing.in_reply_to = Some(parsed.clone());
                 outgoing.references.push(parsed);
             }
-            Some(tid.clone())
+            Some(recent.thread_index)
         } else {
             let (_, recipient) = CONTACTS[d_idx % CONTACTS.len()];
             outgoing.to.push(Address {
@@ -459,13 +549,11 @@ pub fn populate(account: &mut AccountState, spec: &SeedSpec) -> SeedResult {
             None
         };
         if d_idx % 3 == 1 {
-            // Rich-text HTML draft (exercises protected MIME handling).
             outgoing.text = Some("Draft reply with formatting.".to_owned());
             outgoing.html = Some(
                 "<p><strong>Draft reply</strong> with <em>rich formatting</em>.</p>".to_owned(),
             );
         } else if d_idx % 3 == 2 {
-            // Draft with BCC header.
             outgoing.bcc.push(Address {
                 name: None,
                 email: "archive@example.org".to_owned(),
@@ -481,18 +569,114 @@ pub fn populate(account: &mut AccountState, spec: &SeedSpec) -> SeedResult {
                 max_bytes: None,
             },
         ) {
-            account.create_draft(&composed.raw, thread, true);
-            drafts_created += 1;
+            drafts.push(PreparedSeedDraft {
+                raw: composed.raw,
+                thread_index,
+            });
         }
+    }
+    drafts
+}
+
+/// Generate all MIME bytes and metadata off-lock (suitable for `tokio::task::spawn_blocking`).
+pub(crate) fn prepare_seed(account_email: &str, spec: &SeedSpec) -> PreparedSeed {
+    let mut rng = Rng::new(spec.seed);
+    let base_now = now_ms();
+    let span_ms = i64::from(spec.span_days.max(1)) * 86_400_000;
+    let max_depth = spec.max_messages_per_thread.max(1);
+    let mut recent_threads = Vec::new();
+    let mut threads = Vec::with_capacity(spec.threads);
+
+    for t_idx in 0..spec.threads {
+        threads.push(build_thread_messages(
+            account_email,
+            spec,
+            &mut rng,
+            t_idx,
+            base_now,
+            span_ms,
+            max_depth,
+            &mut recent_threads,
+        ));
+    }
+
+    let drafts = build_seed_drafts(account_email, spec.draft_count, &recent_threads);
+
+    PreparedSeed {
+        clear_first: spec.clear_first,
+        labels: spec.labels.clone(),
+        threads,
+        drafts,
+    }
+}
+
+/// Apply a pre-generated [`PreparedSeed`] into `account` quickly under the state lock.
+pub(crate) fn apply_prepared_seed(
+    account: &mut AccountState,
+    prepared: PreparedSeed,
+) -> SeedResult {
+    if prepared.clear_first {
+        let email = account.email.clone();
+        *account = AccountState::new(email);
+    }
+
+    let mut user_label_ids = Vec::with_capacity(prepared.labels.len());
+    for (idx, name) in prepared.labels.iter().enumerate() {
+        let (fg, bg) = LABEL_COLORS[idx % LABEL_COLORS.len()];
+        let lid = account.ensure_label(
+            name,
+            Some(json!({ "textColor": fg, "backgroundColor": bg })),
+        );
+        user_label_ids.push(lid);
+    }
+
+    let threads_created = prepared.threads.len();
+    let mut messages_created = 0_usize;
+    let mut thread_ids: Vec<Option<String>> = vec![None; threads_created];
+
+    for (t_idx, thread) in prepared.threads.into_iter().enumerate() {
+        let mut thread_id: Option<String> = None;
+        for mut msg in thread.messages {
+            if let Some(lid) = msg.label_idx.and_then(|i| user_label_ids.get(i)) {
+                msg.labels.push(lid.clone());
+            }
+            let (stored, _) = account.add_prepared_message(
+                None,
+                thread_id.clone(),
+                msg.labels,
+                msg.raw,
+                msg.derived,
+            );
+            if thread_id.is_none() {
+                thread_id = Some(stored.thread_id);
+            }
+            messages_created += 1;
+        }
+        thread_ids[t_idx] = thread_id;
+    }
+
+    let mut drafts_created = 0_usize;
+    for draft in prepared.drafts {
+        let thread = draft
+            .thread_index
+            .and_then(|i| thread_ids.get(i).and_then(Clone::clone));
+        account.create_draft(&draft.raw, thread, true);
+        drafts_created += 1;
     }
 
     SeedResult {
-        threads_created: spec.threads,
+        threads_created,
         messages_created,
         drafts_created,
         labels_created: user_label_ids.len(),
         history_id: account.history_id,
     }
+}
+
+/// Populate `account` with deterministic realistic threads, messages, labels, and drafts.
+pub fn populate(account: &mut AccountState, spec: &SeedSpec) -> SeedResult {
+    let prepared = prepare_seed(&account.email, spec);
+    apply_prepared_seed(account, prepared)
 }
 
 /// Summary returned after importing `.eml` files from a directory.
@@ -506,13 +690,21 @@ pub struct ImportEmlResult {
     pub history_id: u64,
 }
 
-/// Import all `*.eml` files from `dir` into `account`, grouping threads by `References` /
-/// `In-Reply-To` / normalized `Subject`.
-pub fn import_eml_dir(
-    account: &mut AccountState,
-    dir: &Path,
-    default_labels: &[String],
-) -> Result<ImportEmlResult, String> {
+struct PreparedEmlMessage {
+    raw: Vec<u8>,
+    derived: DerivedMeta,
+    in_reply_to: Option<String>,
+    references: Vec<String>,
+    norm_subject: Option<String>,
+}
+
+/// Pre-read and pre-parsed `.eml` directory import (suitable for `tokio::task::spawn_blocking`).
+pub(crate) struct PreparedEmlImport {
+    messages: Vec<PreparedEmlMessage>,
+    skipped: usize,
+}
+
+pub(crate) fn prepare_eml_dir(dir: &Path) -> Result<PreparedEmlImport, String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read directory: {e}"))?;
     let mut paths = Vec::new();
     for entry in entries.flatten() {
@@ -527,16 +719,8 @@ pub fn import_eml_dir(
     }
     paths.sort();
 
-    let mut msgid_to_thread: BTreeMap<String, String> = BTreeMap::new();
-    let mut subject_to_thread: BTreeMap<String, String> = BTreeMap::new();
-    let mut imported = 0_usize;
+    let mut messages = Vec::with_capacity(paths.len());
     let mut skipped = 0_usize;
-
-    let labels = if default_labels.is_empty() {
-        vec!["INBOX".to_owned()]
-    } else {
-        default_labels.to_vec()
-    };
 
     for path in paths {
         let Ok(raw) = std::fs::read(&path) else {
@@ -552,40 +736,89 @@ pub fn import_eml_dir(
                     .map(|(_, v)| v.clone())
             })
         };
-        let irt = header("In-Reply-To");
-        let refs = header("References").unwrap_or_default();
+        let in_reply_to = header("In-Reply-To").map(|s| s.trim().to_owned());
+        let references = header("References")
+            .map_or_default(|r| r.split_whitespace().map(str::to_owned).collect());
         let norm_subject = header("Subject")
             .map(|s| normalize_subject(&mailtide_mime::decode_header(&s)))
             .filter(|s| !s.is_empty());
+        let derived = derive_metadata(&raw, None);
 
-        let existing_thread = irt
+        messages.push(PreparedEmlMessage {
+            raw,
+            derived,
+            in_reply_to,
+            references,
+            norm_subject,
+        });
+    }
+
+    Ok(PreparedEmlImport { messages, skipped })
+}
+
+pub(crate) fn apply_eml_import(
+    account: &mut AccountState,
+    prepared: PreparedEmlImport,
+    default_labels: &[String],
+) -> ImportEmlResult {
+    let mut msgid_to_thread: BTreeMap<String, String> = BTreeMap::new();
+    let mut subject_to_thread: BTreeMap<String, String> = BTreeMap::new();
+    let mut imported = 0_usize;
+
+    let labels = if default_labels.is_empty() {
+        vec!["INBOX".to_owned()]
+    } else {
+        default_labels.to_vec()
+    };
+
+    for item in prepared.messages {
+        let existing_thread = item
+            .in_reply_to
             .as_deref()
-            .and_then(|id| msgid_to_thread.get(id.trim()).cloned())
+            .and_then(|id| msgid_to_thread.get(id).cloned())
             .or_else(|| {
-                refs.split_whitespace()
-                    .find_map(|id| msgid_to_thread.get(id.trim()).cloned())
+                item.references
+                    .iter()
+                    .find_map(|id| msgid_to_thread.get(id.as_str()).cloned())
             })
             .or_else(|| {
-                norm_subject
+                item.norm_subject
                     .as_deref()
                     .and_then(|s| subject_to_thread.get(s).cloned())
             });
 
-        let (stored, _) = account.add_message(None, existing_thread, labels.clone(), None, raw);
+        let (stored, _) = account.add_prepared_message(
+            None,
+            existing_thread,
+            labels.clone(),
+            item.raw,
+            item.derived,
+        );
         if !stored.rfc822_message_id.is_empty() {
             msgid_to_thread.insert(stored.rfc822_message_id.clone(), stored.thread_id.clone());
         }
-        if let Some(subj) = norm_subject {
-            subject_to_thread.insert(subj, stored.thread_id.clone());
+        if let Some(subj) = item.norm_subject {
+            subject_to_thread.insert(subj, stored.thread_id);
         }
         imported += 1;
     }
 
-    Ok(ImportEmlResult {
+    ImportEmlResult {
         imported,
-        skipped,
+        skipped: prepared.skipped,
         history_id: account.history_id,
-    })
+    }
+}
+
+/// Import all `*.eml` files from `dir` into `account`, grouping threads by `References` /
+/// `In-Reply-To` / normalized `Subject`.
+pub fn import_eml_dir(
+    account: &mut AccountState,
+    dir: &Path,
+    default_labels: &[String],
+) -> Result<ImportEmlResult, String> {
+    let prepared = prepare_eml_dir(dir)?;
+    Ok(apply_eml_import(account, prepared, default_labels))
 }
 
 fn normalize_subject(subject: &str) -> String {
@@ -598,4 +831,75 @@ fn normalize_subject(subject: &str) -> String {
         s = rest.trim().to_owned();
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_offset_ms_handles_i64_min_and_non_positive_span() {
+        // Previously `(rng.next_u64() as i64).abs()` overflowed when raw_rand == i64::MIN as u64.
+        let i64_min_bits = 1_u64 << 63;
+        let span = 86_400_000_i64;
+        let offset = random_offset_ms(i64_min_bits, span);
+        assert!((0..span).contains(&offset));
+        assert_eq!(random_offset_ms(i64_min_bits, 0), 0);
+        assert_eq!(random_offset_ms(i64_min_bits, -100), 0);
+    }
+
+    #[test]
+    fn populate_is_deterministic_and_creates_threads_labels_and_drafts() {
+        let spec = SeedSpec {
+            threads: 8,
+            seed: 99,
+            max_messages_per_thread: 3,
+            draft_count: 2,
+            ..SeedSpec::default()
+        };
+        let mut a1 = AccountState::new("alice@example.com".to_owned());
+        let r1 = populate(&mut a1, &spec);
+        assert_eq!(r1.threads_created, 8);
+        assert_eq!(r1.drafts_created, 2);
+        assert_eq!(r1.labels_created, spec.labels.len());
+        assert!(r1.messages_created >= 8);
+        assert_eq!(a1.drafts.len(), 2);
+
+        let mut a2 = AccountState::new("alice@example.com".to_owned());
+        let r2 = populate(&mut a2, &spec);
+        assert_eq!(r1.messages_created, r2.messages_created);
+        assert_eq!(r1.history_id, r2.history_id);
+    }
+
+    #[test]
+    fn import_eml_dir_groups_replies_into_same_thread() {
+        let dir =
+            std::env::temp_dir().join(format!("mailtide-fake-eml-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("01.eml"),
+            "From: a@example.com\r\nMessage-ID: <m1@example.com>\r\nSubject: Hello\r\n\r\nFirst\r\n",
+        )
+        .expect("write 1");
+        std::fs::write(
+            dir.join("02.eml"),
+            "From: b@example.com\r\nMessage-ID: <m2@example.com>\r\nIn-Reply-To: <m1@example.com>\r\nSubject: Re: Hello\r\n\r\nSecond\r\n",
+        )
+        .expect("write 2");
+        std::fs::write(dir.join("ignore.txt"), "not an eml").expect("write txt");
+
+        let mut acc = AccountState::new("alice@example.com".to_owned());
+        let res = import_eml_dir(&mut acc, &dir, &[]).expect("import");
+        assert_eq!(res.imported, 2);
+        assert_eq!(res.skipped, 0);
+        let threads: std::collections::BTreeSet<&str> = acc
+            .messages
+            .values()
+            .map(|m| m.thread_id.as_str())
+            .collect();
+        assert_eq!(threads.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

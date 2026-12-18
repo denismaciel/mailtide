@@ -156,21 +156,11 @@ fn modify(group: &ModifyGroup) -> Vec<HttpRequest> {
 }
 
 fn get(path: String, query: Vec<(String, String)>) -> HttpRequest {
-    HttpRequest {
-        method: Method::Get,
-        path,
-        query,
-        body: None,
-    }
+    HttpRequest::get(path, query)
 }
 
 fn post(path: String, body: &serde_json::Value) -> HttpRequest {
-    HttpRequest {
-        method: Method::Post,
-        path,
-        query: Vec::new(),
-        body: Some(body.to_string().into_bytes()),
-    }
+    HttpRequest::json(Method::Post, path, body)
 }
 
 #[cfg(test)]

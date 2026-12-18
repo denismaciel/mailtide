@@ -9,7 +9,6 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-mailtide = { path = "../mailtide", version = "0.4.0" }
 mailtide-gmail = { path = "../mailtide-gmail", version = "0.4.0" }
 mailtide-mime = { path = "../mailtide-mime", version = "0.4.0" }
 base64 = "0.23"
@@ -26,6 +25,7 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync",
 url = "2"
 
 [dev-dependencies]
+mailtide = { path = "../mailtide", version = "0.4.0" }
 mailtide-io = { path = "../mailtide-io", version = "0.4.0" }
 mailtide-store = { path = "../mailtide-store", version = "0.4.0" }
 

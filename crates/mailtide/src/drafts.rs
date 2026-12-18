@@ -690,33 +690,55 @@ pub fn reconcile(
         }
     }
     for listed in listed {
-        match index.get_mut(&listed.id) {
-            None => {
-                effects.changes.push(saved(listed, DraftOrigin::Remote));
-                index.insert(
-                    listed.id.clone(),
-                    DraftRecord {
-                        id: listed.id.clone(),
-                        message: listed.message.clone(),
-                        thread_id: listed.thread_id.clone(),
-                        tracking_id: None,
-                        state: DraftState::Saved,
-                        since: at,
-                    },
-                );
-            }
-            Some(record) => {
-                let settles = match record.state {
-                    DraftState::Saved | DraftState::Stale => true,
-                    // Still listed once its request had certainly ended:
-                    // the send never happened.
-                    DraftState::Sending(attempt) | DraftState::SendUnconfirmed(attempt) => {
-                        at >= attempt.retry_at
-                    }
-                };
-                if !settles {
-                    continue;
+        reconcile_listed(index, listed, at, &mut effects);
+    }
+    effects.changed = !effects.changes.is_empty();
+    effects.refresh_at = next_listing(index, at, op.grace);
+    Reconciled::Applied(effects)
+}
+
+fn reconcile_listed(
+    index: &mut DraftIndex,
+    listed: &ListedDraft,
+    at: Timestamp,
+    effects: &mut DraftEffects,
+) {
+    let held_by_unsettled = index
+        .values()
+        .any(|r| r.id != listed.id && r.message == listed.message && r.state.attempt().is_some());
+    if held_by_unsettled {
+        return;
+    }
+    match index.get(&listed.id).map(|r| r.state) {
+        None => {
+            evict(index, &listed.id, &listed.message, effects);
+            effects.changes.push(saved(listed, DraftOrigin::Remote));
+            index.insert(
+                listed.id.clone(),
+                DraftRecord {
+                    id: listed.id.clone(),
+                    message: listed.message.clone(),
+                    thread_id: listed.thread_id.clone(),
+                    tracking_id: None,
+                    state: DraftState::Saved,
+                    since: at,
+                },
+            );
+        }
+        Some(state) => {
+            let settles = match state {
+                DraftState::Saved | DraftState::Stale => true,
+                // Still listed once its request had certainly ended:
+                // the send never happened.
+                DraftState::Sending(attempt) | DraftState::SendUnconfirmed(attempt) => {
+                    at >= attempt.retry_at
                 }
+            };
+            if !settles {
+                return;
+            }
+            evict(index, &listed.id, &listed.message, effects);
+            if let Some(record) = index.get_mut(&listed.id) {
                 let moved =
                     record.message != listed.message || record.thread_id != listed.thread_id;
                 if moved {
@@ -735,14 +757,13 @@ pub fn reconcile(
             }
         }
     }
-    effects.changed = !effects.changes.is_empty();
-    effects.refresh_at = next_listing(index, at, op.grace);
-    Reconciled::Applied(effects)
 }
 
 /// When to list again after a listing at `at`: once an unsettled send's
 /// request has certainly ended, or its grace period has (nothing else
-/// would before the periodic listing).
+/// would before the periodic listing). Only strictly future times are
+/// returned: an already-elapsed grace period is waiting for the history
+/// cursor to advance, so re-listing immediately at `at` would spin.
 fn next_listing(index: &DraftIndex, at: Timestamp, grace: Duration) -> Option<Timestamp> {
     index
         .values()
@@ -1599,5 +1620,80 @@ mod tests {
                 due_at: Timestamp(5_000)
             }
         );
+    }
+
+    #[test]
+    fn reconcile_evicts_conflicting_saved_drafts_and_protects_unsettled_sends() {
+        // r1 is listed at a tombstoned message so it keeps m1; r2 is listed at m1:
+        // r1 must be evicted so two drafts never own m1.
+        let mut mirror = mirror();
+        save(&mut mirror, draft("r1", "m1", "t1"), 1);
+        let mut c = commit(&mirror, 2);
+        c.messages = vec![tombstone("m_dead", 5)];
+        apply(&mut mirror, &c);
+        reconcile(
+            &mut mirror,
+            vec![draft("r1", "m_dead", "t1"), draft("r2", "m1", "t2")],
+            3,
+        );
+        assert_eq!(mirror.drafts.len(), 1);
+        assert_eq!(
+            mirror.drafts.get(&DraftId("r2".into())).map(|r| &r.message),
+            Some(&MessageId("m1".into()))
+        );
+
+        // If r1 has an unsettled send holding m1, a conflicting listing for r2
+        // at m1 neither creates a duplicate owner nor drops r1's send fence.
+        let mut mirror = self::mirror();
+        save(&mut mirror, draft("r1", "m1", "t1"), 1);
+        begin_send(&mut mirror, "r1", 1_000);
+        reconcile(&mut mirror, vec![draft("r2", "m1", "t2")], 2_000);
+        assert_eq!(mirror.drafts.len(), 1);
+        assert!(matches!(state(&mirror, "r1"), Some(DraftState::Sending(_))));
+        assert!(!mirror.drafts.contains_key(&DraftId("r2".into())));
+    }
+
+    #[test]
+    fn elapsed_unconfirmed_send_grace_does_not_spin_while_cursor_is_behind() {
+        let mut mirror = mirror();
+        let mut c = commit(&mirror, 0);
+        c.cursor = Some(crate::commit::CursorMove {
+            expected: None,
+            to: HistoryId(100),
+        });
+        c.sync = Some(crate::state::SyncState::Live);
+        apply(&mut mirror, &c);
+        save(&mut mirror, draft("r1", "m1", "t1"), 1);
+        begin_send(&mut mirror, "r1", 1_000);
+        reconcile(&mut mirror, Vec::new(), 61_000);
+        mirror.jobs.clear();
+        let after_grace = 1_000 + 3_600_000;
+        reconcile(&mut mirror, Vec::new(), after_grace);
+        assert!(matches!(
+            state(&mirror, "r1"),
+            Some(DraftState::SendUnconfirmed(_))
+        ));
+        assert!(
+            !mirror.jobs.contains_key(&JobKind::RefreshDrafts),
+            "must not re-enqueue RefreshDrafts at the same timestamp while waiting for cursor"
+        );
+    }
+
+    #[test]
+    fn stale_reconcile_does_not_advance_drafts_refreshed_at() {
+        let mut mirror = mirror();
+        let mut c = commit(&mirror, 10);
+        c.drafts = vec![DraftOp::Reconcile(DraftReconcile {
+            listed: Vec::new(),
+            generation: mirror.record.drafts_generation + 1,
+            claimed_at: Timestamp(10),
+            grace: GRACE,
+            every: Duration::from_mins(15),
+        })];
+        c.account_ops = vec![crate::commit::AccountOp::SetDraftsRefreshedAt(Timestamp(
+            10,
+        ))];
+        apply(&mut mirror, &c);
+        assert_eq!(mirror.record.drafts_refreshed_at, None);
     }
 }

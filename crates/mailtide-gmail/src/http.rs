@@ -48,6 +48,43 @@ pub struct HttpRequest {
 }
 
 impl HttpRequest {
+    /// A `GET` request with no body.
+    #[must_use]
+    pub(crate) fn get(path: String, query: Vec<(String, String)>) -> Self {
+        Self {
+            method: Method::Get,
+            path,
+            query,
+            body: None,
+        }
+    }
+
+    /// A `DELETE` request with no query or body.
+    #[must_use]
+    pub(crate) fn delete(path: String) -> Self {
+        Self {
+            method: Method::Delete,
+            path,
+            query: Vec::new(),
+            body: None,
+        }
+    }
+
+    /// A request carrying a JSON-serialized body.
+    #[must_use]
+    pub(crate) fn json<T: serde::Serialize + ?Sized>(
+        method: Method,
+        path: String,
+        body: &T,
+    ) -> Self {
+        Self {
+            method,
+            path,
+            query: Vec::new(),
+            body: Some(serde_json::to_vec(body).expect("JSON request body serializes")),
+        }
+    }
+
     /// The path with its percent-encoded query string.
     #[must_use]
     pub fn path_and_query(&self) -> String {

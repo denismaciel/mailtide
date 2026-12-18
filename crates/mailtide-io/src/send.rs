@@ -196,8 +196,21 @@ where
             return Err(SendError::ReadOnly);
         }
         let generation = self.submission_generation(account).await?;
-        let (key, tracking_id) = key_and_token(&raw, key)?;
-        let content_digest = digest(&raw);
+        let limit = self.config.writes.max_message_bytes;
+        if raw.len() > limit {
+            return Err(SendError::TooLarge { limit });
+        }
+        let (raw, key, tracking_id, content_digest, has_recipient) =
+            tokio::task::spawn_blocking(move || {
+                let (key, tracking_id) = key_and_token(&raw, key)?;
+                let content_digest = digest(&raw);
+                let has_recipient = mailtide_mime::has_send_recipient(&raw);
+                Ok::<_, SendError>((raw, key, tracking_id, content_digest, has_recipient))
+            })
+            .await
+            .map_err(|_| {
+                SendError::Run(RunError::Invariant("submission inspect task panicked"))
+            })??;
         let fingerprint = fingerprint(&content_digest, &options);
         if let Some(row) = self
             .store()
@@ -212,11 +225,7 @@ where
                 Err(SendError::KeyConflict)
             };
         }
-        let limit = self.config.writes.max_message_bytes;
-        if raw.len() > limit {
-            return Err(SendError::TooLarge { limit });
-        }
-        if !mailtide_mime::has_send_recipient(&raw) {
+        if !has_recipient {
             return Err(SendError::NoRecipients);
         }
         let target_thread = self.resolve_send_thread(account, &options).await?;
@@ -356,8 +365,14 @@ where
         all: bool,
     ) -> Result<mailtide_mime::ReplyPlan, SendError> {
         let raw = self.original_content(account, message).await?;
-        mailtide_mime::reply_plan(&raw, own_addresses, all)
-            .map_err(|_| SendError::OriginalUnavailable)
+        let own: Vec<String> = own_addresses.iter().map(|s| (*s).to_owned()).collect();
+        tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = own.iter().map(String::as_str).collect();
+            mailtide_mime::reply_plan(&raw, &refs, all)
+        })
+        .await
+        .map_err(|_| SendError::OriginalUnavailable)?
+        .map_err(|_| SendError::OriginalUnavailable)
     }
 
     /// Plan a forward from the mirror's immutable original bytes.
@@ -367,7 +382,10 @@ where
         message: &MessageId,
     ) -> Result<mailtide_mime::ForwardPlan, SendError> {
         let raw = self.original_content(account, message).await?;
-        mailtide_mime::forward_plan(&raw).map_err(|_| SendError::OriginalUnavailable)
+        tokio::task::spawn_blocking(move || mailtide_mime::forward_plan(&raw))
+            .await
+            .map_err(|_| SendError::OriginalUnavailable)?
+            .map_err(|_| SendError::OriginalUnavailable)
     }
 
     async fn original_content(
@@ -385,10 +403,11 @@ where
             .next()
             .and_then(|message| message.content)
             .ok_or(SendError::OriginalUnavailable)?;
-        self.blobs()
-            .get(&content.blob)
-            .await
-            .map_err(|_| SendError::OriginalUnavailable)
+        match self.blobs().get(&content.blob).await {
+            Ok(raw) => Ok(raw),
+            Err(BlobError::NotFound) => Err(SendError::OriginalUnavailable),
+            Err(error) => Err(SendError::Run(RunError::Blobs(format!("{error:?}")))),
+        }
     }
 
     async fn submission_generation(&self, account: &AccountId) -> Result<u64, SendError> {
@@ -539,7 +558,7 @@ where
             return Err(RunError::Invariant("submission marker has no deadline"));
         };
         let remaining = confirm_by.since(self.clock.now());
-        let issue_by = Instant::now() + remaining;
+        let issue_by = crate::deadline_from_now(remaining);
         let request = GmailRequest::MessagesSend {
             raw,
             thread_id: row.target_thread.clone(),
@@ -585,6 +604,7 @@ where
             Ok(None) => (Disposition::NotSent(retry), None, false),
             Err(CallError::ReadOnly) => (local_refusal("read_only"), None, false),
             Err(CallError::OutcomeUnknown(_)) => (Disposition::Unanswered, None, true),
+            Err(CallError::Run(error)) => (Disposition::NotSent(retry), Some(error), false),
             // Direct-call errors here precede transport. Any response or
             // ambiguous transport outcome is wrapped in the detailed result.
             Err(error) => (
@@ -617,8 +637,19 @@ where
             return Err(local_refusal("staged content missing"));
         };
         match tokio::time::timeout_at(deadline.into(), self.blobs().get(blob)).await {
-            Ok(Ok(raw)) if digest(&raw) == row.content_digest => Ok(raw),
-            Ok(Ok(_)) => Err(local_refusal("staged content fingerprint changed")),
+            Ok(Ok(raw)) => {
+                let expected = row.content_digest.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let matches = digest(&raw) == expected;
+                    (raw, matches)
+                })
+                .await
+                {
+                    Ok((raw, true)) => Ok(raw),
+                    Ok((_, false)) => Err(local_refusal("staged content fingerprint changed")),
+                    Err(_) => Err(Disposition::NotSent(self.clock.now().plus(LOCAL_RETRY))),
+                }
+            }
             Ok(Err(BlobError::NotFound)) => Err(local_refusal("staged content missing")),
             Ok(Err(_)) | Err(_) => Err(Disposition::NotSent(self.clock.now().plus(LOCAL_RETRY))),
         }
@@ -684,5 +715,111 @@ mod tests {
                 retry_at: Some(hours),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn deliver_submission_preserves_call_error_run_directly() {
+        use crate::auth::{AccessToken, StaticTokens};
+        use crate::blobs::ObjectBlobs;
+        use crate::quota_gate::GateError;
+        use crate::runner::{LogAccounts, RunnerConfig, WatchMode, WriteSettings};
+        use mailtide::EngineConfig;
+        use mailtide::quota::{Admission, Lease, QuotaUnits};
+        use mailtide::retry::Cooldown;
+        use mailtide_gmail::http::{HttpRequest, HttpResponse};
+        use mailtide_store::memory::MemoryStore;
+
+        struct FailingGate;
+        impl QuotaGate for FailingGate {
+            async fn admit(
+                &self,
+                _account: &AccountId,
+                _cost: QuotaUnits,
+                _priority: Priority,
+                _now: Timestamp,
+            ) -> Result<Admission, GateError> {
+                Err(GateError("specific gate detail".into()))
+            }
+            async fn release(
+                &self,
+                _lease: Lease,
+                _bytes: u64,
+                _now: Timestamp,
+            ) -> Result<(), GateError> {
+                Ok(())
+            }
+            async fn cool_down(&self, _cooldown: Cooldown) -> Result<(), GateError> {
+                Ok(())
+            }
+        }
+
+        struct NoTransport;
+        impl GmailTransport for NoTransport {
+            async fn send(
+                &self,
+                _request: HttpRequest,
+                _token: &AccessToken,
+            ) -> Result<HttpResponse, crate::transport::TransportError> {
+                unreachable!("gate failed before transport")
+            }
+        }
+
+        let account = AccountId("alice@example.com".into());
+        let runner = Runner::new(
+            MemoryStore::tracking(std::slice::from_ref(&account)),
+            ObjectBlobs::memory(),
+            NoTransport,
+            FailingGate,
+            StaticTokens::default(),
+            RunnerConfig {
+                access: Access::ReadWrite,
+                engine: EngineConfig::default(),
+                watch: WatchMode::Disabled,
+                log_accounts: LogAccounts::default(),
+                writes: WriteSettings::default(),
+            },
+        );
+        let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nX-Mailtide-Id: 0123456789abcdef\r\nSubject: hi\r\n\r\nhello\r\n".to_vec();
+        runner
+            .submit(&account, None, raw, SendOptions::default())
+            .await
+            .expect("submit");
+        let snap = runner
+            .store()
+            .claim(&account, mailtide::ids::ENGINE_VERSION)
+            .await
+            .expect("claim");
+        let mailtide::jobs::ClaimOutcome::Claimed { jobs, .. } = runner
+            .store()
+            .claim_jobs(
+                &account,
+                (snap.epoch, snap.account_generation),
+                4,
+                runner.clock.now(),
+                AttemptId(1),
+                Priority::Backfill,
+            )
+            .await
+            .expect("claim jobs")
+        else {
+            panic!("expected claimed submission job");
+        };
+        let attempt = jobs
+            .into_iter()
+            .find(|j| matches!(j.work, mailtide::jobs::ClaimedWork::SendSubmissions))
+            .expect("SendSubmissions job")
+            .attempt;
+        let mut report = SyncReport::default();
+        let err = runner
+            .run_submission_work(
+                &account,
+                snap.account_generation,
+                attempt,
+                crate::deadline_from_now(Duration::from_secs(5)),
+                &mut report,
+            )
+            .await
+            .expect_err("preserves exact RunError");
+        assert_eq!(err, RunError::Quota("specific gate detail".into()));
     }
 }

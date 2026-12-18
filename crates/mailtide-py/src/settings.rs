@@ -165,18 +165,73 @@ fn nonzero(field: &'static str, value: i64) -> Result<NonZeroU32, Invalid> {
     NonZeroU32::new(count(field, value)?).ok_or_else(|| invalid(field, "must be at least 1"))
 }
 
-fn origin(value: &str) -> Result<String, Invalid> {
-    let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-        .iter()
-        .any(|prefix| value.starts_with(prefix));
-    if value.starts_with("https://") || loopback {
-        Ok(value.trim_end_matches('/').to_owned())
-    } else {
-        Err(invalid(
-            "http.gmail_origin",
-            "must be https:// (plain http only for loopback test servers)",
-        ))
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+fn valid_https_authority(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains('@') {
+        return false;
     }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty() {
+            return false;
+        }
+        after.is_empty() || after.strip_prefix(':').is_some_and(valid_port)
+    } else if let Some((host, port)) = authority.split_once(':') {
+        !host.is_empty() && !host.contains('[') && !host.contains(']') && valid_port(port)
+    } else {
+        !authority.contains('[') && !authority.contains(']')
+    }
+}
+
+fn valid_loopback_http(rest: &str) -> bool {
+    ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
+        let Some(after_host) = rest.strip_prefix(host) else {
+            return false;
+        };
+        if after_host.is_empty() || after_host.starts_with('/') {
+            return true;
+        }
+        let Some(after_colon) = after_host.strip_prefix(':') else {
+            return false;
+        };
+        let port = after_colon
+            .split_once('/')
+            .map_or(after_colon, |(port, _)| port);
+        valid_port(port)
+    })
+}
+
+fn origin(value: &str) -> Result<String, Invalid> {
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(invalid(
+            "http.gmail_origin",
+            "must not contain whitespace or control characters",
+        ));
+    }
+    if let Some(rest) = value.strip_prefix("https://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if valid_https_authority(authority) {
+            return Ok(value.trim_end_matches('/').to_owned());
+        }
+        return Err(invalid(
+            "http.gmail_origin",
+            "https:// origin needs a valid host",
+        ));
+    }
+    if let Some(rest) = value.strip_prefix("http://")
+        && valid_loopback_http(rest)
+    {
+        return Ok(value.trim_end_matches('/').to_owned());
+    }
+    Err(invalid(
+        "http.gmail_origin",
+        "must be https:// (plain http only for loopback test servers)",
+    ))
 }
 
 fn pool(raw: &RawDatabase) -> Result<(DatabaseUrl, PoolConfig), Invalid> {
@@ -496,5 +551,54 @@ mod tests {
             validate(raw).map(|_| ()).unwrap_err().field,
             "quota.account_per_minute"
         );
+    }
+
+    #[test]
+    fn origin_accepts_https_and_exact_loopback_http_only() {
+        for (input, expected) in [
+            ("http://127.0.0.1:8200", "http://127.0.0.1:8200"),
+            ("http://localhost", "http://localhost"),
+            ("http://localhost/", "http://localhost"),
+            ("http://localhost/prefix", "http://localhost/prefix"),
+            ("http://[::1]:8080/", "http://[::1]:8080"),
+            ("http://[::1]", "http://[::1]"),
+            (
+                "https://gmail.googleapis.com",
+                "https://gmail.googleapis.com",
+            ),
+            (
+                "https://gmail.googleapis.com/",
+                "https://gmail.googleapis.com",
+            ),
+            (
+                "https://gmail.googleapis.com:8443/v1",
+                "https://gmail.googleapis.com:8443/v1",
+            ),
+        ] {
+            assert_eq!(origin(input).expect(input), expected);
+        }
+
+        for rejected in [
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://127.0.0.1@evil.com",
+            "http://user@127.0.0.1:8200",
+            "http://localhost:80@evil.com",
+            "http://localhost:",
+            "http://localhost:abc",
+            "http://localhost:70000",
+            "http://localhost?evil",
+            "http://[::1].evil.com",
+            "https://",
+            "https:///path",
+            "https://:443",
+            "https://user@gmail.googleapis.com",
+            "https://gmail.googleapis.com /",
+            "https://gmail.googleapis.com\n",
+            "http://127.0.0.1:8200\r\n",
+        ] {
+            let err = origin(rejected).expect_err(rejected);
+            assert_eq!(err.field, "http.gmail_origin", "{rejected}");
+        }
     }
 }

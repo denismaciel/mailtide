@@ -153,6 +153,9 @@ enum AfterCommit {
     ReconcileDone(HistoryId),
     /// A job finished or was rescheduled: run more.
     Job,
+    /// A draft listing commit: adopt the refresh time and schedule the next
+    /// periodic listing once confirmed, then claim more jobs.
+    DraftsListed(Timestamp),
     /// Bookkeeping (watch, cooldown, blocking): nothing to continue.
     Bookkeeping,
     /// A label listing: release the deliveries waiting for it.
@@ -212,6 +215,7 @@ struct LabelProof {
     retained: LabelSet,
     remaining: VecDeque<LabelId>,
     removed: LabelSet,
+    not_before: Option<Timestamp>,
 }
 
 /// Most point lookups one listing can request.
@@ -611,6 +615,7 @@ impl Engine {
                 | AfterCommit::Reconcile
                 | AfterCommit::ReconcileDone(_) => true,
                 AfterCommit::Job
+                | AfterCommit::DraftsListed(_)
                 | AfterCommit::Bookkeeping
                 | AfterCommit::Listing
                 | AfterCommit::Action => false,
@@ -792,10 +797,29 @@ impl Engine {
 
     /// Commit a lifecycle change; continue reconciling once it applies.
     fn change_sync(&mut self, sync: SyncState, now: Timestamp) -> Vec<Command> {
+        if matches!(
+            sync,
+            SyncState::Reconciling(_) | SyncState::Bootstrapping(_)
+        ) {
+            self.abandon_active_audit();
+        }
         self.state.sync = sync.clone();
         let mut commit = self.commit(now, Priority::Backfill);
         commit.sync = Some(sync);
         vec![self.send_commit(commit, AfterCommit::Reconcile)]
+    }
+
+    /// Abandon an active audit (`Listing` or `Sweep`) across reconciliation so
+    /// stale page tokens and `mailtide_audit_seen` rows are cleaned up instead
+    /// of resumed against the rebuilt mirror.
+    fn abandon_active_audit(&mut self) {
+        if matches!(
+            self.state.audit_progress,
+            Some(AuditProgress::Listing(_) | AuditProgress::Sweep(_))
+        ) {
+            self.state.audit_progress = Some(audit::cleanup(false));
+            self.state.audit_schedule.pages_left = None;
+        }
     }
 
     /// The same lifecycle with reconciliation moved to `progress`.
@@ -856,6 +880,7 @@ impl Engine {
             remaining: omitted.iter().take(LABEL_PROOF_LIMIT).cloned().collect(),
             retained: omitted.into_iter().collect(),
             removed: LabelSet::new(),
+            not_before: None,
         });
         self.continue_label_proofs(now)
     }
@@ -925,19 +950,31 @@ impl Engine {
         failure: &Failure,
         now: Timestamp,
     ) -> Vec<Command> {
-        let mut out = match failure {
+        match failure {
             Failure::NotFound => {
                 if let Some(proof) = self.labels.proof.as_mut() {
                     proof.retained.remove(&id);
                     proof.removed.insert(id);
                 }
-                Vec::new()
+                self.continue_label_proofs(now)
             }
-            Failure::Retryable(failure) => self.cool_down(failure, now),
-            Failure::Blocking(_) => Vec::new(),
-        };
-        out.extend(self.continue_label_proofs(now));
-        out
+            Failure::Retryable(failure) => {
+                let mut out = self.cool_down(failure, now);
+                if self.cooling_down(now) {
+                    if let Some(proof) = self.labels.proof.as_mut() {
+                        proof.remaining.push_front(id);
+                    }
+                    return out;
+                }
+                out.extend(self.continue_label_proofs(now));
+                out
+            }
+            Failure::Blocking(failure) if matches!(failure.class, Blocking::Account(_)) => {
+                self.cancel_label_proofs();
+                self.block(failure.clone(), now)
+            }
+            Failure::Blocking(_) => self.continue_label_proofs(now),
+        }
     }
 
     fn cancel_label_proofs(&mut self) {
@@ -1047,12 +1084,30 @@ impl Engine {
 
     /// Send the refresh if it is due; otherwise wake when it is.
     fn pump_labels(&mut self, now: Timestamp) -> Vec<Command> {
+        if self.labels.proof.is_some() {
+            let proving = self
+                .waiting
+                .values()
+                .any(|w| matches!(w, Waiting::LabelProof(_)));
+            if proving || self.cooling_down(now) {
+                return Vec::new();
+            }
+            if let Some(not_before) = self.labels.proof.as_ref().and_then(|p| p.not_before) {
+                if not_before > now {
+                    return vec![self.schedule(TimerKind::Labels, not_before)];
+                }
+                if let Some(proof) = self.labels.proof.as_mut() {
+                    proof.not_before = None;
+                }
+            }
+            return self.continue_label_proofs(now);
+        }
         let listing = self
             .waiting
             .values()
             .any(|w| matches!(w, Waiting::Labels | Waiting::LabelRefresh));
         // A listing in flight plans the next one when it returns.
-        if listing || self.labels.proof.is_some() || self.capturing_baseline() {
+        if listing || self.capturing_baseline() {
             return Vec::new();
         }
         let Some(due) = self.labels.due else {
@@ -1322,8 +1377,8 @@ impl Engine {
                     Vec::new()
                 }
             }
-            AuditOutcome::Rejected(Rejection::StaleEpoch | Rejection::StaleVersion) => {
-                self.stopped = Some(Stopped::Superseded(Rejection::StaleEpoch));
+            AuditOutcome::Rejected(reason @ (Rejection::StaleEpoch | Rejection::StaleVersion)) => {
+                self.stopped = Some(Stopped::Superseded(reason));
                 vec![self.status_command()]
             }
             AuditOutcome::Rejected(_) => Vec::new(),
@@ -1645,14 +1700,7 @@ impl Engine {
             every: self.config.draft_refresh_every,
         })];
         commit.account_ops = vec![AccountOp::SetDraftsRefreshedAt(now)];
-        self.state.drafts_refreshed_at =
-            Some(self.state.drafts_refreshed_at.map_or(now, |at| at.max(now)));
-        self.drafts_due = Some(now.plus(self.config.draft_refresh_every));
-        let at = now.plus(self.config.draft_refresh_every);
-        vec![
-            self.send_commit(commit, AfterCommit::Job),
-            self.schedule(TimerKind::Drafts, at),
-        ]
+        vec![self.send_commit(commit, AfterCommit::DraftsListed(now))]
     }
 
     /// Gmail refused the listing for good (or 404): drop the job; the next
@@ -1790,6 +1838,7 @@ impl Engine {
             AfterCommit::ReconcileDone(cursor) => {
                 self.state.sync = SyncState::Live;
                 self.adopt_cursor(cursor, now);
+                self.abandon_active_audit();
                 let mut out = vec![self.status_command(), self.schedule_jobs(now)];
                 out.extend(self.request_pass());
                 // The reconciliation enqueued a listing of its own (the
@@ -1801,6 +1850,19 @@ impl Engine {
             AfterCommit::Job => {
                 self.running_jobs = self.running_jobs.saturating_sub(1);
                 self.claim_jobs(now)
+            }
+            AfterCommit::DraftsListed(listed_at) => {
+                self.running_jobs = self.running_jobs.saturating_sub(1);
+                self.state.drafts_refreshed_at = Some(
+                    self.state
+                        .drafts_refreshed_at
+                        .map_or(listed_at, |at| at.max(listed_at)),
+                );
+                let at = listed_at.plus(self.config.draft_refresh_every);
+                self.drafts_due = Some(at);
+                let mut out = vec![self.schedule(TimerKind::Drafts, at)];
+                out.extend(self.claim_jobs(now));
+                out
             }
             AfterCommit::Action => self.claim_jobs(now),
             AfterCommit::Bookkeeping => Vec::new(),
@@ -1818,7 +1880,7 @@ impl Engine {
         match reason {
             // Another attempt took the job over: drop this result.
             Rejection::StaleClaim => match after {
-                Some(AfterCommit::Job) => {
+                Some(AfterCommit::Job | AfterCommit::DraftsListed(_)) => {
                     self.running_jobs = self.running_jobs.saturating_sub(1);
                     self.claim_jobs(now)
                 }
@@ -1910,7 +1972,16 @@ impl Engine {
                 out.extend(self.listing_ended(now));
                 out
             }
-            Some(Waiting::LabelProof(_)) => self.continue_label_proofs(now),
+            Some(Waiting::LabelProof(id)) => {
+                if let Some(proof) = self.labels.proof.as_mut() {
+                    proof.remaining.push_front(id);
+                    let at = proof.not_before.map_or(until, |t| t.max(until));
+                    proof.not_before = Some(at);
+                    vec![self.schedule(TimerKind::Labels, at)]
+                } else {
+                    Vec::new()
+                }
+            }
             Some(Waiting::AuditPage) => self.defer_audit(until, now),
             Some(Waiting::Watch) => vec![self.schedule(TimerKind::WatchRenewal, until)],
             Some(Waiting::AuditStore) | None => Vec::new(),
@@ -2017,7 +2088,9 @@ impl Engine {
                 // Drafts are not mail: never park or block over them; the
                 // next periodic listing tries again.
                 JobKind::RefreshDrafts => self.drafts_refused(&job, now),
-                JobKind::SendSubmissions => Vec::new(),
+                JobKind::SendSubmissions => {
+                    vec![self.finish_job(&job, JobOutcome::Done, Vec::new(), now)]
+                }
             },
             // A sync request mailtide built itself, refused for good, will be
             // refused next time too: stop for an operator instead of looping.
@@ -2055,12 +2128,11 @@ impl Engine {
                     self.waiting.insert(command, Waiting::Job(job));
                     self.on_not_found(command, id, now)
                 }
-                // Already gone: nothing to clean up.
-                JobKind::BlobCleanup(_) => {
+                // Already gone (or runner failed with 404): release the job slot.
+                JobKind::BlobCleanup(_) | JobKind::SendSubmissions => {
                     vec![self.finish_job(&job, JobOutcome::Done, Vec::new(), now)]
                 }
                 JobKind::RefreshDrafts => self.drafts_refused(&job, now),
-                JobKind::SendSubmissions => Vec::new(),
             },
             // The cursor is too old: reconcile.
             Waiting::History => {
@@ -2211,8 +2283,8 @@ impl Engine {
     }
 
     fn attempt(&mut self) -> AttemptId {
-        let id = AttemptId((self.state.epoch.0 << 32) | self.next_attempt);
-        self.next_attempt += 1;
+        let id = AttemptId((self.state.epoch.0 << 32) | (self.next_attempt & 0xFFFF_FFFF));
+        self.next_attempt = self.next_attempt.wrapping_add(1);
         id
     }
 
@@ -2468,7 +2540,18 @@ mod tests {
             commit.drafts.as_slice(),
             [DraftOp::Reconcile(DraftReconcile { generation: 3, .. })]
         ));
-        assert_eq!(drafts_timer(&done), Some(due.plus(every)));
+        assert_eq!(drafts_timer(&done), None, "not scheduled pre-commit");
+        assert_eq!(
+            engine.state.drafts_refreshed_at,
+            Some(listed),
+            "not advanced pre-commit"
+        );
+        let applied = engine.handle(Event {
+            now: due,
+            kind: EventKind::CommitApplied { commit: commit.id },
+        });
+        assert_eq!(drafts_timer(&applied), Some(due.plus(every)));
+        assert_eq!(engine.state.drafts_refreshed_at, Some(due));
         no_periodic_listing_unless_live(now);
     }
 
@@ -3769,5 +3852,268 @@ mod tests {
         }));
         assert!(commands.is_empty());
         assert_eq!(engine.stopped(), None);
+    }
+
+    fn start_label_proofs(engine: &mut Engine, now: Timestamp) -> (CommandId, LabelId) {
+        use crate::gmail::{Label, LabelKind};
+        let started = engine.start(now);
+        let list_cmd = started
+            .iter()
+            .find_map(|c| match &c.kind {
+                CommandKind::Gmail(call) if call.request == GmailRequest::ListLabels => Some(c.id),
+                _ => None,
+            })
+            .expect("initial label refresh");
+        let labels = [
+            "INBOX", "UNREAD", "SENT", "TRASH", "SPAM", "DRAFT", "STARRED",
+        ]
+        .into_iter()
+        .map(|id| Label::plain(LabelId(id.into()), id, LabelKind::System))
+        .collect();
+        let proofs = engine.handle(Event {
+            now,
+            kind: EventKind::LabelsListed {
+                command: list_cmd,
+                labels,
+                generation: 0,
+                stored_user_labels: vec![LabelId("Label_1".into()), LabelId("Label_2".into())],
+            },
+        });
+        proofs
+            .iter()
+            .find_map(|c| match &c.kind {
+                CommandKind::Gmail(call) => match &call.request {
+                    GmailRequest::GetLabel { id } => Some((c.id, id.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("first proof")
+    }
+
+    fn get_label_cmd(commands: &[Command], expected: &str) -> Option<CommandId> {
+        commands.iter().find_map(|c| match &c.kind {
+            CommandKind::Gmail(call)
+                if call.request
+                    == GmailRequest::GetLabel {
+                        id: LabelId(expected.into()),
+                    } =>
+            {
+                Some(c.id)
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn label_proof_deferral_waits_and_retries_same_label() {
+        let mut engine = live(100);
+        let t0 = Timestamp(10_000);
+        let (proof1_cmd, proof1_id) = start_label_proofs(&mut engine, t0);
+        assert_eq!(proof1_id, LabelId("Label_1".into()));
+
+        let until = Timestamp(25_000);
+        let deferred = engine.handle(Event {
+            now: t0,
+            kind: EventKind::RequestDeferred {
+                command: proof1_cmd,
+                until,
+            },
+        });
+        assert!(
+            !deferred
+                .iter()
+                .any(|c| matches!(c.kind, CommandKind::Gmail(_))),
+            "must not immediately fire another GetLabel on deferral"
+        );
+        assert!(deferred.iter().any(|c| {
+            c.kind
+                == CommandKind::Schedule {
+                    timer: TimerKind::Labels,
+                    at: until,
+                }
+        }));
+        let retried = engine.handle(Event {
+            now: until,
+            kind: EventKind::TimerFired {
+                timer: TimerKind::Labels,
+            },
+        });
+        assert!(get_label_cmd(&retried, "Label_1").is_some());
+    }
+
+    #[test]
+    fn label_proof_cooldown_waits_and_account_block_stops_proofs() {
+        let mut engine = live(100);
+        let t0 = Timestamp(10_000);
+        let (proof1_cmd, _) = start_label_proofs(&mut engine, t0);
+
+        let cooled = engine.handle(Event {
+            now: t0,
+            kind: EventKind::RequestFailed {
+                command: proof1_cmd,
+                failure: Failure::Retryable(RetryableFailure {
+                    class: Retryable::AccountRateLimited,
+                    retry_after: Some(Duration::from_secs(30)),
+                    detail: "429".into(),
+                }),
+            },
+        });
+        assert!(
+            !cooled
+                .iter()
+                .any(|c| matches!(c.kind, CommandKind::Gmail(_))),
+            "must not fire next GetLabel during cooldown"
+        );
+        let cooldown_end = cooled
+            .iter()
+            .find_map(|c| match c.kind {
+                CommandKind::Schedule {
+                    timer: TimerKind::CooldownOver,
+                    at,
+                } => Some(at),
+                _ => None,
+            })
+            .expect("cooldown timer");
+        let resumed = engine.handle(Event {
+            now: cooldown_end,
+            kind: EventKind::TimerFired {
+                timer: TimerKind::CooldownOver,
+            },
+        });
+        let proof1_after_cd = get_label_cmd(&resumed, "Label_1").expect("Label_1 retried");
+
+        let reason = BlockingFailure {
+            class: Blocking::Account(crate::retry::AccountProblem::DelegationRevoked),
+            detail: "revoked".into(),
+        };
+        let blocked = engine.handle(Event {
+            now: cooldown_end,
+            kind: EventKind::RequestFailed {
+                command: proof1_after_cd,
+                failure: Failure::Blocking(reason.clone()),
+            },
+        });
+        assert!(
+            !blocked
+                .iter()
+                .any(|c| matches!(c.kind, CommandKind::Gmail(_))),
+            "must not fire remaining proofs after account block"
+        );
+        assert_eq!(engine.stopped(), Some(&Stopped::Blocked(reason)));
+    }
+
+    #[test]
+    fn send_submissions_permanent_or_missing_failure_releases_job_slot() {
+        for failure in [
+            Failure::Blocking(BlockingFailure {
+                class: Blocking::Permanent,
+                detail: "400".into(),
+            }),
+            Failure::NotFound,
+        ] {
+            let mut engine = live(100);
+            let now = Timestamp(10_000);
+            let claim = engine.claim_jobs(now).remove(0).id;
+            let claimed = engine.handle(Event {
+                now,
+                kind: EventKind::JobsClaimed {
+                    command: claim,
+                    jobs: vec![ClaimedJob {
+                        work: ClaimedWork::SendSubmissions,
+                        priority: Priority::Foreground,
+                        failed_attempts: 0,
+                        attempt: AttemptId(1),
+                    }],
+                    next_due: None,
+                },
+            });
+            let run_cmd = claimed
+                .iter()
+                .find(|c| matches!(c.kind, CommandKind::RunSubmissions { .. }))
+                .expect("RunSubmissions")
+                .id;
+            assert_eq!(engine.running_jobs, 1);
+
+            let failed = engine.handle(Event {
+                now,
+                kind: EventKind::RequestFailed {
+                    command: run_cmd,
+                    failure,
+                },
+            });
+            let commit = first_commit(failed).expect("finish commit for SendSubmissions");
+            assert!(matches!(
+                commit.jobs.as_slice(),
+                [JobOp::Finish {
+                    outcome: JobOutcome::Done,
+                    ..
+                }]
+            ));
+            let _ = engine.handle(Event {
+                now,
+                kind: EventKind::CommitApplied { commit: commit.id },
+            });
+            assert_eq!(engine.running_jobs, 0, "job slot must not leak");
+        }
+    }
+
+    #[test]
+    fn reconciling_abandons_active_audit_to_cleanup() {
+        // Entering Reconciling abandons Listing/Sweep to Cleanup { after: None, complete: false }.
+        let mut engine = live(100);
+        let now = Timestamp(10_000);
+        engine.state.audit_progress = Some(AuditProgress::Listing(PageToken("tok".into())));
+        let _ = engine.begin_reconcile(ReconcileReason::HistoryExpired, now);
+        assert_eq!(
+            engine.state.audit_progress,
+            Some(AuditProgress::Cleanup {
+                after: None,
+                complete: false
+            })
+        );
+
+        // Finishing reconcile back to Live also catches any active Sweep carried
+        // over from a snapshot.
+        let mut progress = ReconcileProgress::begin(ReconcileReason::HistoryExpired);
+        progress = progress.with_baseline(HistoryId(150), Vec::new());
+        let mut engine = live(100);
+        engine.state.sync = SyncState::Reconciling(progress.clone());
+        engine.state.audit_progress = Some(AuditProgress::Sweep(Some(MessageId("m5".into()))));
+        let done = engine.finish_reconcile(&progress, now);
+        let commit = first_commit(done).expect("finish reconcile commit");
+        let _ = engine.handle(Event {
+            now,
+            kind: EventKind::CommitApplied { commit: commit.id },
+        });
+        assert_eq!(
+            engine.state.audit_progress,
+            Some(AuditProgress::Cleanup {
+                after: None,
+                complete: false
+            })
+        );
+    }
+
+    #[test]
+    fn audit_rejected_with_stale_version_preserves_rejection_reason() {
+        let mut engine = live(100);
+        let now = Timestamp(10_000);
+        engine.state.audit_progress = Some(AuditProgress::Sweep(None));
+        let cmd = engine.on_timer(TimerKind::Audit, now).remove(0);
+        let _ =
+            engine.on_audit_advanced(cmd.id, AuditOutcome::Rejected(Rejection::StaleVersion), now);
+        assert_eq!(
+            engine.stopped(),
+            Some(&Stopped::Superseded(Rejection::StaleVersion))
+        );
+    }
+
+    #[test]
+    fn attempt_masks_sequence_to_lower_32_bits() {
+        let mut engine = live(100);
+        engine.state.epoch = Epoch(5);
+        engine.next_attempt = 0x1_0000_0007;
+        assert_eq!(engine.attempt(), AttemptId((5 << 32) | 7));
     }
 }

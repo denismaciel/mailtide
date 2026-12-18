@@ -1041,7 +1041,13 @@ impl AccountMirror {
         if version < self.record.engine_version {
             return Err(Rejection::StaleVersion);
         }
-        self.record.epoch = Epoch(self.record.epoch.0 + 1);
+        let next_epoch = self
+            .record
+            .epoch
+            .0
+            .checked_add(1)
+            .ok_or(Rejection::InvalidTransition)?;
+        self.record.epoch = Epoch(next_epoch);
         self.record.engine_version = version;
         for job in self.jobs.values_mut() {
             if let JobState::Running(_) = job.state {
@@ -1232,10 +1238,26 @@ impl AccountMirror {
         }
     }
 
+    fn abandon_active_audit(&mut self) {
+        if matches!(
+            self.record.audit_progress,
+            Some(AuditProgress::Listing(_) | AuditProgress::Sweep(_))
+        ) {
+            self.record.audit_progress = Some(audit::cleanup(false));
+            self.record.audit_schedule.pages_left = None;
+        }
+    }
+
     fn apply_unguarded(&mut self, commit: &Commit) -> u32 {
         self.seq = StateSeq(self.seq.0 + 1);
         let seq = self.seq;
         if let Some(sync) = &commit.sync {
+            if matches!(
+                sync,
+                SyncState::Reconciling(_) | SyncState::Bootstrapping(_)
+            ) {
+                self.abandon_active_audit();
+            }
             self.record.sync = sync.clone();
         }
         if let Some(cursor) = &commit.cursor {
@@ -1245,6 +1267,9 @@ impl AccountMirror {
             self.apply_label(op, seq);
         }
         for op in &commit.account_ops {
+            if matches!(op, AccountOp::SetDraftsRefreshedAt(_)) && !commit.drafts.is_empty() {
+                continue;
+            }
             self.apply_account_op(op);
         }
         let mut skipped = 0;
@@ -1252,6 +1277,9 @@ impl AccountMirror {
             let before = message_op_id(op).and_then(|id| self.messages.get(id));
             let existed = before.is_some();
             let was_imported = before.is_some_and(|r| matches!(r.content, Content::Imported(_)));
+            if matches!(op, MessageOp::FinishReconcile { .. }) {
+                self.abandon_active_audit();
+            }
             let applied = self.apply_message(op, &commit.job_plan, seq);
             if !applied {
                 skipped += 1;
@@ -1299,9 +1327,19 @@ impl AccountMirror {
         }
         // After the jobs: a listing that may not apply lists again, after
         // its own job finished.
+        let mut drafts_applied = false;
         for op in &commit.drafts {
-            if !self.apply_draft(op, &commit.job_plan, refresh_attempts, seq) {
+            if self.apply_draft(op, &commit.job_plan, refresh_attempts, seq) {
+                drafts_applied = true;
+            } else {
                 skipped += 1;
+            }
+        }
+        if drafts_applied {
+            for op in &commit.account_ops {
+                if matches!(op, AccountOp::SetDraftsRefreshedAt(_)) {
+                    self.apply_account_op(op);
+                }
             }
         }
         self.keep_verifying(commit);
@@ -4502,5 +4540,40 @@ mod tests {
         );
         assert_eq!(labels_of(&mirror, "n"), set(["INBOX"]));
         assert!(crate::invariants::check_state(&mirror).is_empty());
+    }
+
+    #[test]
+    fn claim_rejects_epoch_overflow_without_panicking() {
+        let mut mirror = AccountMirror::new(AccountId("a@example.com".into()), 1);
+        mirror.record.epoch = Epoch(u64::MAX);
+        assert_eq!(
+            mirror.claim(ENGINE_VERSION),
+            Err(Rejection::InvalidTransition)
+        );
+    }
+
+    #[test]
+    fn reconcile_commits_abandon_active_audit_progress() {
+        let mut mirror = AccountMirror::new(AccountId("a@example.com".into()), 1);
+        mirror.claim(ENGINE_VERSION).expect("claim");
+        mirror.record.cursor = Some(HistoryId(10));
+        mirror.record.sync = SyncState::Live;
+        mirror.record.audit_progress =
+            Some(AuditProgress::Listing(crate::ids::PageToken("p1".into())));
+
+        let mut c = commit(&mirror);
+        c.sync = Some(SyncState::Reconciling(
+            crate::reconcile::ReconcileProgress::begin(
+                crate::reconcile::ReconcileReason::HistoryExpired,
+            ),
+        ));
+        assert!(matches!(mirror.apply(&c), CommitOutcome::Applied { .. }));
+        assert_eq!(
+            mirror.record.audit_progress,
+            Some(AuditProgress::Cleanup {
+                after: None,
+                complete: false
+            })
+        );
     }
 }

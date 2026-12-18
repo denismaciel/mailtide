@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::stream::{BoxStream, Stream, StreamExt as _};
-use mailtide::gmail::{FACTS_VERSION, PartRef};
+use mailtide::gmail::{FACTS_VERSION, PartRef, TransferEncoding};
 use mailtide::ids::{AccountId, MessageId};
 use mailtide::mirror::{FactsUpdate, MessageView};
 use mailtide_mime::{PartDecoder, PartInfo};
@@ -86,6 +86,20 @@ pub struct FactsRefresh {
 const REFRESH_BATCH: u32 = 50;
 /// Blobs read at once by a refresh.
 const REFRESH_READS: usize = 8;
+
+/// Upper bound on encoded byte length for a part whose decoded length is at
+/// most `max_bytes`, preventing forged or whitespace-bloated ranges from
+/// pulling huge slices into memory before decoding.
+fn max_encoded_length(encoding: TransferEncoding, max_bytes: u64) -> u64 {
+    match encoding {
+        TransferEncoding::Identity => max_bytes,
+        TransferEncoding::Base64 => max_bytes.saturating_mul(2).saturating_add(4_096),
+        TransferEncoding::QuotedPrintable => max_bytes
+            .saturating_mul(3)
+            .saturating_add(max_bytes / 8)
+            .saturating_add(4_096),
+    }
+}
 
 /// The blob holds the bytes `part` was computed against, as far as its
 /// length tells.
@@ -272,15 +286,33 @@ where
                 limit: max_bytes,
             });
         }
+        let encoded_limit = max_encoded_length(part.encoding, max_bytes);
+        if part.length > encoded_limit {
+            return Err(PartError::InvalidPart(format!(
+                "the encoded range ({} bytes) exceeds the bound ({encoded_limit} bytes) for a part of at most {max_bytes} decoded bytes",
+                part.length
+            )));
+        }
+        let Some(end) = part.offset.checked_add(part.length) else {
+            return Err(PartError::InvalidPart(
+                "the part range overflows u64".into(),
+            ));
+        };
         let read = self
             .blobs()
-            .get_range(&blob_key(account, message), part.range())
+            .get_range(&blob_key(account, message), part.offset..end)
             .await?;
         check_length(part, read.total)?;
-        let mut decoder = PartDecoder::new(part);
-        let mut out = Vec::new();
-        decoder.feed(&read.bytes, &mut out);
-        decoder.finish(&mut out);
+        let part_copy = *part;
+        let out = tokio::task::spawn_blocking(move || {
+            let mut decoder = PartDecoder::new(&part_copy);
+            let mut out = Vec::new();
+            decoder.feed(&read.bytes, &mut out);
+            decoder.finish(&mut out);
+            out
+        })
+        .await
+        .map_err(|_| PartError::InvalidPart("the part could not be decoded".into()))?;
         check_size(part, u64::try_from(out.len()).unwrap_or(u64::MAX))?;
         Ok(out)
     }
@@ -305,7 +337,7 @@ where
         limit: u32,
         budget: Duration,
     ) -> Result<FactsRefresh, RunError> {
-        let deadline = Instant::now() + budget;
+        let deadline = crate::deadline_from_now(budget);
         let mut done = FactsRefresh {
             next: after.cloned(),
             ..FactsRefresh::default()
@@ -327,7 +359,7 @@ where
                 .await
                 .map_err(RunError::Store)?;
             let reads = futures_util::stream::iter(views)
-                .map(|view| self.refreshed(account, view))
+                .map(|view| self.refreshed(view))
                 .buffered(REFRESH_READS)
                 .collect::<Vec<_>>()
                 .await;
@@ -361,15 +393,10 @@ where
 
     /// What a refresh does with one message: nothing when its facts are
     /// current and its blob the length it holds, else the facts of its blob.
-    async fn refreshed(
-        &self,
-        account: &AccountId,
-        view: MessageView,
-    ) -> Result<Refreshed, RunError> {
+    async fn refreshed(&self, view: MessageView) -> Result<Refreshed, RunError> {
         let Some(content) = view.content else {
             return Ok(Refreshed::Current);
         };
-        let key = blob_key(account, &view.id);
         let current = content
             .facts
             .as_ref()
@@ -377,14 +404,14 @@ where
         if current {
             // An empty range is the blob's length: no read where the store
             // serves ranges.
-            match self.blobs().get_range(&key, 0..0).await {
+            match self.blobs().get_range(&content.blob, 0..0).await {
                 Ok(read) if read.total == content.size => return Ok(Refreshed::Current),
                 Ok(_) => {}
                 Err(BlobError::NotFound) => return Ok(Refreshed::Gone(view.id)),
                 Err(error) => return Err(RunError::Blobs(format!("{error:?}"))),
             }
         }
-        let raw = match self.blobs().get(&key).await {
+        let raw = match self.blobs().get(&content.blob).await {
             Ok(raw) => raw,
             Err(BlobError::NotFound) => return Ok(Refreshed::Gone(view.id)),
             Err(error) => return Err(RunError::Blobs(format!("{error:?}"))),

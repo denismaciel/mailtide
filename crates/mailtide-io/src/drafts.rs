@@ -28,10 +28,11 @@ use mailtide::event::EventKind;
 use mailtide::ids::{AccountId, DraftId, MessageId, ThreadId, Timestamp};
 use mailtide::quota::Priority;
 use mailtide::retry::{Blocking, BlockingFailure, Retryable, RetryableFailure};
+use mailtide_gmail::errors::ClassifiedError;
 use mailtide_store::Store;
 
 use crate::auth::TokenSource;
-use crate::blobs::BlobStore;
+use crate::blobs::{BlobError, BlobStore};
 use crate::quota_gate::QuotaGate;
 use crate::runner::{CallError, QuotaDeferred, RunError, Runner};
 use crate::transport::GmailTransport;
@@ -175,18 +176,18 @@ struct SendCall<'a> {
 /// within about a second, never later. A retry also waits this out.
 pub const LATE_APPLY_MARGIN: Duration = Duration::from_secs(5);
 
-/// Whether a failed send certainly sent nothing: a rate limit answers
-/// before Gmail acts. Anything else retryable (a 5xx, an expired token, a
-/// connection that broke after it opened) may have been applied; a
-/// request that never got a connection is reported as not sent by the
-/// direct call itself.
-fn certainly_unsent(failure: &RetryableFailure) -> bool {
+/// Whether a failed send certainly sent nothing: a rate limit or a 401
+/// authentication rejection answers before Gmail acts. Anything else
+/// retryable (a 408, a 5xx, a connection that broke after it opened) may
+/// have been applied; a request that never got a connection is reported as
+/// not sent by the direct call itself.
+fn certainly_unsent(failure: &RetryableFailure, classified: Option<&ClassifiedError>) -> bool {
     match failure.class {
         Retryable::AccountRateLimited
         | Retryable::AccountConcurrency
         | Retryable::AccountBandwidth
         | Retryable::ProjectRateLimited => true,
-        Retryable::Transient => false,
+        Retryable::Transient => classified.is_some_and(ClassifiedError::is_auth_rejected),
     }
 }
 
@@ -222,6 +223,20 @@ where
         match self.config.access {
             crate::runner::Access::ReadWrite => Ok(()),
             crate::runner::Access::ReadOnly => Err(DraftError::ReadOnly),
+        }
+    }
+
+    async fn draft_tracked(&self, account: &AccountId) -> Result<(), DraftError> {
+        match self
+            .store()
+            .status(account)
+            .await
+            .map_err(|e| DraftError::Run(RunError::Store(e)))?
+        {
+            Some(_) => Ok(()),
+            None => Err(DraftError::Run(RunError::Store(
+                mailtide_store::StoreError::NotTracked,
+            ))),
         }
     }
 
@@ -410,7 +425,8 @@ where
         budget: Duration,
     ) -> Result<DraftRef, DraftError> {
         let tracking_id = self.draft_bytes(&raw)?;
-        let deadline = Instant::now() + budget;
+        self.draft_tracked(account).await?;
+        let deadline = crate::deadline_from_now(budget);
         if self.token_taken(account, &tracking_id, None).await? {
             return Err(token_taken());
         }
@@ -473,7 +489,8 @@ where
         budget: Duration,
     ) -> Result<DraftRef, DraftError> {
         let tracking_id = self.draft_bytes(&raw)?;
-        let deadline = Instant::now() + budget;
+        self.draft_tracked(account).await?;
+        let deadline = crate::deadline_from_now(budget);
         let row = self
             .draft(account, draft_id)
             .await
@@ -585,7 +602,8 @@ where
         budget: Duration,
     ) -> Result<Deleted, DraftError> {
         self.draft_writable()?;
-        let deadline = Instant::now() + budget;
+        self.draft_tracked(account).await?;
+        let deadline = crate::deadline_from_now(budget);
         if let Some(row) = self
             .draft(account, draft_id)
             .await
@@ -652,10 +670,10 @@ where
         budget: Duration,
     ) -> Result<SentDraft, DraftError> {
         self.draft_writable()?;
-        let deadline = Instant::now() + budget;
+        let deadline = crate::deadline_from_now(budget);
         let timeout = self.config.writes.request_timeout;
         let window = budget.min(timeout);
-        let issue_by = Instant::now() + window;
+        let issue_by = crate::deadline_from_now(window);
         let retry_at = self
             .clock
             .now()
@@ -708,7 +726,7 @@ where
         };
         // The disposition is kept whatever happens to the quota lease after
         // the request: an answered send is never reported as unsent.
-        let (answer, not_sent) = match self
+        let (answer, not_sent, classified) = match self
             .direct_call_before(account, request, Priority::Foreground, issue_by, deadline)
             .await
         {
@@ -719,7 +737,7 @@ where
                         "quota gate failed after a draft send"
                     );
                 }
-                (response.outcome, response.not_sent)
+                (response.outcome, response.not_sent, response.classified)
             }
             // Its deadline passed before it could be issued: nothing sent.
             Ok(None) => (
@@ -727,9 +745,10 @@ where
                     until: self.clock.now(),
                 })),
                 true,
+                None,
             ),
             // Refused before the request (read-only, the gate): nothing sent.
-            Err(error) => (Err(error), true),
+            Err(error) => (Err(error), true, None),
         };
         let end = SendCall {
             draft: draft_id,
@@ -737,7 +756,8 @@ where
             retry,
             retry_at,
         };
-        self.send_answered(account, &end, answer, not_sent).await
+        self.send_answered(account, &end, answer, not_sent, classified.as_ref())
+            .await
     }
 
     /// What a send's answer means, recorded: sent, gone, unknown (the row
@@ -748,6 +768,7 @@ where
         call: &SendCall<'_>,
         answer: Result<EventKind, CallError>,
         not_sent: bool,
+        classified: Option<&ClassifiedError>,
     ) -> Result<SentDraft, DraftError> {
         let SendCall {
             draft: draft_id,
@@ -784,9 +805,15 @@ where
                 Err(DraftError::NotFound)
             }
             Ok(_) => Err(unexpected()),
+            // A pre-send failure (never left the process, including gate/run
+            // errors) certainly sent nothing: unlock the draft row.
+            Err(error) if not_sent => {
+                self.record_answer(account, &end(SendEnd::Unsent)).await;
+                Err(error.into())
+            }
             // It may have been sent: the row stays sending, and a listing
             // once the request has certainly ended tells.
-            Err(CallError::Retryable(failure)) if !not_sent && !certainly_unsent(&failure) => {
+            Err(CallError::Retryable(failure)) if !certainly_unsent(&failure, classified) => {
                 self.unknown_send(account, retry_at).await;
                 Err(DraftError::OutcomeUnknown(failure.detail))
             }
@@ -929,7 +956,7 @@ where
                 account,
                 request,
                 Priority::Foreground,
-                Instant::now() + budget,
+                crate::deadline_from_now(budget),
             )
             .await?
         {
@@ -947,7 +974,7 @@ where
     }
 
     /// The index's draft read from the blob of its current message, if
-    /// that is imported.
+    /// that is imported and not marked stale.
     async fn stored_draft(
         &self,
         account: &AccountId,
@@ -960,6 +987,9 @@ where
         else {
             return Ok(None);
         };
+        if row.state == DraftStatus::Stale {
+            return Ok(None);
+        }
         let view = self
             .store()
             .messages(account, std::slice::from_ref(&row.message_id))
@@ -968,11 +998,11 @@ where
         let Some(content) = view.into_iter().next().and_then(|v| v.content) else {
             return Ok(None);
         };
-        let raw = self
-            .blobs()
-            .get(&content.blob)
-            .await
-            .map_err(|e| DraftError::Run(RunError::Blobs(format!("{e:?}"))))?;
+        let raw = match self.blobs().get(&content.blob).await {
+            Ok(raw) => raw,
+            Err(BlobError::NotFound) => return Ok(None),
+            Err(e) => return Err(DraftError::Run(RunError::Blobs(format!("{e:?}")))),
+        };
         Ok(Some(DraftContent {
             draft: ListedDraft {
                 id: row.draft_id,

@@ -1,8 +1,12 @@
+import asyncio
+import gc
 import importlib.metadata
+import warnings
 
 import mailtide
 import pytest
 from conftest import make_config
+from mailtide.testing import FakeGmail
 
 ACCOUNT = "alice@example.com"
 
@@ -68,3 +72,76 @@ def test_write_outcome_unknown_is_a_mailtide_error() -> None:
     """A direct write whose answer was lost raises it."""
     assert issubclass(mailtide.WriteOutcomeUnknown, mailtide.MailtideError)
     assert "WriteOutcomeUnknown" in mailtide.__all__
+
+
+@pytest.mark.parametrize(
+    "bad_origin",
+    [
+        "http://localhost.evil.com",
+        "http://127.0.0.1.evil.com",
+        "http://127.0.0.1@evil.com",
+    ],
+)
+def test_origin_rejects_plaintext_non_loopback_lookalikes(bad_origin: str) -> None:
+    with pytest.raises(ValueError, match=r"http\.gmail_origin"):
+        mailtide.BlockingRunner(make_config(bad_origin), tokens)
+
+
+def test_async_token_source_on_blocking_runner_closes_coroutine() -> None:
+    async def async_tokens(account: str) -> tuple[str, int]:
+        return ("test-token", 2**62)
+
+    with FakeGmail() as gmail:
+        gmail.add("m1", ["INBOX"])
+        runner = mailtide.BlockingRunner(make_config(gmail.origin), async_tokens)
+        runner.migrate()
+        runner.track(ACCOUNT)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            outcome = runner.run(ACCOUNT, budget_s=2)
+            gc.collect()
+        assert outcome.failed_requests >= 1
+        unawaited = [
+            w
+            for w in caught
+            if issubclass(w.category, RuntimeWarning) and "never awaited" in str(w.message)
+        ]
+        assert unawaited == []
+
+
+def test_blocking_runner_drift_samples_mirrored_messages() -> None:
+    with FakeGmail() as gmail:
+        for mid in ["a", "b", "c", "d"]:
+            gmail.add(mid, ["INBOX"])
+        runner = mailtide.BlockingRunner(make_config(gmail.origin), tokens)
+        runner.migrate()
+        runner.track(ACCOUNT)
+        runner.run(ACCOUNT, budget_s=30)
+
+        sampled = runner.drift(ACCOUNT, sample=2)
+        assert len(sampled) == 2
+        assert len({r.message_id for r in sampled}) == 2
+        assert {r.verdict for r in sampled} == {"matches"}
+        assert runner.drift(ACCOUNT, sample=0) == []
+
+
+def test_async_runner_sample_handles_non_positive_and_bounds_size() -> None:
+    with FakeGmail() as gmail:
+        for mid in ["m1", "m2", "m3", "m4", "m5"]:
+            gmail.add(mid, ["INBOX"])
+
+        async def main() -> tuple[list[str], list[str], list[str]]:
+            runner = mailtide.Runner(make_config(gmail.origin), tokens)
+            await runner.migrate()
+            await runner.track(ACCOUNT)
+            await runner.run(ACCOUNT, budget_s=30)
+            zero = await runner._sample(ACCOUNT, 0)
+            negative = await runner._sample(ACCOUNT, -3)
+            three = await runner._sample(ACCOUNT, 3)
+            return zero, negative, three
+
+        zero, negative, three = asyncio.run(main())
+        assert zero == []
+        assert negative == []
+        assert len(three) == 3
+        assert len(set(three)) == 3

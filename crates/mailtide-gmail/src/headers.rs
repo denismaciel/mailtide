@@ -35,9 +35,23 @@ pub fn facts(rfc822: &[u8], snippet: Option<&str>) -> HeaderFacts {
     }
 }
 
+/// Slice the raw header block before the first blank line so large or binary
+/// attachment bodies are never scanned or converted to UTF-8.
+fn header_bytes(rfc822: &[u8]) -> &[u8] {
+    let mut offset = 0;
+    for line in rfc822.split(|&b| b == b'\n') {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        if trimmed.is_empty() {
+            return &rfc822[..offset];
+        }
+        offset += line.len() + 1;
+    }
+    rfc822
+}
+
 /// Unfolded `(name, value)` pairs up to the first blank line.
 fn header_block(rfc822: &[u8]) -> Vec<(String, String)> {
-    let text = String::from_utf8_lossy(rfc822);
+    let text = String::from_utf8_lossy(header_bytes(rfc822));
     let mut headers: Vec<(String, String)> = Vec::new();
     for line in text.split('\n') {
         let line = line.trim_end_matches('\r');
@@ -70,5 +84,26 @@ mod tests {
         assert_eq!(facts.to, vec!["a@x", "\"B, Bob\" <b@x>"]);
         assert_eq!(facts.subject.as_deref(), Some("Quote renewal"));
         assert_eq!(facts.snippet.as_deref(), Some("snip"));
+    }
+
+    #[test]
+    fn header_block_stops_before_binary_body_for_crlf_and_lf() {
+        let mut crlf = b"From: alice@x\r\nSubject: binary\r\n\r\n".to_vec();
+        crlf.extend_from_slice(&[0xff, 0xfe, 0x00, 0x80]);
+        crlf.extend_from_slice(b"\r\nTo: body@x\r\n");
+        assert_eq!(header_bytes(&crlf), b"From: alice@x\r\nSubject: binary\r\n");
+        let parsed = facts(&crlf, None);
+        assert_eq!(parsed.from.as_deref(), Some("alice@x"));
+        assert_eq!(parsed.subject.as_deref(), Some("binary"));
+        assert!(parsed.to.is_empty());
+
+        let mut lf = b"From: bob@x\n\n".to_vec();
+        lf.extend_from_slice(&[0xff, 0x00, 0xfe]);
+        assert_eq!(header_bytes(&lf), b"From: bob@x\n");
+        assert_eq!(facts(&lf, None).from.as_deref(), Some("bob@x"));
+
+        assert_eq!(header_bytes(b"\r\nSubject: body"), b"");
+        assert_eq!(header_bytes(b"\nSubject: body"), b"");
+        assert!(header_block(b"\r\nSubject: body").is_empty());
     }
 }

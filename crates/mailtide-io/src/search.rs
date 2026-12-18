@@ -241,7 +241,7 @@ where
         scope: SearchScope,
         budget: Duration,
     ) -> Result<Answered, SearchError> {
-        let deadline = Instant::now() + budget;
+        let deadline = crate::deadline_from_now(budget);
         let request = query.request(account, scope)?;
         let status = self
             .store()

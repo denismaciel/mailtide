@@ -182,7 +182,7 @@ where
         anywhere: bool,
         budget: Duration,
     ) -> Result<PurgeOutcome, PurgeError> {
-        let deadline = Instant::now() + budget;
+        let deadline = crate::deadline_from_now(budget);
         let scope = self.purge_scope(anywhere)?;
         let ids = match target {
             PurgeTarget::Messages(ids) => mailtide::purge::distinct(ids),
@@ -230,7 +230,7 @@ where
         bin: Bin,
         budget: Duration,
     ) -> Result<EmptyOutcome, PurgeError> {
-        let deadline = Instant::now() + budget;
+        let deadline = crate::deadline_from_now(budget);
         self.purge_scope(false)?;
         let cursor = self.purge_cursor(account).await?;
         let mut run = Purging::new(Scope::Bin(bin), deadline, cursor);
@@ -257,7 +257,12 @@ where
                 break;
             };
             after = Some(last.clone());
-            if run.stopped || Instant::now() >= deadline {
+            if run.stopped {
+                outcome.remaining += u64::try_from(page.len()).unwrap_or(u64::MAX);
+                continue;
+            }
+            if Instant::now() >= deadline {
+                run.interrupt("budget_elapsed");
                 outcome.remaining += u64::try_from(page.len()).unwrap_or(u64::MAX);
                 continue;
             }
@@ -297,8 +302,12 @@ where
         let mut dispositions = BTreeMap::new();
         let mut pending = ids.to_vec();
         let mut expired_checks = 0;
-        while !pending.is_empty() && !run.stopped && Instant::now() < run.deadline {
-            let fresh_until = Instant::now() + MAX_CHECK_AGE;
+        while !pending.is_empty() && !run.stopped {
+            if Instant::now() >= run.deadline {
+                run.interrupt("budget_elapsed");
+                break;
+            }
+            let fresh_until = crate::deadline_from_now(MAX_CHECK_AGE);
             let views = match tokio::time::timeout_at(
                 run.deadline.into(),
                 self.check_targets(account, &pending, run),
@@ -366,11 +375,15 @@ where
             }
             if confirm {
                 let start = run.scan.head().unwrap_or(run.cursor);
-                if let Err(error) = self
-                    .catch_up(account, start, &mut run.scan, run.deadline)
-                    .await
+                match tokio::time::timeout_at(
+                    run.deadline.into(),
+                    self.catch_up(account, start, &mut run.scan, run.deadline),
+                )
+                .await
                 {
-                    run.interrupt(error.code());
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => run.interrupt(error.code()),
+                    Err(_) => run.interrupt("budget_elapsed"),
                 }
                 self.record_shown(account, &named, run, &mut dispositions)
                     .await;
@@ -535,6 +548,7 @@ fn delete_disposition(
         run.interrupt(error.code());
     }
     run.retry_at = response.retry_at;
+    let classified = response.classified.as_ref();
     let disposition = match response.outcome {
         Ok(EventKind::MessagesDeleted { .. }) | Err(CallError::NotFound) => Disposition::Sent,
         Ok(_) => {
@@ -549,7 +563,12 @@ fn delete_disposition(
             run.interrupt(error.code());
             Disposition::NotApplied
         }
-        Err(CallError::Refused(refusal)) if mailtide_gmail::purge::missing_scope(&refusal) => {
+        Err(CallError::Refused(refusal))
+            if classified.map_or_else(
+                || mailtide_gmail::purge::missing_scope(&refusal),
+                mailtide_gmail::purge::is_missing_scope,
+            ) =>
+        {
             if !run.may_have_applied {
                 return Err(PurgeError::ScopeRequired(refusal.detail));
             }
@@ -558,15 +577,25 @@ fn delete_disposition(
         }
         Err(CallError::Refused(refusal))
             if single
-                && matches!(
-                    refusal.detail.split_ascii_whitespace().next(),
-                    Some("400" | "403")
+                && classified.map_or_else(
+                    || {
+                        matches!(
+                            refusal.detail.split_ascii_whitespace().next(),
+                            Some("400" | "403")
+                        )
+                    },
+                    |error| matches!(error.status, 400 | 403),
                 ) =>
         {
             Disposition::Refused(Refusal::GmailRefused(refusal.detail))
         }
         Err(CallError::Refused(_)) => Disposition::Sent,
-        Err(CallError::Retryable(failure)) if mailtide_gmail::purge::may_have_applied(&failure) => {
+        Err(CallError::Retryable(failure))
+            if classified.map_or_else(
+                || mailtide_gmail::purge::may_have_applied(&failure),
+                mailtide_gmail::purge::response_may_have_applied,
+            ) =>
+        {
             run.interrupt("outcome_unknown");
             Disposition::Sent
         }
@@ -638,6 +667,7 @@ mod tests {
             cleanup: None,
             retry_at: None,
             not_sent: true,
+            classified: None,
         };
         assert!(matches!(
             delete_disposition(Ok(Some(response)), false, &mut run),

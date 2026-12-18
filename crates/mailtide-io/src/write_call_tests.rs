@@ -66,12 +66,14 @@ impl GmailTransport for Scripted {
 }
 
 /// A [`LocalGate`] that defers the first `defer_first` admissions by
-/// `defer_by`, and fails every release once `fail_release` is set.
+/// `defer_by`, fails admission once `fail_admit` is set, and fails every
+/// release once `fail_release` is set.
 #[derive(Debug)]
 struct Gate {
     inner: LocalGate,
     defer_first: AtomicU32,
     defer_by: Duration,
+    fail_admit: Arc<AtomicBool>,
     fail_release: Arc<AtomicBool>,
 }
 
@@ -83,6 +85,9 @@ impl QuotaGate for Gate {
         priority: Priority,
         now: Timestamp,
     ) -> Result<Admission, GateError> {
+        if self.fail_admit.load(Ordering::SeqCst) {
+            return Err(GateError("admit gate down".into()));
+        }
         let deferring = self
             .defer_first
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -132,6 +137,7 @@ impl TokenSource for Shared {
 
 struct Setup {
     runner: Runner<MemoryStore, ObjectBlobs, Scripted, Gate, Shared>,
+    fail_admit: Arc<AtomicBool>,
     fail_release: Arc<AtomicBool>,
 }
 
@@ -142,14 +148,17 @@ impl Setup {
         defer_by: Duration,
         writes: WriteSettings,
     ) -> Self {
+        let fail_admit = Arc::new(AtomicBool::new(false));
         let fail_release = Arc::new(AtomicBool::new(false));
         let gate = Gate {
             inner: LocalGate::new(Budget::GMAIL_DEFAULT),
             defer_first: AtomicU32::new(defer_first),
             defer_by,
+            fail_admit: Arc::clone(&fail_admit),
             fail_release: Arc::clone(&fail_release),
         };
         Self {
+            fail_admit,
             fail_release,
             runner: Runner::new(
                 MemoryStore::tracking(&[account()]),
@@ -300,4 +309,131 @@ async fn a_send_the_gate_defers_past_its_issue_time_sends_nothing() {
         .expect("draft")
         .expect("row");
     assert_eq!(row.state, DraftStatus::Saved);
+}
+
+/// A pre-send `CallError::Run` (e.g. quota gate `admit` error) never reached
+/// Gmail, so the draft row must revert to `Saved` instead of staying stuck in
+/// `Sending`.
+#[tokio::test]
+async fn send_draft_pre_send_run_error_reverts_to_saved() {
+    let setup = Setup::new(Vec::new(), 0, Duration::ZERO, WriteSettings::default());
+    saved_draft(&setup).await;
+    setup.fail_admit.store(true, Ordering::SeqCst);
+    let error = setup
+        .runner
+        .send_draft(&account(), &DraftId("r1".into()), None, BUDGET)
+        .await
+        .expect_err("gate failure");
+    assert!(
+        matches!(
+            error,
+            DraftError::Run(crate::runner::RunError::Quota(ref detail)) if detail == "admit gate down"
+        ),
+        "{error:?}"
+    );
+    assert!(setup.sent().is_empty(), "never issued");
+    let row = setup
+        .runner
+        .store()
+        .draft(&account(), &DraftId("r1".into()))
+        .await
+        .expect("draft")
+        .expect("row");
+    assert_eq!(row.state, DraftStatus::Saved);
+}
+
+/// A 401 authentication rejection proves Gmail never sent the draft, so the
+/// row returns to `Saved` and returns `Retryable`.
+#[tokio::test]
+async fn send_draft_401_reverts_to_saved() {
+    let setup = Setup::new(
+        vec![Ok(HttpResponse {
+            status: 401,
+            headers: Vec::new(),
+            body: br#"{"error":{"code":401,"message":"Invalid Credentials","errors":[{"reason":"authError"}]}}"#.to_vec(),
+        })],
+        0,
+        Duration::ZERO,
+        WriteSettings::default(),
+    );
+    saved_draft(&setup).await;
+    let error = setup
+        .runner
+        .send_draft(&account(), &DraftId("r1".into()), None, BUDGET)
+        .await
+        .expect_err("401");
+    assert!(matches!(error, DraftError::Retryable(_)), "{error:?}");
+    let row = setup
+        .runner
+        .store()
+        .draft(&account(), &DraftId("r1".into()))
+        .await
+        .expect("draft")
+        .expect("row");
+    assert_eq!(row.state, DraftStatus::Saved);
+}
+
+/// `SendDraft` enforces `WriteSettings::request_timeout` on the transport so
+/// a hung connection times out promptly as `OutcomeUnknown`.
+#[tokio::test]
+async fn send_draft_enforces_write_request_timeout() {
+    struct HangingTransport;
+    impl GmailTransport for HangingTransport {
+        async fn send(
+            &self,
+            _request: HttpRequest,
+            _token: &AccessToken,
+        ) -> Result<HttpResponse, TransportError> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            unreachable!("should time out first")
+        }
+    }
+
+    let runner = Runner::new(
+        MemoryStore::tracking(&[account()]),
+        ObjectBlobs::memory(),
+        HangingTransport,
+        LocalGate::new(Budget::GMAIL_DEFAULT),
+        Shared(Arc::new(Tokens::default())),
+        RunnerConfig {
+            access: Access::ReadWrite,
+            engine: EngineConfig::default(),
+            watch: WatchMode::Disabled,
+            log_accounts: LogAccounts::default(),
+            writes: WriteSettings {
+                request_timeout: Duration::from_millis(60),
+                ..WriteSettings::default()
+            },
+        },
+    );
+    let save = DraftWrite::Saved {
+        draft: ListedDraft {
+            id: DraftId("r1".into()),
+            message: MessageId("m1".into()),
+            thread_id: ThreadId("t1".into()),
+        },
+        tracking_id: "tracking-0123456789".into(),
+        created: true,
+    };
+    runner
+        .store()
+        .record_draft(&account(), &save, crate::now())
+        .await
+        .expect("save");
+    let started = Instant::now();
+    let error = runner
+        .send_draft(
+            &account(),
+            &DraftId("r1".into()),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("timed out");
+    assert!(matches!(error, DraftError::OutcomeUnknown(_)), "{error:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "timed out promptly, took {:?}",
+        started.elapsed()
+    );
 }

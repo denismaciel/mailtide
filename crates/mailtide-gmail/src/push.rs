@@ -6,6 +6,8 @@
 //! and expiry against the time it is given (no clock is read here). A
 //! verified push names an account and a history id: a hint, never data.
 
+use std::collections::BTreeMap;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use jsonwebtoken::jwk::JwkSet;
@@ -13,16 +15,33 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use mailtide::ids::{AccountId, HistoryId, Timestamp};
 use serde::Deserialize;
 
-/// Google's signing keys, parsed and validated.
-#[derive(Debug, Clone)]
-pub struct Jwks(JwkSet);
+/// Google's signing keys, parsed and validated once for repeated verification.
+#[derive(Clone)]
+pub struct Jwks {
+    keys: BTreeMap<String, Result<DecodingKey, String>>,
+}
+
+impl std::fmt::Debug for Jwks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Jwks")
+            .field("kids", &self.keys.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
 
 impl Jwks {
-    /// Parse Google's JWKS document.
+    /// Parse Google's JWKS document and pre-parse each key's [`DecodingKey`].
     pub fn parse(document: &[u8]) -> Result<Self, PushError> {
-        serde_json::from_slice(document)
-            .map(Self)
-            .map_err(|e| PushError::Malformed(format!("jwks: {e}")))
+        let set: JwkSet = serde_json::from_slice(document)
+            .map_err(|e| PushError::Malformed(format!("jwks: {e}")))?;
+        let mut keys = BTreeMap::new();
+        for jwk in &set.keys {
+            if let Some(kid) = &jwk.common.key_id {
+                let parsed = DecodingKey::from_jwk(jwk).map_err(|e| e.to_string());
+                keys.insert(kid.clone(), parsed);
+            }
+        }
+        Ok(Self { keys })
     }
 }
 
@@ -94,31 +113,37 @@ pub fn verify(
     now: Timestamp,
 ) -> Result<Notification, PushError> {
     let token = authorization
-        .strip_prefix("Bearer ")
-        .map(str::trim)
+        .trim_start()
+        .split_once(' ')
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, rest)| rest.trim())
         .filter(|t| !t.is_empty())
         .ok_or(PushError::MissingToken)?;
     let header = decode_header(token).map_err(|e| PushError::InvalidToken(e.to_string()))?;
     let kid = header
         .kid
         .ok_or_else(|| PushError::InvalidToken("no key id".into()))?;
-    let jwk = jwks
-        .0
-        .find(&kid)
-        .ok_or_else(|| PushError::InvalidToken(format!("unknown key {kid}")))?;
-    let key = DecodingKey::from_jwk(jwk).map_err(|e| PushError::InvalidToken(e.to_string()))?;
+    let key = jwks
+        .keys
+        .get(&kid)
+        .ok_or_else(|| PushError::InvalidToken(format!("unknown key {kid}")))?
+        .as_ref()
+        .map_err(|e| PushError::InvalidToken(e.clone()))?;
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_audience(&[expect.audience.as_str()]);
     validation.set_issuer(&ISSUERS);
     // Expiry is checked against the time we were given, not a clock.
     validation.validate_exp = false;
-    let claims = decode::<Claims>(token, &key, &validation)
+    let claims = decode::<Claims>(token, key, &validation)
         .map_err(|e| PushError::InvalidToken(e.to_string()))?
         .claims;
     if claims.exp.saturating_mul(1000) <= now.0 {
         return Err(PushError::Expired);
     }
-    if claims.email.as_deref() != Some(expect.service_account.as_str())
+    if !claims
+        .email
+        .as_deref()
+        .is_some_and(|email| email.eq_ignore_ascii_case(&expect.service_account))
         || claims.email_verified != Some(true)
     {
         return Err(PushError::WrongSigner);
@@ -256,6 +281,36 @@ mod tests {
     fn missing_tokens_are_refused() {
         assert_eq!(
             verify("", b"{}", &jwks(), &expect(), Timestamp(0)),
+            Err(PushError::MissingToken)
+        );
+    }
+
+    #[test]
+    fn bearer_scheme_and_service_account_email_are_case_insensitive() {
+        let mut mixed = claims();
+        mixed["email"] = json!("Push@Project.IAM.GServiceAccount.com");
+        let jwt = token(&mixed);
+        let keys = jwks();
+        for scheme in ["bearer", "BEARER", "BeArEr"] {
+            let auth = format!("{scheme} {jwt}");
+            let notification = verify(
+                &auth,
+                &body(&json!(99)),
+                &keys,
+                &expect(),
+                Timestamp(NOW * 1000),
+            )
+            .expect("valid with case-insensitive scheme and email");
+            assert_eq!(notification.history_id, HistoryId(99));
+        }
+        assert_eq!(
+            verify(
+                &format!("Basic {jwt}"),
+                &body(&json!(99)),
+                &keys,
+                &expect(),
+                Timestamp(NOW * 1000),
+            ),
             Err(PushError::MissingToken)
         );
     }

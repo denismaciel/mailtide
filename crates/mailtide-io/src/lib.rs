@@ -31,6 +31,51 @@ pub fn now() -> mailtide::Timestamp {
     mailtide::Timestamp(i64::try_from(millis).unwrap_or(i64::MAX))
 }
 
+/// Upper bound for deadlines derived from caller budgets so `Instant` addition
+/// and Tokio timer registration never overflow.
+const MAX_DEADLINE_SPAN: std::time::Duration = std::time::Duration::from_hours(8_760);
+
+/// `base + budget`, clamped so extreme budgets never overflow `Instant` or
+/// Tokio's timer wheel.
+#[must_use]
+pub(crate) fn checked_deadline(
+    base: std::time::Instant,
+    budget: std::time::Duration,
+) -> std::time::Instant {
+    let clamped = budget.min(MAX_DEADLINE_SPAN);
+    base.checked_add(clamped)
+        .or_else(|| base.checked_add(std::time::Duration::from_hours(24)))
+        .unwrap_or(base)
+}
+
+/// `Instant::now() + budget`, clamped against overflow.
+#[must_use]
+pub(crate) fn deadline_from_now(budget: std::time::Duration) -> std::time::Instant {
+    checked_deadline(std::time::Instant::now(), budget)
+}
+
+/// Duration from `now` until `until`, saturating at zero if `until <= now`.
+#[must_use]
+pub(crate) fn duration_until(
+    until: mailtide::Timestamp,
+    now: mailtide::Timestamp,
+) -> std::time::Duration {
+    until.since(now)
+}
+
+/// Whether waiting `wait` from `now` finishes strictly before `deadline`,
+/// without risking `Instant` addition overflow.
+#[must_use]
+pub(crate) fn fits_before_deadline(
+    now: std::time::Instant,
+    wait: std::time::Duration,
+    deadline: std::time::Instant,
+) -> bool {
+    deadline
+        .checked_duration_since(now)
+        .is_some_and(|remaining| wait < remaining)
+}
+
 /// Where the driver reads the time: the system clock, or a host-supplied one
 /// (tests advance it to reach retries, cleanups and confirmations without
 /// sleeping). Budgets still use real elapsed time.

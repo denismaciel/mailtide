@@ -133,12 +133,19 @@ pub fn split_addresses(value: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
+    let mut escaped = false;
     let mut angle = 0u32;
     for c in value.chars() {
+        if escaped {
+            escaped = false;
+            current.push(c);
+            continue;
+        }
         match c {
+            '\\' if quoted => escaped = true,
             '"' => quoted = !quoted,
-            '<' => angle += 1,
-            '>' => angle = angle.saturating_sub(1),
+            '<' if !quoted => angle += 1,
+            '>' if !quoted => angle = angle.saturating_sub(1),
             ',' if !quoted && angle == 0 => {
                 if !current.trim().is_empty() {
                     out.push(current.trim().to_owned());
@@ -624,4 +631,26 @@ pub enum ColorChange {
     Set(LabelColor),
     /// Remove it (`color: null`, which keeps the other fields).
     Clear,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_addresses_handles_escaped_quotes_and_angles_inside_quotes() {
+        assert_eq!(
+            split_addresses(r#""Doe, \"Jr.\"" <a@x>, "a < b" <b@x>, "end\\" <c@x>, d@x"#),
+            vec![
+                r#""Doe, \"Jr.\"" <a@x>"#,
+                r#""a < b" <b@x>"#,
+                r#""end\\" <c@x>"#,
+                "d@x",
+            ]
+        );
+        assert_eq!(
+            split_addresses(r#""unclosed < angle" <a@x>, b@x"#),
+            vec![r#""unclosed < angle" <a@x>"#, "b@x"]
+        );
+    }
 }

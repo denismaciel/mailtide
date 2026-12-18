@@ -51,6 +51,49 @@ impl Number {
     }
 }
 
+/// Gmail sends `internalDate` as milliseconds since the Unix epoch; pre-1970
+/// messages carry negative values.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum SignedNumber {
+    Text(String),
+    Int(i64),
+}
+
+impl SignedNumber {
+    fn parse(self, field: &'static str) -> Result<i64, DecodeError> {
+        match self {
+            Self::Int(n) => Ok(n),
+            Self::Text(text) => text.parse().map_err(|_| DecodeError::InvalidField {
+                field,
+                reason: format!("{text:?} is not a signed number"),
+            }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireReceipt {
+    id: Option<String>,
+    thread_id: Option<String>,
+}
+
+/// Decode a `{id, threadId}` receipt (used by `messages.send` and `drafts.send`).
+pub(crate) fn message_receipt(body: &[u8]) -> Result<(MessageId, ThreadId), DecodeError> {
+    fn required_id(value: Option<String>, field: &'static str) -> Result<String, DecodeError> {
+        value
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(DecodeError::MissingField(field))
+    }
+
+    let wire: WireReceipt = json(body)?;
+    Ok((
+        MessageId(required_id(wire.id, "id")?),
+        ThreadId(required_id(wire.thread_id, "threadId")?),
+    ))
+}
+
 fn history_id(value: Option<Number>, field: &'static str) -> Result<HistoryId, DecodeError> {
     value
         .ok_or(DecodeError::MissingField(field))?
@@ -217,7 +260,7 @@ struct WireFullMessage {
     thread_id: String,
     label_ids: Option<Vec<String>>,
     history_id: Option<Number>,
-    internal_date: Option<Number>,
+    internal_date: Option<SignedNumber>,
     size_estimate: Option<u64>,
     snippet: Option<String>,
     raw: Option<String>,
@@ -280,7 +323,7 @@ pub fn message_raw(body: &[u8]) -> Result<RawMessage, DecodeError> {
         .parse("internalDate")?;
     Ok(RawMessage {
         observation,
-        internal_date: Timestamp(i64::try_from(internal_date).unwrap_or(i64::MAX)),
+        internal_date: Timestamp(internal_date),
         size_estimate: wire
             .size_estimate
             .unwrap_or_else(|| u64::try_from(rfc822.len()).unwrap_or(u64::MAX)),
@@ -495,6 +538,29 @@ mod tests {
         let raw = message_raw(body.as_bytes()).expect("decodes");
         assert_eq!(raw.rfc822, b"Subject: hi\r\n\r\nbody?>");
         assert_eq!(raw.internal_date, Timestamp(1_700_000_000_000));
+    }
+
+    #[test]
+    fn raw_messages_accept_negative_pre_1970_internal_dates() {
+        let encoded = BASE64URL.encode(b"Subject: old\r\n\r\nhi");
+        for date in [r#""-86400000""#, "-86400000"] {
+            let body = format!(
+                r#"{{"id":"m1","threadId":"t1","historyId":"5","internalDate":{date},"sizeEstimate":20,"raw":"{encoded}"}}"#
+            );
+            let raw = message_raw(body.as_bytes()).expect("decodes negative internalDate");
+            assert_eq!(raw.internal_date, Timestamp(-86_400_000));
+        }
+        // historyId remains unsigned u64.
+        let neg_history = format!(
+            r#"{{"id":"m1","threadId":"t1","historyId":"-5","internalDate":"0","raw":"{encoded}"}}"#
+        );
+        assert!(matches!(
+            message_raw(neg_history.as_bytes()),
+            Err(DecodeError::InvalidField {
+                field: "historyId",
+                ..
+            })
+        ));
     }
 
     #[test]
