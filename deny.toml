@@ -5,13 +5,7 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [
-  # chrono and humantime are unmaintained with no fixed release; both arrive
-  # only through object_store (blob storage). Revisit when object_store moves
-  # off them.
-  { id = "RUSTSEC-2026-0543", reason = "transitive via object_store; no safe upgrade" },
-  { id = "RUSTSEC-2026-0542", reason = "transitive via object_store; no safe upgrade" },
-]
+ignore = []
 
 [licenses]
 version = 2

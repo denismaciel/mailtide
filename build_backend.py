@@ -44,6 +44,17 @@ def _config():
     return project["tool"]["native-build"], project["tool"]["uv"]["build-backend"]
 
 
+def _append_rustflags(env: dict[str, str], *extra: str) -> None:
+    if "CARGO_ENCODED_RUSTFLAGS" in env:
+        flags = env["CARGO_ENCODED_RUSTFLAGS"]
+        joined = "\x1f".join(extra)
+        env["CARGO_ENCODED_RUSTFLAGS"] = (flags + "\x1f" if flags else "") + joined
+    else:
+        flags = env.get("RUSTFLAGS", "").strip()
+        joined = " ".join(extra)
+        env["RUSTFLAGS"] = f"{flags} {joined}".strip()
+
+
 def _native():
     config, layout = _config()
     env = os.environ.copy()
@@ -53,13 +64,10 @@ def _native():
     if env.get("CARGO_BUILD_TARGET"):
         rust_cfg += ["--target", env["CARGO_BUILD_TARGET"]]
     if 'target_env="musl"' in subprocess.check_output(rust_cfg, env=env, text=True).splitlines():
-        if "CARGO_ENCODED_RUSTFLAGS" in env:
-            flags = env["CARGO_ENCODED_RUSTFLAGS"]
-            env["CARGO_ENCODED_RUSTFLAGS"] = (
-                flags + "\x1f" if flags else ""
-            ) + "-Ctarget-feature=-crt-static"
-        else:
-            env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C target-feature=-crt-static"
+        _append_rustflags(env, "-Ctarget-feature=-crt-static")
+    if sys.platform == "darwin":
+        # Python C-API symbols are resolved dynamically by the host interpreter.
+        _append_rustflags(env, "-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup")
     command = [
         "cargo",
         "build",

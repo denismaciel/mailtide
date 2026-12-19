@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "mailtide"
-version = "0.5.0"
+version = "0.5.1"
 description = "Watertight Gmail sync engine: sans-IO Rust core with Python bindings"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
