@@ -35,8 +35,10 @@ def test_methods_are_awaitable(gmail: tuple[Mailbox, str]) -> None:
         assert outcome.imported == 2
         raw = await r.read_blob(ACCOUNT, "m2")
         assert isinstance(raw, bytes)
-        assert mailtide.parse_message(raw).text.strip() == "Body of m2"
+        parsed = mailtide.parse_message(raw)
+        assert parsed.text is not None and parsed.text.strip() == "Body of m2"
         page = await r.changes(ACCOUNT)
+        assert isinstance(page, mailtide.ChangePage)
         assert page.changes and not page.has_more
 
         acted = await r.act(ACCOUNT, "archive", message_ids=["m1"])
@@ -165,6 +167,7 @@ def test_many_concurrent_awaits_on_one_loop(gmail: tuple[Mailbox, str]) -> None:
             assert views[mid].labels == ["INBOX"], mid
             assert mailbox.messages[mid]["labels"] == ["INBOX"], mid
         if sysconfig.get_config_var("Py_GIL_DISABLED"):
-            assert not sys._is_gil_enabled()
+            is_gil_enabled = getattr(sys, "_is_gil_enabled", None)
+            assert is_gil_enabled is not None and not is_gil_enabled()
 
     asyncio.run(main())

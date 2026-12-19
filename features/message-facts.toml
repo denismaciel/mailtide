@@ -18,7 +18,7 @@ change = "modify"
 role = "MessageFacts (envelope extras, the X-Mailtide-Id tracking_id, attachment counts and list, the protocol-part count and gmail_has_attachment), AttachmentFact, PartRef (with the decoded size), SentAt, FACTS_VERSION, the inline rule; ImportedMessage carries the facts; split_addresses, the header facts' address split, moved here so Bcc and Reply-To are split the same way"
 
 [[file]]
-path = "crates/mailtide/src/mirror.rs"
+path = "crates/mailtide/src/mirror/mod.rs"
 change = "modify"
 role = "StoredContent.facts (optional, absent in rows written before); the pure refresh rule; AccountMirror::refresh_facts; feed entries read with their content"
 
@@ -28,7 +28,7 @@ change = "modify"
 role = "MessageOp::MarkImported carries the facts"
 
 [[file]]
-path = "crates/mailtide/src/engine.rs"
+path = "crates/mailtide/src/engine/mod.rs"
 change = "modify"
 role = "Pass the facts from the import event into the commit"
 
@@ -107,7 +107,7 @@ change = "modify"
 role = "refresh_facts over AccountMirror"
 
 [[file]]
-path = "crates/mailtide-store/src/sql.rs"
+path = "crates/mailtide-store/src/sql/mod.rs"
 change = "modify"
 role = "refresh_facts in one transaction under the account lock; feed reads attach content to FactsRefreshed. The next migration is a version-only step (no statement of its own): the facts live in the existing content column, and raising SCHEMA_VERSION keeps an older build from rewriting rows without them or reading FactsRefreshed"
 
@@ -139,7 +139,7 @@ change = "modify"
 role = "BlobStore::get_range and get_chunks with defaults over get; ObjectBlobs serves both with ranged reads"
 
 [[file]]
-path = "crates/mailtide-io/src/runner.rs"
+path = "crates/mailtide-io/src/runner/mod.rs"
 change = "modify"
 role = "Import computes the facts from the bytes it stored, off the async workers, and survives a parser panic"
 
@@ -1221,32 +1221,32 @@ covers = "A reference marked irregular is never chunk-decoded: its bytes are the
 # Core rules
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "content_stored_before_facts_existed_still_reads"
 covers = "A content record without the facts key deserialises with facts = None; one with unknown extra keys still reads"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "an_import_stores_the_facts_it_was_given"
 covers = "MarkImported puts the facts in the row and the import entry's content shows them"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "a_refresh_applies_only_to_the_same_blob_at_an_older_version"
 covers = "Same blob and size, stored version lower: applied. Same or higher version, other blob or other size: nothing"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "a_refresh_of_a_deleted_or_pending_message_applies_nothing"
 covers = "No row, a tombstone, or content still pending: the update is dropped and no entry is recorded"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "a_refresh_touches_only_the_facts"
 covers = "Labels, checkpoint, unverified floor, blob, size, header facts, intents and jobs are unchanged"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "a_refresh_records_one_entry_per_message_changed_in_one_state"
 covers = "FactsRefreshed for each applied update, none for the others, all under one new state"
 

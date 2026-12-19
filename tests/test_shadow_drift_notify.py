@@ -80,8 +80,9 @@ def test_notify_syncs_only_when_behind() -> None:
         runner = runner_for(gmail)
         assert runner.notify("stranger@example.com", 1).outcome == "unknown_account"
         runner.run(ACCOUNT, budget_s=30)
-        cursor = runner.status(ACCOUNT).cursor
-        assert cursor is not None
+        status = runner.status(ACCOUNT)
+        assert status is not None and status.cursor is not None
+        cursor = status.cursor
         assert runner.notify(ACCOUNT, cursor).outcome == "current"
         gmail.add("m2", ["INBOX"])
         notified = runner.notify(ACCOUNT, cursor + 1)

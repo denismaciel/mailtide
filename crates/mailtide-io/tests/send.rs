@@ -839,6 +839,131 @@ fn oversized_raw_without_tracking_id_fails_size_check_before_mime_scan() {
     });
 }
 
+fn sqlite_send_runner<T: mailtide_io::transport::GmailTransport>(
+    store: mailtide_store::sqlite::SqliteStore,
+    transport: T,
+    max_message_bytes: usize,
+) -> mailtide_io::runner::Runner<
+    mailtide_store::sqlite::SqliteStore,
+    mailtide_io::blobs::ObjectBlobs,
+    T,
+    mailtide_io::quota_gate::LocalGate,
+    mailtide_io::auth::StaticTokens,
+> {
+    use std::collections::BTreeMap;
+
+    use mailtide::ids::Timestamp;
+    use mailtide_io::auth::{AccessToken, StaticTokens};
+    use mailtide_io::blobs::ObjectBlobs;
+    use mailtide_io::quota_gate::LocalGate;
+    use mailtide_io::runner::{LogAccounts, Runner, RunnerConfig, WatchMode};
+
+    let tokens = StaticTokens(BTreeMap::from([(
+        account(),
+        AccessToken {
+            secret: "test-token".into(),
+            expires_at: Timestamp(i64::MAX),
+        },
+    )]));
+    Runner::new(
+        store,
+        ObjectBlobs::memory(),
+        transport,
+        LocalGate::new(Budget::GMAIL_DEFAULT),
+        tokens,
+        RunnerConfig {
+            access: Access::ReadWrite,
+            engine: mailtide::EngineConfig::default(),
+            watch: WatchMode::Disabled,
+            log_accounts: LogAccounts::Hashed,
+            writes: WriteSettings {
+                max_message_bytes,
+                ..WriteSettings::default()
+            },
+        },
+    )
+}
+
+#[test]
+fn submission_replay_keeps_original_disposition_when_max_message_bytes_is_lowered() {
+    use mailtide_store::sqlite::SqliteStore;
+
+    block_on(async {
+        let payload = bytes(1);
+        let original_limit = payload.len() + 64;
+        let lowered_limit = 16;
+        assert!(payload.len() > lowered_limit);
+
+        let store = SqliteStore::connect("sqlite::memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        let r = sqlite_send_runner(
+            store.clone(),
+            fake_gmail::FakeGmail::default(),
+            original_limit,
+        );
+        r.track(&account()).await.unwrap();
+        r.run(&account(), BUDGET).await.unwrap();
+
+        let key = SubmissionKey("replay-after-limit-lower".into());
+        let admitted = r
+            .submit(
+                &account(),
+                Some(key.clone()),
+                payload.clone(),
+                SendOptions::default(),
+            )
+            .await
+            .expect("admitted under larger limit");
+        r.run(&account(), BUDGET).await.unwrap();
+        let sent_receipt = r
+            .submission(&account(), &admitted.key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent_receipt.state, SubmissionState::Sent);
+
+        // Rebuild runner over the same store with a lower max_message_bytes.
+        let lowered = sqlite_send_runner(store, UnusedTransport, lowered_limit);
+
+        // Identical replay with the existing key returns the stored receipt,
+        // NOT SendError::TooLarge.
+        let replayed = lowered
+            .submit(
+                &account(),
+                Some(key.clone()),
+                payload,
+                SendOptions::default(),
+            )
+            .await
+            .expect("replay keeps original receipt");
+        assert_eq!(replayed, sent_receipt);
+
+        // Conflicting payload on the existing key still returns KeyConflict.
+        let conflict = lowered
+            .submit(&account(), Some(key), bytes(2), SendOptions::default())
+            .await;
+        assert_eq!(conflict, Err(SendError::KeyConflict));
+
+        // A brand-new key with an oversized payload (lacking X-Mailtide-Id)
+        // still fails the size check BEFORE hashing / MIME scanning.
+        let new_oversized = vec![b'z'; lowered_limit + 1];
+        let err = lowered
+            .submit(
+                &account(),
+                Some(SubmissionKey("brand-new-key".into())),
+                new_oversized,
+                SendOptions::default(),
+            )
+            .await;
+        assert_eq!(
+            err,
+            Err(SendError::TooLarge {
+                limit: lowered_limit
+            })
+        );
+    });
+}
+
 struct AlwaysUnavailableBlobs;
 
 impl mailtide_io::blobs::BlobStore for AlwaysUnavailableBlobs {

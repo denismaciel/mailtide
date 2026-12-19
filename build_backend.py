@@ -23,7 +23,7 @@ import tomllib
 import zipfile
 from pathlib import Path
 
-import uv_build
+import uv_build  # ty: ignore[import-not-found]  # PEP 517 build-system dependency
 from packaging.tags import mac_platforms, sys_tags
 
 ROOT = Path(__file__).parent

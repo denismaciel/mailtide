@@ -380,9 +380,9 @@ class PartStream:
     def __iter__(self) -> PartStream: ...
     def __next__(self) -> bytes: ...
     def __enter__(self) -> PartStream: ...
-    def __exit__(self, *exc: object) -> bool: ...
+    def __exit__(self, *exc: object) -> Literal[False]: ...
     def __aenter__(self) -> Awaitable[PartStream]: ...
-    def __aexit__(self, *exc: object) -> Awaitable[bool]: ...
+    def __aexit__(self, *exc: object) -> Awaitable[Literal[False]]: ...
 
 @final
 class MessageView:
@@ -769,8 +769,9 @@ class Runner:
         self,
         account: str,
         message_ids: list[str] | None = None,
-        sample: int = 50,
         budget_s: float = 120.0,
+        *,
+        sample: int = 50,
     ) -> Awaitable[list[DriftResult]]: ...
     def notify(
         self, account: str, history_id: int, budget_s: float = 60.0
@@ -783,7 +784,7 @@ class Runner:
         account: str,
         query: str,
         *,
-        label_ids: list[str] = ...,
+        label_ids: Sequence[str] = ...,
         include_spam_trash: bool = False,
         limit: int = 100,
         page_token: str | None = None,
@@ -795,7 +796,7 @@ class Runner:
         account: str,
         query: str,
         *,
-        label_ids: list[str] = ...,
+        label_ids: Sequence[str] = ...,
         include_spam_trash: bool = False,
         limit: int = 100,
         page_token: str | None = None,
@@ -1000,8 +1001,9 @@ class BlockingRunner:
         self,
         account: str,
         message_ids: list[str] | None = None,
-        sample: int = 50,
         budget_s: float = 120.0,
+        *,
+        sample: int = 50,
     ) -> list[DriftResult]: ...
     def notify(self, account: str, history_id: int, budget_s: float = 60.0) -> NotifyResult: ...
     def resume(self, account: str) -> ResumeResult: ...
@@ -1012,7 +1014,7 @@ class BlockingRunner:
         account: str,
         query: str,
         *,
-        label_ids: list[str] = ...,
+        label_ids: Sequence[str] = ...,
         include_spam_trash: bool = False,
         limit: int = 100,
         page_token: str | None = None,
@@ -1024,7 +1026,7 @@ class BlockingRunner:
         account: str,
         query: str,
         *,
-        label_ids: list[str] = ...,
+        label_ids: Sequence[str] = ...,
         include_spam_trash: bool = False,
         limit: int = 100,
         page_token: str | None = None,

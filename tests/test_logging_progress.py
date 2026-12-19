@@ -49,12 +49,15 @@ def test_events_reach_the_host_logger_without_addresses(gmail: tuple[Mailbox, st
 
     finished = next(r for r in handler.records if r.getMessage() == "run finished")
     assert finished.levelno == logging.INFO
-    fields = finished.mailtide
+    fields = getattr(finished, "mailtide", {})
     assert fields["stop"] == "idle" and fields["commits"] >= 1 and fields["imported"] == 1
     assert isinstance(fields["duration_ms"], int)
     assert len(fields["account"]) == 16 and "@" not in fields["account"]
     requests = [r for r in handler.records if r.getMessage() == "gmail request"]
-    assert {r.mailtide["request"] for r in requests} >= {"list_labels", "import_message"}
+    assert {getattr(r, "mailtide", {})["request"] for r in requests} >= {
+        "list_labels",
+        "import_message",
+    }
     for record in handler.records:
         assert "alice" not in record.getMessage() + repr(getattr(record, "mailtide", {}))
     assert all(r.getMessage() for r in handler.records), "no dependency (sqlx) events"
@@ -81,7 +84,7 @@ def test_progress_reaches_the_callers_loop_and_context(gmail: tuple[Mailbox, str
     for i in range(6):
         mailbox.add(f"m{i}", ["INBOX"])
     mailbox.delay_s = 0.25  # a slow Gmail: the run lasts a few seconds
-    activity = contextvars.ContextVar("activity", default=None)
+    activity: contextvars.ContextVar[str | None] = contextvars.ContextVar("activity", default=None)
     seen: list[tuple[int, object, bool]] = []
 
     async def main() -> None:

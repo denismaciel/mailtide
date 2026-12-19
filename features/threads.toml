@@ -22,7 +22,7 @@ change = "modify"
 role = "Export the thread module"
 
 [[file]]
-path = "crates/mailtide/src/mirror.rs"
+path = "crates/mailtide/src/mirror/mod.rs"
 change = "modify"
 role = "AccountMirror::thread_members (also used by thread action admission) and AccountMirror::thread"
 
@@ -39,7 +39,7 @@ change = "modify"
 role = "threads over AccountMirror"
 
 [[file]]
-path = "crates/mailtide-store/src/sql.rs"
+path = "crates/mailtide-store/src/sql/mod.rs"
 change = "modify"
 role = "The next migration (the thread index); threads as one joined statement per chunk of ids, shared by Postgres and SQLite"
 
@@ -61,7 +61,7 @@ role = "Conformance cases for thread views"
 # ---------------------------------------------------------- driver, simulator
 
 [[file]]
-path = "crates/mailtide-io/src/runner.rs"
+path = "crates/mailtide-io/src/runner/mod.rs"
 change = "modify"
 role = "Runner::threads: a store read that claims nothing and calls nothing"
 
@@ -627,25 +627,25 @@ target = "crates/mailtide/src/thread.rs"
 name = "no_members_is_no_thread"
 covers = "The fold of an empty member list is None, which is how a deleted thread and an unknown id both read"
 
-# The mirror (crates/mailtide/src/mirror.rs)
+# The mirror (crates/mailtide/src/mirror/mod.rs)
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "a_thread_action_reaches_exactly_the_views_non_draft_messages"
 covers = "Admission and the view share thread_members: what a thread action targets is what message_count counts"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "a_reply_found_by_history_joins_its_thread_before_it_is_imported"
 covers = "The thread's labels and unread state change in the commit that discovers the reply; latest changes when the import commits"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "a_full_observation_in_another_thread_moves_the_message"
 covers = "Fail-safe for threads-thread-id-is-stable: the row follows the thread id of the newest full observation and leaves its old thread's view"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "an_empty_thread_id_is_never_a_thread"
 covers = "Fail-safe for threads-history-names-the-thread: rows whose thread id is empty are not grouped together, and a thread action on the empty id admits nothing"
 

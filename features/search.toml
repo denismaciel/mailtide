@@ -38,7 +38,7 @@ change = "modify"
 role = "Costs: messages.list 5, threads.list 10, labels.get 1"
 
 [[file]]
-path = "crates/mailtide/src/engine.rs"
+path = "crates/mailtide/src/engine/mod.rs"
 change = "modify"
 role = "Ignore Searched and LabelFetched: they never answer an engine command"
 
@@ -48,7 +48,7 @@ change = "modify"
 role = "Its Gmail refuses a search or label-get request: the engine never issues one, so search is not simulated (it has no state)"
 
 [[file]]
-path = "crates/mailtide/src/mirror.rs"
+path = "crates/mailtide/src/mirror/mod.rs"
 change = "modify"
 role = "AccountMirror::locate: row (imported or not), tombstone or absent, per id"
 
@@ -87,7 +87,7 @@ change = "modify"
 role = "locate over AccountMirror"
 
 [[file]]
-path = "crates/mailtide-store/src/sql.rs"
+path = "crates/mailtide-store/src/sql/mod.rs"
 change = "modify"
 role = "locate: two id-keyed reads (messages, tombstones) for at most 500 ids"
 
@@ -114,7 +114,7 @@ change = "new"
 role = "Runner::search and Runner::search_threads, SearchPage, ThreadSearchPage, SearchError"
 
 [[file]]
-path = "crates/mailtide-io/src/runner.rs"
+path = "crates/mailtide-io/src/runner/mod.rs"
 change = "modify"
 role = "Perform and decode the search request; its log name (the query is never logged). Shared groundwork: the unfenced driver-call pattern (one Gmail request through the quota gate outside the engine, with a command id of epoch 0 as drift does, and the caller's 400 or 403 kept away from the account-level block) is added by whichever of drafts, identities, label-edit, purge, search lands first"
 

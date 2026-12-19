@@ -168,4 +168,63 @@ mod tests {
             assert_eq!(winners, 1, "round {round}");
         }
     }
+
+    /// Concurrent `track_new` from separate connections leaves
+    /// `mailtide_generation` incremented by exactly 1.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_track_new_increments_generation_once() {
+        use mailtide::status::TrackOutcome;
+        let Ok(url) = std::env::var("MAILTIDE_TEST_POSTGRES_URL") else {
+            eprintln!("MAILTIDE_TEST_POSTGRES_URL not set; skipping");
+            return;
+        };
+        let _database = DATABASE.lock().await;
+        let setup = PostgresStore::connect(&url).await.expect("connect");
+        setup.migrate().await.expect("migrate");
+        for round in 0..5 {
+            let gen_before: u64 = setup
+                .inner
+                .text_for_tests(
+                    "SELECT CAST(generation AS TEXT) FROM mailtide_generation WHERE singleton = 1",
+                )
+                .await
+                .expect("gen before")
+                .parse()
+                .expect("u64");
+            let account = AccountId(format!("track{round}-{}@example.com", std::process::id()));
+            let mut handles = Vec::new();
+            for _ in 0..6 {
+                let url = url.clone();
+                let account = account.clone();
+                handles.push(tokio::spawn(async move {
+                    let store = PostgresStore::connect(&url).await.expect("connect");
+                    store.track_new(&account).await.expect("track_new")
+                }));
+            }
+            let mut tracked = Vec::new();
+            let mut already = 0usize;
+            for handle in handles {
+                match handle.await.expect("join") {
+                    TrackOutcome::Tracked { generation } => tracked.push(generation),
+                    TrackOutcome::AlreadyTracked => already += 1,
+                }
+            }
+            assert_eq!(tracked, vec![gen_before + 1], "round {round}");
+            assert_eq!(already, 5, "round {round}");
+            let gen_after: u64 = setup
+                .inner
+                .text_for_tests(
+                    "SELECT CAST(generation AS TEXT) FROM mailtide_generation WHERE singleton = 1",
+                )
+                .await
+                .expect("gen after")
+                .parse()
+                .expect("u64");
+            assert_eq!(
+                gen_after,
+                gen_before + 1,
+                "round {round}: concurrent track_new must increment mailtide_generation by 1"
+            );
+        }
+    }
 }

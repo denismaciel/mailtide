@@ -223,9 +223,7 @@ class Runner:
         verification, Gmail ahead of the mirror) are not. Fetches go through
         the quota gate like a sync's, waiting out deferrals within
         ``budget_s``; any left over are reported as ``deferred``."""
-        if message_ids is None:
-            message_ids = await self._sample(account, sample)
-        return await self._core.drift(account, message_ids, budget_s=budget_s)
+        return await self._core.drift(account, message_ids, budget_s=budget_s, sample=sample)
 
     async def _sample(self, account: str, size: int) -> list[str]:
         if size <= 0:

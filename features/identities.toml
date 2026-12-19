@@ -62,7 +62,7 @@ change = "modify"
 role = "Account-level RefreshSettings job; its claim carries each kind's generation. Shared groundwork: the account-level job kind (a mailtide_jobs row with an empty message key) is added by whichever of drafts, identities lands first"
 
 [[file]]
-path = "crates/mailtide/src/mirror.rs"
+path = "crates/mailtide/src/mirror/mod.rs"
 change = "modify"
 role = "Settings rows in AccountMirror; apply SettingsOp with the shared rules; the account record keeps settings_refreshed_at; record_setting enqueues RefreshSettings after a lost answer"
 
@@ -82,7 +82,7 @@ change = "modify"
 role = "StoreSnapshot carries when the settings were last refreshed, as it carries labels_refreshed_at"
 
 [[file]]
-path = "crates/mailtide/src/engine.rs"
+path = "crates/mailtide/src/engine/mod.rs"
 change = "modify"
 role = "Run RefreshSettings: five reads, one commit; the periodic schedule, in the shape of the label refresh this file already has (LabelRefresh, pump_labels): due from the persisted settings_refreshed_at, enqueued at once on start when that is settings_refresh old or unset, else on the Settings timer; a refused read never blocks the account"
 
@@ -126,7 +126,7 @@ change = "modify"
 role = "Settings methods over AccountMirror"
 
 [[file]]
-path = "crates/mailtide-store/src/sql.rs"
+path = "crates/mailtide-store/src/sql/mod.rs"
 change = "modify"
 role = "The next migration: table mailtide_settings (account, kind, value, generation, fetched_at, problem) and the column mailtide_accounts.settings_refreshed_at (nothing is added to the sync column); load and write the rows a commit touches; forget deletes them"
 
@@ -143,7 +143,7 @@ change = "new"
 role = "Runner settings methods: identities, vacation, filters, forwarding, settings_status, refresh_settings, check_sender, update_identity, set_vacation, create_filter, delete_filter; SettingsError and SenderError"
 
 [[file]]
-path = "crates/mailtide-io/src/runner.rs"
+path = "crates/mailtide-io/src/runner/mod.rs"
 change = "modify"
 role = "Perform and decode settings requests; refuse settings writes in read-only mode. Shared groundwork: the unfenced driver-call pattern (one Gmail request through the quota gate outside the engine, with a command id of epoch 0 as drift does, and the caller's 400 or 403 kept away from the account-level block) is added by whichever of drafts, identities, label-edit, purge, search lands first"
 
@@ -760,32 +760,32 @@ name = "an_invalid_vacation_is_refused_before_any_call"
 covers = "Enabled with neither subject nor body, or from_date not before to_date: Invalid naming the field"
 
 [[test]]
-target = "crates/mailtide/src/engine.rs"
+target = "crates/mailtide/src/engine/mod.rs"
 name = "a_starting_engine_refreshes_settings_never_read_or_an_interval_old"
 covers = "A new account and an account tracked before this feature (settings_refreshed_at unset), or one last refreshed settings_refresh ago, get one RefreshSettings job at start; one refreshed more recently gets the Settings timer for when it will be due; an existing job is left as it is"
 
 [[test]]
-target = "crates/mailtide/src/engine.rs"
+target = "crates/mailtide/src/engine/mod.rs"
 name = "a_settings_refresh_reads_five_settings_and_commits_once"
 covers = "The claimed job issues the five reads at live priority and one commit carrying four observations with the generations from the claim"
 
 [[test]]
-target = "crates/mailtide/src/engine.rs"
+target = "crates/mailtide/src/engine/mod.rs"
 name = "a_finished_settings_refresh_is_due_again_after_the_interval"
 covers = "The finishing commit records settings_refreshed_at and the Settings timer is set for now + settings_refresh; the schedule survives a restart because the time is persisted, and a host that starts a run every few seconds refreshes once per interval"
 
 [[test]]
-target = "crates/mailtide/src/engine.rs"
+target = "crates/mailtide/src/engine/mod.rs"
 name = "a_transient_failure_retries_the_refresh_and_applies_nothing"
 covers = "A 5xx or 429 on any of the five reads finishes the job as Retry with backoff; no observation is committed"
 
 [[test]]
-target = "crates/mailtide/src/engine.rs"
+target = "crates/mailtide/src/engine/mod.rs"
 name = "a_refused_settings_read_never_blocks_the_account"
 covers = "403 or 400 on one read: that kind is observed as Unavailable, the other kinds apply, the refresh time is recorded so the next one is an interval away, and the sync state stays Live"
 
 [[test]]
-target = "crates/mailtide/src/engine.rs"
+target = "crates/mailtide/src/engine/mod.rs"
 name = "a_fenced_observation_refreshes_again_soon"
 covers = "When the store skipped an observation because a local write moved the generation, the next refresh is due after one minute, not the full interval"
 

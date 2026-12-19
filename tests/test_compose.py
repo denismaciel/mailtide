@@ -1,6 +1,7 @@
 import ast
 import re
 from pathlib import Path
+from typing import Any
 
 import mailtide
 import pytest
@@ -9,8 +10,8 @@ from mailtide import Address, Attachment, OutgoingMessage
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
 
 
-def message(**fields: object) -> OutgoingMessage:
-    defaults: dict[str, object] = {
+def message(**fields: Any) -> OutgoingMessage:
+    defaults: dict[str, Any] = {
         "to": [Address("bob@example.org", "Bob")],
         "subject": "Fleet policy",
         "text": "Hello Bob\r\n",
@@ -99,7 +100,7 @@ def test_a_draft_needs_no_recipient() -> None:
         mailtide.compose_message(message(to=[]))
     assert (raised.value.field, raised.value.reason) == ("recipients", "is missing")
     with pytest.raises(ValueError, match="purpose"):
-        mailtide.compose_message(message(), purpose="later")
+        mailtide.compose_message(message(), purpose="later")  # ty: ignore[invalid-argument-type]
 
 
 def test_parsed_attachments_can_be_composed_again() -> None:
@@ -160,7 +161,7 @@ def stub_keywords() -> list[str]:
 def test_outgoing_message_takes_every_documented_keyword() -> None:
     image = Attachment("image/png", PNG, content_id="logo")
     pdf = Attachment("application/pdf", b"%PDF", filename="quote.pdf")
-    values: dict[str, object] = {
+    values: dict[str, Any] = {
         "sender": Address("assistant@example.com"),
         "reply_to": [Address("team@example.com", "Team")],
         "to": [Address("bob@example.org")],
@@ -195,4 +196,4 @@ def test_outgoing_message_takes_every_documented_keyword() -> None:
 
 def test_outgoing_message_refuses_an_unknown_keyword() -> None:
     with pytest.raises(TypeError, match="subjet"):
-        OutgoingMessage("ann@example.com", subjet="typo")
+        OutgoingMessage("ann@example.com", subjet="typo")  # ty: ignore[unknown-argument]

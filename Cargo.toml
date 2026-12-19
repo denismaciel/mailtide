@@ -10,6 +10,24 @@ rust-version = "1.100"
 repository = "https://github.com/denismaciel/mailtide"
 authors = ["Denis Maciel <denispmaciel@gmail.com>"]
 
+[workspace.dependencies]
+mailtide = { path = "crates/mailtide", version = "0.4.0" }
+mailtide-fake = { path = "crates/mailtide-fake", version = "0.4.0" }
+mailtide-gmail = { path = "crates/mailtide-gmail", version = "0.4.0" }
+mailtide-io = { path = "crates/mailtide-io", version = "0.4.0" }
+mailtide-mime = { path = "crates/mailtide-mime", version = "0.4.0" }
+mailtide-store = { path = "crates/mailtide-store", version = "0.4.0" }
+base64 = "0.23"
+bytes = "1"
+getrandom = "0.4"
+reqwest = { version = "0.13", default-features = false }
+serde = "1"
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false }
+tokio = "1"
+tracing = "0.1"
+url = "2"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
@@ -20,3 +38,7 @@ missing_errors_doc = "allow"
 # Sync impls of async traits (memory store, test fakes) are intended.
 unused_async_trait_impl = "allow"
 assert_is_empty = "allow"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

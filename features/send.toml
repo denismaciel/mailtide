@@ -52,7 +52,7 @@ change = "modify"
 role = "SendSubmissions reuses drafts' account-level job shape. Its claim describes one due raw row or maintenance operation."
 
 [[file]]
-path = "crates/mailtide/src/mirror.rs"
+path = "crates/mailtide/src/mirror/mod.rs"
 change = "modify"
 role = "Raw submission and token reservations, claim/cancel, due confirmation expiry, and integration with drafts' BeginSend and shared SENT import hook"
 
@@ -62,7 +62,7 @@ change = "modify"
 role = "SubmissionChanged feed entry for raw submission transitions"
 
 [[file]]
-path = "crates/mailtide/src/engine.rs"
+path = "crates/mailtide/src/engine/mod.rs"
 change = "modify"
 role = "Dispatch raw work only after the marker commits; schedule deadlines and cleanup and wake normal history after possible send"
 
@@ -116,7 +116,7 @@ change = "modify"
 role = "Submission methods and account offboarding over AccountMirror"
 
 [[file]]
-path = "crates/mailtide-store/src/sql.rs"
+path = "crates/mailtide-store/src/sql/mod.rs"
 change = "modify"
 role = "Next free migration, raw submission and token tables, due index, account-level job, transactional claim/confirmation and account cleanup"
 
@@ -138,7 +138,7 @@ change = "modify"
 role = "Shared with drafts at this base. Surface BeginSend token collision through draft validation after drafts lands."
 
 [[file]]
-path = "crates/mailtide-io/src/runner.rs"
+path = "crates/mailtide-io/src/runner/mod.rs"
 change = "modify"
 role = "Classify the request as a write, decode its receipt, and execute claimed work through bounded detailed direct calls"
 
@@ -1177,7 +1177,7 @@ covers = "The resolved thread id is stored at admission; later source deletion d
 
 # crates/mailtide/src/invariants.rs
 
-# crates/mailtide/src/engine.rs
+# crates/mailtide/src/engine/mod.rs
 
 [[test]]
 target = "crates/mailtide-io/tests/send.rs"
@@ -1211,7 +1211,7 @@ name = "the_public_call_refuses_every_write_before_any_token_or_quota"
 covers = "An attempt to bypass admission through the read-only direct API spends no credentials, quota or wire request"
 
 [[test]]
-target = "crates/mailtide-io/src/runner.rs"
+target = "crates/mailtide-io/src/runner/mod.rs"
 name = "raw_send_keeps_its_disposition_when_quota_cleanup_fails"
 covers = "The bounded detailed direct call retains the raw receipt, definitive refusal or unknown outcome even when releasing a lease or installing cooldown fails"
 

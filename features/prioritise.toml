@@ -14,7 +14,7 @@ change = "modify"
 role = "The pure rule `prioritise(job, now)`, the `Prioritised` outcome, PRIORITISE_MAX_IDS and FOREGROUND_IMPORT_CAP"
 
 [[file]]
-path = "crates/mailtide/src/mirror.rs"
+path = "crates/mailtide/src/mirror/mod.rs"
 change = "modify"
 role = "AccountMirror::prioritise: sort each id into queued, imported, unknown, blocked or over_limit and raise the jobs it may"
 
@@ -24,7 +24,7 @@ change = "modify"
 role = "Violation::PriorityLowered: outside a claim's finish, a job's class never goes down"
 
 [[file]]
-path = "crates/mailtide/src/engine.rs"
+path = "crates/mailtide/src/engine/mod.rs"
 change = "modify"
 role = "A test only: the engine sends a job raised behind its back in the job's class (no engine change)"
 
@@ -41,7 +41,7 @@ change = "modify"
 role = "Delegate to the mirror under the store lock"
 
 [[file]]
-path = "crates/mailtide-store/src/sql.rs"
+path = "crates/mailtide-store/src/sql/mod.rs"
 change = "modify"
 role = "Under the account row lock: read the ids' rows and import jobs, count Foreground imports, update the raised jobs. No schema change"
 
@@ -53,7 +53,7 @@ role = "Conformance cases for the rule, the caps, the missing fence and claim or
 # ---------------------------------------------------------------------- driver
 
 [[file]]
-path = "crates/mailtide-io/src/runner.rs"
+path = "crates/mailtide-io/src/runner/mod.rs"
 change = "modify"
 role = "Runner::prioritise: validate the id count, call the store with the runner's clock; allowed in read-only mode"
 
@@ -159,27 +159,27 @@ name = "prioritising_a_running_or_foreground_job_changes_only_what_is_lower"
 covers = "A running job keeps its claim and state and gets the class for its next attempt; a Foreground job is returned unchanged"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "each_id_is_reported_in_exactly_one_group"
 covers = "queued (job raised or already Foreground), imported (content stored), unknown (no row, or tombstoned), blocked (job parked), over_limit; duplicates in the request collapse"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "the_foreground_import_cap_counts_jobs_already_raised"
 covers = "With FOREGROUND_IMPORT_CAP - 1 Foreground imports queued, two new ids yield one queued and one over_limit, in request order; once one finishes the other can be raised"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "prioritising_writes_no_feed_entry_and_keeps_the_state"
 covers = "The change log, the account's seq and every message row are untouched: state strings do not move"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "a_prioritised_import_is_claimed_before_live_and_backfill_work"
 covers = "With Backfill, Live and one raised import ready, a claim of 1 returns the raised import; a claim with floor Foreground returns it too"
 
 [[test]]
-target = "crates/mailtide/src/engine.rs"
+target = "crates/mailtide/src/engine/mod.rs"
 name = "a_prioritised_import_is_requested_in_the_foreground_class"
 covers = "The engine's next claim after the store write issues ImportMessage with Priority::Foreground and cost 60, while Backfill is held back by a deferral"
 

@@ -379,14 +379,14 @@ impl AccountMirror {
         }
     }
 
-    fn next_submission(&self) -> Option<(Timestamp, &SubmissionKey)> {
+    pub(crate) fn next_submission(&self) -> Option<(Timestamp, &SubmissionKey)> {
         self.submissions
             .iter()
             .filter_map(|(key, row)| row.due_at.map(|at| (at, key)))
             .min()
     }
 
-    fn enqueue_submission(&mut self, at: Timestamp) {
+    pub(crate) fn enqueue_submission(&mut self, at: Timestamp) {
         let kind = JobKind::SendSubmissions;
         if let Some(crate::jobs::Job {
             state: JobState::Ready { due_at },

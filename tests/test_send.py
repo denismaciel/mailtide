@@ -102,7 +102,8 @@ def test_scheduled_send_is_delivered_by_run(tmp_path) -> None:
         clock.advance(1)
         restarted = mailtide.BlockingRunner(config, tokens, clock=clock)
         restarted.run(ACCOUNT, budget_s=5)
-        assert restarted.submission(ACCOUNT, row.key).state == "sent"
+        sub = restarted.submission(ACCOUNT, row.key)
+        assert sub is not None and sub.state == "sent"
         assert gmail.mailbox.send_calls == 1
 
 
@@ -161,6 +162,7 @@ def test_reply_plan_and_forward_plan() -> None:
         assert reply.subject == "Re: Reply"
         assert reply.in_reply_to == "<client@example.com>"
         assert reply.to[0].email == "bob@example.com"
+        assert reply.quote_text is not None
         assert mailtide.quote_plain(reply.quote_text) == "> Plain body\n"
         assert forward.subject == "Fwd: Reply"
         assert forward.original.from_[0].email == ACCOUNT
@@ -176,7 +178,8 @@ def test_blocking_runner_has_the_send_methods() -> None:
     with FakeGmail() as gmail:
         runner = blocking(gmail)
         row = runner.submit(ACCOUNT, outgoing(), key="host-key")
-        assert runner.submission(ACCOUNT, "host-key").tracking_id == row.tracking_id
+        sub = runner.submission(ACCOUNT, "host-key")
+        assert sub is not None and sub.tracking_id == row.tracking_id
         assert [value.key for value in runner.submissions(ACCOUNT, states=["pending"])] == [
             "host-key"
         ]

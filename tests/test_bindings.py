@@ -40,6 +40,7 @@ def test_empty_account_has_no_changes() -> None:
     runner.migrate()
     runner.track("alice@example.com")
     page = runner.changes(ACCOUNT)
+    assert isinstance(page, mailtide.ChangePage)
     assert page.changes == []
     assert not page.has_more
 
@@ -123,6 +124,27 @@ def test_blocking_runner_drift_samples_mirrored_messages() -> None:
         assert len({r.message_id for r in sampled}) == 2
         assert {r.verdict for r in sampled} == {"matches"}
         assert runner.drift(ACCOUNT, sample=0) == []
+
+
+def test_blocking_runner_drift_accepts_positional_budget_s_and_keyword_sample() -> None:
+    with FakeGmail() as gmail:
+        for mid in ["a", "b", "c"]:
+            gmail.add(mid, ["INBOX"])
+        runner = mailtide.BlockingRunner(make_config(gmail.origin), tokens)
+        runner.migrate()
+        runner.track(ACCOUNT)
+        runner.run(ACCOUNT, budget_s=30)
+
+        results = runner.drift(ACCOUNT, ["a", "b"], 5.0)
+        assert [r.message_id for r in results] == ["a", "b"]
+        assert {r.verdict for r in results} == {"matches"}
+
+        with pytest.raises(ValueError, match="budget_s"):
+            runner.drift(ACCOUNT, ["a"], -1.0)
+
+        sampled = runner.drift(ACCOUNT, sample=2)
+        assert len(sampled) == 2
+        assert {r.verdict for r in sampled} == {"matches"}
 
 
 def test_async_runner_sample_handles_non_positive_and_bounds_size() -> None:

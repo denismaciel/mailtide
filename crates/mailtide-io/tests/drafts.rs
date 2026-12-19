@@ -981,7 +981,7 @@ fn draft_writes_are_refused_in_read_only_mode() {
 fn a_deferred_draft_write_sends_nothing() {
     block_on(async {
         let budget = Budget {
-            account_per_minute: 0,
+            account_per_minute: 1,
             ..Budget::GMAIL_DEFAULT
         };
         let (runner, setup) = runner_with(Access::ReadWrite, budget);

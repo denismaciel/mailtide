@@ -69,7 +69,8 @@ def test_status_admit_resume_forget(gmail: tuple[Mailbox, str]) -> None:
 
     # Reading status never claims the account.
     epoch = status.epoch
-    assert runner.status(ACCOUNT).epoch == epoch
+    checked = runner.status(ACCOUNT)
+    assert checked is not None and checked.epoch == epoch
 
     # Admit without delivering: visible at once, delivered by the next run.
     assert runner.admit(ACCOUNT, "archive", message_ids=["m1"]) == 1
@@ -77,7 +78,8 @@ def test_status_admit_resume_forget(gmail: tuple[Mailbox, str]) -> None:
     [view] = runner.messages(ACCOUNT, ["m1"])
     assert view.labels == ["UNREAD"] and view.pending_actions == 1
     assert mailbox.messages["m1"]["labels"] == ["INBOX", "UNREAD"]
-    assert runner.status(ACCOUNT).actions_pending == 1
+    pending = runner.status(ACCOUNT)
+    assert pending is not None and pending.actions_pending == 1
     runner.run(ACCOUNT, budget_s=30)
     assert mailbox.messages["m1"]["labels"] == ["UNREAD"]
 
@@ -137,14 +139,20 @@ def test_a_resumed_account_syncs_again(gmail: tuple[Mailbox, str]) -> None:
     runner.track("alice@example.com")
     assert runner.run(ACCOUNT, budget_s=10).stop == "blocked"
     status = runner.status(ACCOUNT)
-    assert status.phase == "blocked" and "delegation_revoked" in status.blocked
+    assert (
+        status is not None
+        and status.phase == "blocked"
+        and status.blocked is not None
+        and "delegation_revoked" in status.blocked
+    )
     assert runner.run(ACCOUNT, budget_s=10).stop == "blocked"
 
     revoked["on"] = False  # the operator fixed delegation
     resumed = runner.resume(ACCOUNT)
     assert (resumed.outcome, resumed.phase) == ("resumed", "bootstrapping")
     assert runner.run(ACCOUNT, budget_s=30).stop == "idle"
-    assert runner.status(ACCOUNT).messages == 1
+    after_resume = runner.status(ACCOUNT)
+    assert after_resume is not None and after_resume.messages == 1
 
 
 def test_missing_gmail_scope_blocks_instead_of_looping(gmail: tuple[Mailbox, str]) -> None:
@@ -157,7 +165,8 @@ def test_missing_gmail_scope_blocks_instead_of_looping(gmail: tuple[Mailbox, str
     assert outcome.stop == "blocked"
     assert outcome.blocked is not None and outcome.blocked.startswith("api_access_denied")
     assert mailbox.requests <= 2, f"no retry loop ({mailbox.requests} requests)"
-    assert runner.status(ACCOUNT).phase == "blocked"
+    blocked_status = runner.status(ACCOUNT)
+    assert blocked_status is not None and blocked_status.phase == "blocked"
 
 
 def test_an_invalid_label_change_is_rejected_when_built(gmail: tuple[Mailbox, str]) -> None:
@@ -215,7 +224,9 @@ def test_a_state_from_before_forget_is_too_old(gmail: tuple[Mailbox, str]) -> No
     runner.migrate()
     runner.track("dave@example.com")
     runner.run("dave@example.com", budget_s=30)
-    old = runner.changes("dave@example.com").next
+    first_page = runner.changes("dave@example.com")
+    assert isinstance(first_page, mailtide.ChangePage)
+    old = first_page.next
     runner.forget("dave@example.com")
     clock.advance(1)
     runner.track("dave@example.com")
@@ -252,7 +263,9 @@ def test_prioritise_then_the_feed_reports_the_import(gmail: tuple[Mailbox, str])
     waiting = [v.id for v in runner.messages(ACCOUNT, list(mailbox.messages)) if v.content is None]
     assert len(waiting) >= 5, "the quota holds the backlog back"
     opened = waiting[0]
-    since = runner.changes(ACCOUNT).next
+    before_page = runner.changes(ACCOUNT)
+    assert isinstance(before_page, mailtide.ChangePage)
+    since = before_page.next
 
     result = runner.prioritise(ACCOUNT, [opened])
     assert isinstance(result, mailtide.PrioritiseResult)

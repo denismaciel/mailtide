@@ -145,6 +145,35 @@ fn fingerprint(content: &str, options: &SendOptions) -> String {
     digest(&data)
 }
 
+async fn verify_replay(
+    row: SubmissionRow,
+    raw: Vec<u8>,
+    options: &SendOptions,
+) -> Result<Submission, SendError> {
+    let content_digest = tokio::task::spawn_blocking(move || digest(&raw))
+        .await
+        .map_err(|_| SendError::Run(RunError::Invariant("submission digest task panicked")))?;
+    if row.fingerprint == fingerprint(&content_digest, options) {
+        Ok(row.view)
+    } else {
+        Err(SendError::KeyConflict)
+    }
+}
+
+async fn inspect_submission(
+    raw: Vec<u8>,
+    key: Option<SubmissionKey>,
+) -> Result<(Vec<u8>, SubmissionKey, String, String, bool), SendError> {
+    tokio::task::spawn_blocking(move || {
+        let (key, tracking_id) = key_and_token(&raw, key)?;
+        let content_digest = digest(&raw);
+        let has_recipient = mailtide_mime::has_send_recipient(&raw);
+        Ok::<_, SendError>((raw, key, tracking_id, content_digest, has_recipient))
+    })
+    .await
+    .map_err(|_| SendError::Run(RunError::Invariant("submission inspect task panicked")))?
+}
+
 impl<S, B, T, Q, A> Runner<S, B, T, Q, A>
 where
     S: Store,
@@ -196,29 +225,21 @@ where
             return Err(SendError::ReadOnly);
         }
         let generation = self.submission_generation(account).await?;
+        if let Some(ref existing_key) = key
+            && !existing_key.0.is_empty()
+            && let Some(row) = self.fetch_submission(account, existing_key).await?
+        {
+            return verify_replay(row, raw, &options).await;
+        }
         let limit = self.config.writes.max_message_bytes;
         if raw.len() > limit {
             return Err(SendError::TooLarge { limit });
         }
+        let derived_key = key.is_none();
         let (raw, key, tracking_id, content_digest, has_recipient) =
-            tokio::task::spawn_blocking(move || {
-                let (key, tracking_id) = key_and_token(&raw, key)?;
-                let content_digest = digest(&raw);
-                let has_recipient = mailtide_mime::has_send_recipient(&raw);
-                Ok::<_, SendError>((raw, key, tracking_id, content_digest, has_recipient))
-            })
-            .await
-            .map_err(|_| {
-                SendError::Run(RunError::Invariant("submission inspect task panicked"))
-            })??;
+            inspect_submission(raw, key).await?;
         let fingerprint = fingerprint(&content_digest, &options);
-        if let Some(row) = self
-            .store()
-            .submission(account, &key)
-            .await
-            .map_err(RunError::Store)
-            .map_err(SendError::Run)?
-        {
+        if derived_key && let Some(row) = self.fetch_submission(account, &key).await? {
             return if row.fingerprint == fingerprint {
                 Ok(row.view)
             } else {
@@ -408,6 +429,18 @@ where
             Err(BlobError::NotFound) => Err(SendError::OriginalUnavailable),
             Err(error) => Err(SendError::Run(RunError::Blobs(format!("{error:?}")))),
         }
+    }
+
+    async fn fetch_submission(
+        &self,
+        account: &AccountId,
+        key: &SubmissionKey,
+    ) -> Result<Option<SubmissionRow>, SendError> {
+        self.store()
+            .submission(account, key)
+            .await
+            .map_err(RunError::Store)
+            .map_err(SendError::Run)
     }
 
     async fn submission_generation(&self, account: &AccountId) -> Result<u64, SendError> {

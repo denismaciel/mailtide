@@ -16,7 +16,7 @@ change = "modify"
 role = "ConsumerName (validated), ConsumerCursor, Retention, AckOutcome, and the pure rule `compaction_target`"
 
 [[file]]
-path = "crates/mailtide/src/mirror.rs"
+path = "crates/mailtide/src/mirror/mod.rs"
 change = "modify"
 role = "AccountMirror.consumers; ack, drop_consumer and compact by Retention over the shared rule"
 
@@ -38,7 +38,7 @@ change = "modify"
 role = "The consumer methods over AccountMirror"
 
 [[file]]
-path = "crates/mailtide-store/src/sql.rs"
+path = "crates/mailtide-store/src/sql/mod.rs"
 change = "modify"
 role = "The next migration: table mailtide_consumers; ack, list, drop and compaction under the account row lock; forget deletes the account's cursors"
 
@@ -50,7 +50,7 @@ role = "Conformance cases for cursors, the compaction rule, the idle cap and for
 # ---------------------------------------------------------------------- driver
 
 [[file]]
-path = "crates/mailtide-io/src/runner.rs"
+path = "crates/mailtide-io/src/runner/mod.rs"
 change = "modify"
 role = "Runner::ack, ::consumers, ::drop_consumer and ::compact, which supply the runner's clock"
 # The crate re-exports no core types: Runner's methods take and return
@@ -177,22 +177,22 @@ name = "a_lost_cursor_never_holds_the_log"
 covers = "A cursor already behind the floor is not counted, so it cannot pin compaction at the floor for ever"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "ack_sets_the_position_and_the_time"
 covers = "A first ack registers the consumer; a later ack moves it, also backwards if the position is still held; seen_at is the time given"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "an_ack_behind_the_floor_is_too_old_and_stores_nothing"
 covers = "Position before the floor, or inside the floor commit: AckOutcome::TooOld with the oldest position; the cursor is unchanged or absent"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "a_consumer_at_the_head_is_seen_by_compaction"
 covers = "A caught-up consumer that never acks again in a quiet mailbox has seen_at refreshed by each compaction, so its idle clock starts when it first falls behind"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "the_number_of_consumers_per_account_is_bounded"
 covers = "The 17th distinct name is refused with TooManyConsumers; acking an existing name still works; dropping one frees a place"
 

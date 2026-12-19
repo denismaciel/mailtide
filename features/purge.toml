@@ -34,7 +34,7 @@ change = "modify"
 role = "Costs of messages.delete and messages.batchDelete; PURGE_BATCH_THRESHOLD"
 
 [[file]]
-path = "crates/mailtide/src/mirror.rs"
+path = "crates/mailtide/src/mirror/mod.rs"
 change = "modify"
 role = "record_deleted: tombstones from history evidence outside an engine commit, through the existing tombstone rule; a repeated tombstone logs nothing; message ids by label"
 
@@ -73,7 +73,7 @@ change = "modify"
 role = "The two methods over AccountMirror"
 
 [[file]]
-path = "crates/mailtide-store/src/sql.rs"
+path = "crates/mailtide-store/src/sql/mod.rs"
 change = "modify"
 role = "The two methods in SQL; no schema change"
 
@@ -90,7 +90,7 @@ change = "new"
 role = "Runner::purge and Runner::empty: policy, the history read before and after, the delete calls, the record; PurgeError"
 
 [[file]]
-path = "crates/mailtide-io/src/runner.rs"
+path = "crates/mailtide-io/src/runner/mod.rs"
 change = "modify"
 role = "The purge ceiling (Runner::with_purge, off by default); perform delete requests. Review ruling, landed with label-edit: the public Runner::call_gmail only reads; purges go through pub(crate) direct_call. Dispatch checks the age and budget; returns the HTTP disposition alongside quota cleanup"
 
@@ -199,7 +199,7 @@ change = "modify"
 role = "User-facing purge guarantees and limits"
 
 [[file]]
-path = "crates/mailtide/src/engine.rs"
+path = "crates/mailtide/src/engine/mod.rs"
 change = "modify"
 role = "The engine does not issue or consume direct delete results"
 
@@ -537,12 +537,12 @@ name = "only_a_messages_deleted_record_confirms_a_purge"
 covers = "PurgeScan after the delete: ids with a messagesDeleted record are purged, the rest are sent"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "a_recorded_deletion_is_a_tombstone_like_any_other"
 covers = "record_deleted removes the row, keeps the tombstone, logs MessageDeleted with the last thread and labels, cancels jobs and intents and schedules the blob cleanup"
 
 [[test]]
-target = "crates/mailtide/src/mirror.rs"
+target = "crates/mailtide/src/mirror/mod.rs"
 name = "history_replaying_a_recorded_deletion_logs_nothing"
 covers = "The sync later reads the same messagesDeleted record: no second MessageDeleted entry"
 
@@ -669,7 +669,7 @@ name = "the_public_call_refuses_every_write_before_any_token_or_quota"
 covers = "label-edit's test of the shared ruling, extended with DeleteMessage and BatchDeleteMessages: the public call_gmail refuses them on a default runner (purge off) before any token or quota"
 
 [[test]]
-target = "crates/mailtide-io/src/runner.rs"
+target = "crates/mailtide-io/src/runner/mod.rs"
 name = "read_only_mode_refuses_a_direct_write_before_any_token_or_quota"
 covers = "direct_call, the features' path, still refuses a delete in read-only mode before any token or quota"
 
@@ -836,12 +836,12 @@ name = "an_http2_refused_stream_does_not_issue_a_second_wire_request"
 covers = "HTTP/2 NACKs are returned without transport replay"
 
 [[test]]
-target = "crates/mailtide-io/src/runner.rs"
+target = "crates/mailtide-io/src/runner/mod.rs"
 name = "release_failure_keeps_the_answer_or_unknown_disposition"
 covers = "A quota release failure preserves the direct call's response or unknown outcome"
 
 [[test]]
-target = "crates/mailtide-io/src/runner.rs"
+target = "crates/mailtide-io/src/runner/mod.rs"
 name = "cooldown_failure_keeps_the_rate_limit_disposition"
 covers = "The quota cooldown failure and 429 disposition are both available"
 

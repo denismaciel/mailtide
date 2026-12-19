@@ -1487,4 +1487,68 @@ mod tests {
         assert_eq!(status.pending_imports, 1);
         assert!(status.jobs.ready >= 1);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_track_new_increments_generation_once() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "mailtide-track-race-{}-{nanos}.db",
+            std::process::id()
+        ));
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let store = SqliteStore::connect(&url).await.expect("store");
+        store.migrate().await.expect("migrate");
+
+        let gen_before: u64 = store
+            .inner
+            .text_for_tests(
+                "SELECT CAST(generation AS TEXT) FROM mailtide_generation WHERE singleton = 1",
+            )
+            .await
+            .expect("gen before")
+            .parse()
+            .expect("u64");
+
+        let account = AccountId("race@example.com".into());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let store = store.clone();
+            let account = account.clone();
+            handles.push(tokio::spawn(async move {
+                store.track_new(&account).await.expect("track_new")
+            }));
+        }
+
+        let mut tracked = Vec::new();
+        let mut already = 0usize;
+        for handle in handles {
+            match handle.await.expect("join") {
+                mailtide::status::TrackOutcome::Tracked { generation } => tracked.push(generation),
+                mailtide::status::TrackOutcome::AlreadyTracked => already += 1,
+            }
+        }
+        assert_eq!(tracked, vec![gen_before + 1]);
+        assert_eq!(already, 7);
+
+        let gen_after: u64 = store
+            .inner
+            .text_for_tests(
+                "SELECT CAST(generation AS TEXT) FROM mailtide_generation WHERE singleton = 1",
+            )
+            .await
+            .expect("gen after")
+            .parse()
+            .expect("u64");
+        assert_eq!(
+            gen_after,
+            gen_before + 1,
+            "concurrent track_new must increment mailtide_generation by exactly 1"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
 }

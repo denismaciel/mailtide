@@ -74,7 +74,7 @@ select = ["E", "F", "I", "UP", "B"]
 python-version = "3.12"
 
 [tool.ty.src]
-include = ["python"]
+include = ["python", "tests", "build_backend.py", "scripts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

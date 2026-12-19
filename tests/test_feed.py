@@ -29,6 +29,14 @@ def describe(change: mailtide.Change) -> str:
             return "label definitions"
         case mailtide.FactsRefreshed():
             return f"facts {change.id}"
+        case mailtide.DraftSaved():
+            return f"draft saved {change.draft_id}"
+        case mailtide.DraftRemoved():
+            return f"draft removed {change.draft_id}"
+        case mailtide.DraftSent():
+            return f"draft sent {change.draft_id}"
+        case mailtide.SubmissionChanged():
+            return f"submission {change.submission.key}"
         case _:
             assert_never(change)
 

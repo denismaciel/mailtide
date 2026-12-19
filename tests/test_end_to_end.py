@@ -26,9 +26,11 @@ def test_bootstrap_import_and_follow(gmail: tuple[Mailbox, str]) -> None:
     assert outcome.status is not None and outcome.status.phase == "live"
     assert outcome.imported == 2
     raw = runner.read_blob(ACCOUNT, "m2")
-    assert mailtide.parse_message(raw).text.strip() == "Body of m2"
+    parsed = mailtide.parse_message(raw)
+    assert parsed.text is not None and parsed.text.strip() == "Body of m2"
 
     page = runner.changes(ACCOUNT)
+    assert isinstance(page, mailtide.ChangePage)
     assert page.changes
     mailbox.add("m3", ["INBOX"])
     outcome = runner.run(ACCOUNT, budget_s=30)
@@ -36,6 +38,7 @@ def test_bootstrap_import_and_follow(gmail: tuple[Mailbox, str]) -> None:
     assert outcome.cursor_after == 3
     assert outcome.imported == 1
     later = runner.changes(ACCOUNT, since=page.next)
+    assert isinstance(later, mailtide.ChangePage)
     imported = [c for c in later.changes if isinstance(c, mailtide.MessageImported)]
     assert [c.id for c in imported] == ["m3"]
 
@@ -63,7 +66,7 @@ def test_actions_overlay_deliver_and_settle(gmail: tuple[Mailbox, str]) -> None:
     assert view.pending_actions == 0
 
     with pytest.raises(ValueError):
-        runner.act(ACCOUNT, "explode", message_ids=["m1"])
+        runner.act(ACCOUNT, "explode", message_ids=["m1"])  # ty: ignore[invalid-argument-type]
 
 
 def gil_disabled_build() -> bool:
@@ -73,7 +76,8 @@ def gil_disabled_build() -> bool:
 def test_free_threaded_import_keeps_the_gil_disabled() -> None:
     if not gil_disabled_build():
         pytest.skip("GIL build")
-    assert not sys._is_gil_enabled()
+    is_gil_enabled = getattr(sys, "_is_gil_enabled", None)
+    assert is_gil_enabled is not None and not is_gil_enabled()
 
 
 def test_concurrent_use_from_many_threads(gmail: tuple[Mailbox, str]) -> None:
@@ -123,4 +127,5 @@ def test_concurrent_use_from_many_threads(gmail: tuple[Mailbox, str]) -> None:
     for mid in ids[12:]:
         assert views[mid].labels == ["INBOX", "UNREAD"], mid
     if gil_disabled_build():
-        assert not sys._is_gil_enabled()
+        is_gil_enabled = getattr(sys, "_is_gil_enabled", None)
+        assert is_gil_enabled is not None and not is_gil_enabled()

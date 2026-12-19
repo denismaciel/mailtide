@@ -689,56 +689,83 @@ pub fn reconcile(
             }
         }
     }
-    for listed in listed {
-        reconcile_listed(index, listed, at, &mut effects);
-    }
+    reconcile_listed_all(index, &listed, at, &mut effects);
     effects.changed = !effects.changes.is_empty();
     effects.refresh_at = next_listing(index, at, op.grace);
     Reconciled::Applied(effects)
 }
 
-fn reconcile_listed(
+fn reconcile_listed_all(
     index: &mut DraftIndex,
-    listed: &ListedDraft,
+    listed: &[&ListedDraft],
     at: Timestamp,
     effects: &mut DraftEffects,
 ) {
-    let held_by_unsettled = index
-        .values()
-        .any(|r| r.id != listed.id && r.message == listed.message && r.state.attempt().is_some());
-    if held_by_unsettled {
-        return;
-    }
-    match index.get(&listed.id).map(|r| r.state) {
-        None => {
-            evict(index, &listed.id, &listed.message, effects);
-            effects.changes.push(saved(listed, DraftOrigin::Remote));
-            index.insert(
-                listed.id.clone(),
-                DraftRecord {
-                    id: listed.id.clone(),
-                    message: listed.message.clone(),
-                    thread_id: listed.thread_id.clone(),
-                    tracking_id: None,
-                    state: DraftState::Saved,
-                    since: at,
-                },
-            );
-        }
-        Some(state) => {
-            let settles = match state {
-                DraftState::Saved | DraftState::Stale => true,
-                // Still listed once its request had certainly ended:
-                // the send never happened.
-                DraftState::Sending(attempt) | DraftState::SendUnconfirmed(attempt) => {
-                    at >= attempt.retry_at
-                }
-            };
-            if !settles {
-                return;
+    // Resolve target ownership across the complete listing before mutating
+    // `index`, so re-pointing across shifted or swapped message ids is
+    // order-independent and never emits a false `DraftRemoved`.
+    let mut applying: BTreeMap<&DraftId, &ListedDraft> = listed
+        .iter()
+        .copied()
+        .filter(|d| match index.get(&d.id).map(|r| r.state) {
+            None | Some(DraftState::Saved | DraftState::Stale) => true,
+            // Still listed once its request had certainly ended:
+            // the send never happened.
+            Some(DraftState::Sending(attempt) | DraftState::SendUnconfirmed(attempt)) => {
+                at >= attempt.retry_at
             }
-            evict(index, &listed.id, &listed.message, effects);
-            if let Some(record) = index.get_mut(&listed.id) {
+        })
+        .map(|d| (&d.id, d))
+        .collect();
+
+    // Any existing row that will not settle keeps its current message; if it
+    // holds an unsettled send, no other draft may take that message. Iterating
+    // to a fixed point propagates blocks across chained re-pointings.
+    loop {
+        let held_by_unsettled: BTreeSet<&MessageId> = index
+            .values()
+            .filter(|r| !applying.contains_key(&r.id) && r.state.attempt().is_some())
+            .map(|r| &r.message)
+            .collect();
+        let before = applying.len();
+        applying.retain(|_, d| !held_by_unsettled.contains(&d.message));
+        if applying.len() == before {
+            break;
+        }
+    }
+
+    // Evict any existing row that is not settling in this listing and still
+    // holds a message claimed by a settling row (e.g., a stale draft whose
+    // listed message was tombstoned). Unsettled sends were excluded above.
+    let target_messages: BTreeSet<&MessageId> = applying.values().map(|d| &d.message).collect();
+    let evicted: Vec<DraftId> = index
+        .values()
+        .filter(|r| !applying.contains_key(&r.id) && target_messages.contains(&r.message))
+        .map(|r| r.id.clone())
+        .collect();
+    for id in evicted {
+        if let Some(record) = index.remove(&id) {
+            effects.changes.push(removed(&record, RemovedReason::Gone));
+        }
+    }
+
+    for listed in applying.into_values() {
+        match index.get_mut(&listed.id) {
+            None => {
+                effects.changes.push(saved(listed, DraftOrigin::Remote));
+                index.insert(
+                    listed.id.clone(),
+                    DraftRecord {
+                        id: listed.id.clone(),
+                        message: listed.message.clone(),
+                        thread_id: listed.thread_id.clone(),
+                        tracking_id: None,
+                        state: DraftState::Saved,
+                        since: at,
+                    },
+                );
+            }
+            Some(record) => {
                 let moved =
                     record.message != listed.message || record.thread_id != listed.thread_id;
                 if moved {
@@ -1695,5 +1722,86 @@ mod tests {
         ))];
         apply(&mut mirror, &c);
         assert_eq!(mirror.record.drafts_refreshed_at, None);
+    }
+
+    #[test]
+    fn reconcile_swapped_or_shifted_message_ids_never_emits_false_removal() {
+        let run = |listed: Vec<ListedDraft>| {
+            let mut mirror = mirror();
+            save(&mut mirror, draft("A", "m1", "t1"), 1);
+            save(&mut mirror, draft("B", "m2", "t2"), 2);
+            let before = mirror.log.len();
+            reconcile(&mut mirror, listed, 3);
+            let changes: Vec<Change> = mirror
+                .log
+                .iter()
+                .skip(before)
+                .map(|(_, c)| c.clone())
+                .collect();
+            (mirror.drafts, changes)
+        };
+
+        let (drafts_ab, changes_ab) = run(vec![draft("A", "m2", "t1"), draft("B", "m3", "t2")]);
+        let (drafts_ba, changes_ba) = run(vec![draft("B", "m3", "t2"), draft("A", "m2", "t1")]);
+
+        assert_eq!(drafts_ab, drafts_ba);
+        assert_eq!(changes_ab, changes_ba);
+        assert_eq!(
+            changes_ab,
+            vec![
+                Change::DraftSaved {
+                    draft_id: DraftId("A".into()),
+                    message_id: MessageId("m2".into()),
+                    thread_id: ThreadId("t1".into()),
+                    origin: DraftOrigin::Remote,
+                },
+                Change::DraftSaved {
+                    draft_id: DraftId("B".into()),
+                    message_id: MessageId("m3".into()),
+                    thread_id: ThreadId("t2".into()),
+                    origin: DraftOrigin::Remote,
+                },
+            ]
+        );
+        assert!(
+            !changes_ab
+                .iter()
+                .any(|c| matches!(c, Change::DraftRemoved { .. })),
+            "must never emit a false DraftRemoved for a listed draft"
+        );
+
+        // Stale draft B whose own listed message was tombstoned is still
+        // evicted when A claims B's previous message m2.
+        let mut mirror = mirror();
+        save(&mut mirror, draft("A", "m1", "t1"), 1);
+        save(&mut mirror, draft("B", "m2", "t2"), 2);
+        let mut c = commit(&mirror, 3);
+        c.messages = vec![tombstone("m_dead", 5)];
+        apply(&mut mirror, &c);
+        let before = mirror.log.len();
+        reconcile(
+            &mut mirror,
+            vec![draft("A", "m2", "t1"), draft("B", "m_dead", "t2")],
+            4,
+        );
+        let changes: Vec<Change> = mirror
+            .log
+            .iter()
+            .skip(before)
+            .map(|(_, c)| c.clone())
+            .collect();
+        assert_eq!(mirror.drafts.len(), 1);
+        assert_eq!(
+            mirror.drafts.get(&DraftId("A".into())).map(|r| &r.message),
+            Some(&MessageId("m2".into()))
+        );
+        assert!(changes.iter().any(|c| matches!(
+            c,
+            Change::DraftRemoved {
+                draft_id,
+                reason: RemovedReason::Gone,
+                ..
+            } if draft_id == &DraftId("B".into())
+        )));
     }
 }

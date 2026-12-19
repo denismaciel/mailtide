@@ -91,7 +91,7 @@ def test_empty_trash_and_spam() -> None:
         assert runner.empty(ACCOUNT, "spam").purged == 1
         assert list(gmail.mailbox.messages) == ["i"]
         with pytest.raises(ValueError, match="bin"):
-            runner.empty(ACCOUNT, "inbox")
+            runner.empty(ACCOUNT, "inbox")  # ty: ignore[invalid-argument-type]
 
 
 def test_purge_outcomes_expose_interruptions_and_cooldowns() -> None:

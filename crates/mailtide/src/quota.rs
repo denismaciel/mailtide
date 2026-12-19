@@ -206,21 +206,23 @@ impl Ledger {
             .sum();
         let project_units: u64 = self.spent.iter().map(|s| u64::from(s.units)).sum();
         let cost_units = u64::from(cost.0);
-        if budget.account_per_minute == 0
-            || (account_units > 0
-                && account_units + cost_units > allowed(budget.account_per_minute, units_share))
-        {
-            return Admission::Deferred {
-                until: self.window_frees(Some(account), now),
+        let account_allowed = allowed(budget.account_per_minute, units_share);
+        if budget.account_per_minute == 0 || account_units + cost_units > account_allowed {
+            let until = if budget.account_per_minute == 0 || cost_units > account_allowed {
+                now.plus(MINUTE)
+            } else {
+                self.window_frees(Some(account), now)
             };
+            return Admission::Deferred { until };
         }
-        if budget.project_per_minute == 0
-            || (project_units > 0
-                && project_units + cost_units > allowed(budget.project_per_minute, units_share))
-        {
-            return Admission::Deferred {
-                until: self.window_frees(None, now),
+        let project_allowed = allowed(budget.project_per_minute, units_share);
+        if budget.project_per_minute == 0 || project_units + cost_units > project_allowed {
+            let until = if budget.project_per_minute == 0 || cost_units > project_allowed {
+                now.plus(MINUTE)
+            } else {
+                self.window_frees(None, now)
             };
+            return Admission::Deferred { until };
         }
         let account_slots = self
             .leases
@@ -638,19 +640,43 @@ mod tests {
     fn oversized_request_on_empty_window_does_not_busy_loop() {
         let a = account("a");
         let now = Timestamp(1_000_000);
-        // Non-zero budget smaller than a single request's cost: admitted once
-        // on an empty window, then deferred until the minute rolls over.
+        // Oversized request on an empty window is deferred (never admitted
+        // above budget) and defers by a full minute, never a 1ms busy-loop.
         let small = Budget {
-            account_per_minute: 50,
+            account_per_minute: 86,
             ..Budget::GMAIL_DEFAULT
         };
         let mut ledger = Ledger::default();
-        assert!(matches!(
-            ledger.admit(&small, &a, QuotaUnits(100), Priority::Backfill, now),
-            Admission::Granted(_)
-        ));
         assert_eq!(
-            ledger.admit(&small, &a, QuotaUnits(100), Priority::Backfill, now),
+            ledger.admit(&small, &a, QuotaUnits(100), Priority::Foreground, now),
+            Admission::Deferred {
+                until: now.plus(MINUTE)
+            }
+        );
+        // Backfill cannot bypass its 70% share on an empty window either.
+        let backfill_cap = Budget {
+            account_per_minute: 100,
+            ..Budget::GMAIL_DEFAULT
+        };
+        assert_eq!(
+            ledger.admit(&backfill_cap, &a, QuotaUnits(80), Priority::Backfill, now),
+            Admission::Deferred {
+                until: now.plus(MINUTE)
+            }
+        );
+        // Project-level oversized request on an empty window also defers cleanly.
+        let small_project = Budget {
+            project_per_minute: 86,
+            ..Budget::GMAIL_DEFAULT
+        };
+        assert_eq!(
+            ledger.admit(
+                &small_project,
+                &a,
+                QuotaUnits(100),
+                Priority::Foreground,
+                now
+            ),
             Admission::Deferred {
                 until: now.plus(MINUTE)
             }

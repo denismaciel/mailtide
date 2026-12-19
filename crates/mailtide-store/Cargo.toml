@@ -9,14 +9,14 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-mailtide = { path = "../mailtide", version = "0.4.0" }
-serde = "1"
-serde_json = "1"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "any", "postgres", "sqlite", "tls-rustls-aws-lc-rs"] }
+mailtide.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["runtime-tokio", "any", "postgres", "sqlite", "tls-rustls-aws-lc-rs"] }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
 pollster = "0.4"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync"] }
