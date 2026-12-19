@@ -161,47 +161,47 @@ name = "pages_end_at_the_last_commit_boundary_within_the_limit"
 covers = "cut_page: commits of 3 and 2 with limit 4 give a page of 3 (not 4 ending inside the second); a limit on a boundary takes both; a commit of exactly the limit is one page; a first commit larger than the limit is split; the rest of a split commit plus whole commits ends on a boundary; has_more; the limit + 1 window and clamping"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_page_never_exceeds_its_limit"
 covers = "A commit of 7 entries read with limit 3 arrives as 3 + 3 + 1; has_more is true until the last page"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "pages_of_every_limit_concatenate_to_the_log"
 covers = "Exhaustive over small logs (commit sizes 0 to 4, up to 4 commits) and limits 1 to 6: reading to the end yields every entry once, in order, with the identities a single unbounded read gives; a position is inside a commit only after a full page of that one commit, and never when no commit exceeds the limit"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_commit_of_exactly_the_limit_is_one_page"
 covers = "Two commits of 3 read with limit 3: one page each, both ending on the commit position"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_split_commit_resumes_then_pages_return_to_boundaries"
 covers = "Commits of 1, 7, 2, 2 with limit 4 arrive as 1 | 4 (inside) | 3 (rest, stopping at the boundary within the limit) | 4, with has_more until the last"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_page_that_ends_a_commit_returns_the_commit_position"
 covers = "When the last entry of a page is the last of its commit, `next` is the two-field form, so it can be compacted through and an older build can read it"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "entry_identities_do_not_depend_on_where_pages_split"
 covers = "(state, index) of each entry is the same for limit 1, limit 3 and one whole read: consumers that deduplicate by identity keep working"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "commits_appended_between_pages_are_not_skipped"
 covers = "Read half a commit, apply two more commits, continue: the rest of the first commit comes first, then the new ones"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_position_inside_a_compacted_commit_is_too_old"
 covers = "Cursor (S, entry 2) with the floor at S: TooOld (the rest of S is gone); cursor (S, whole) with the floor at S: a page"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_limit_of_zero_or_above_the_maximum_is_clamped"
 covers = "limit 0 behaves as 1 and limit u32::MAX as MAX_FEED_PAGE; has_more tells the caller to continue"
 

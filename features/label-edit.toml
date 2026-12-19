@@ -608,62 +608,62 @@ name = "sublabel_renames_never_collide_with_an_existing_name"
 covers = "The planned names of a rename are checked against every other definition before anything is sent, as Gmail compares them: a name differing only in case or by surrounding space is taken, and a label may take a case variant of its own name (label-edit-duplicate-name)"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_removed_label_leaves_every_message_and_logs_each_change"
 covers = "LabelOp::Remove strips the id from every row that carries it, trusted or unverified, without moving a checkpoint, and logs LabelsChanged per message and one LabelDefinitionsChanged"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_removed_label_drops_its_intents"
 covers = "Pending, delivered and blocked intents on the label go, with OverlayChanged; their delivery job finds nothing to send"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "an_observation_naming_a_deleted_label_is_stored_without_it"
 covers = "The failure to avoid: a fetch or a replayed labelsAdded from before the deletion cannot put the id back on a row"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_listing_that_names_a_deleted_label_restores_it"
 covers = "Gmail's listing wins: the id leaves the deleted memory and the definition returns"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "the_deleted_memory_is_pruned_after_thirty_days"
 covers = "Entries older than DELETED_LABEL_MEMORY go at the next applied listing; Gmail keeps no history that old"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_listing_sent_before_a_local_label_write_is_not_applied"
 covers = "The generation fence: a stale labels.list cannot remove a label just created here nor restore one just deleted"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_rename_changes_no_message_row"
 covers = "LabelOp::Upsert with a new name logs LabelDefinitionsChanged and nothing else: rows hold ids"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "an_upsert_equal_to_the_stored_label_logs_nothing"
 covers = "Recording an answer the mirror already shows bumps the generation but adds no feed entry"
 
 [[test]]
-target = "crates/mailtide/src/engine/mod.rs"
+target = "crates/mailtide/src/engine/tests.rs"
 name = "a_delivery_refused_for_a_user_label_waits_for_a_listing_and_goes_again"
 covers = "Gmail refuses a whole modify with 400 `labelId not found` when an add names a deleted label (label-edit-modify-deleted-label): the first refusal blocks nothing, the labels are listed at once, and once that listing is applied (dropping the dead label's intents) the delivery goes again with the rest, a valid user label and a star included"
 
 [[test]]
-target = "crates/mailtide/src/engine/mod.rs"
+target = "crates/mailtide/src/engine/tests.rs"
 name = "a_second_refusal_blocks_only_the_user_label_adds"
 covers = "Refused again after the listing, the adds that may be gone are blocked and the rest goes alone; refused once more, it blocks: each refusal sends less, so nothing loops"
 
 [[test]]
-target = "crates/mailtide/src/engine/mod.rs"
+target = "crates/mailtide/src/engine/tests.rs"
 name = "a_held_delivery_follows_what_changed_meanwhile"
 covers = "A delivery held for a listing goes again with what the store holds then: a newer version admitted meanwhile is sent and nothing is blocked; a message deleted meanwhile sends nothing, the held claim's finish is rejected and the engine carries on"
 
 [[test]]
-target = "crates/mailtide/src/engine/mod.rs"
+target = "crates/mailtide/src/engine/tests.rs"
 name = "a_reconciliation_listing_supersedes_a_refresh_in_flight"
 covers = "A refresh listing in flight when reconciliation lists the labels is dropped, so an older listing answered last is never applied"
 
@@ -698,22 +698,22 @@ name = "a_label_listing_without_labels_is_no_listing"
 covers = "labels.list with no labels, an empty or null list, a page token, or an id twice is a decode error, never a short listing read as deletions (the driver retries one without labels)"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_listing_without_the_system_labels_proves_nothing"
 covers = "An empty listing, or one cut short (no INBOX, or lacking a stored system label), changes no definition, no row and no memory"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_system_label_is_never_forgotten"
 covers = "A Remove of a fixed system id or of a label listed as system, or a listing lacking one, strips nothing and remembers nothing"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_late_upsert_does_not_bring_a_deleted_label_back"
 covers = "A patch's answer recorded after a concurrent delete changes nothing; only a listing restores the id"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_finishing_reconciliation_lists_no_deleted_label"
 covers = "A row a reconciliation's listing created gets no scope of a label deleted before the finish"
 

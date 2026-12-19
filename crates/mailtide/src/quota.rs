@@ -118,6 +118,20 @@ impl Budget {
         project_concurrency: 128,
         account_bytes_per_day: 2_000_000_000,
     };
+
+    /// Whether a request of `cost` in `priority` can ever fit an empty window
+    /// under this budget.
+    #[must_use]
+    pub fn can_admit(&self, cost: QuotaUnits, priority: Priority) -> bool {
+        let (units_share, _) = priority.share();
+        let allowed = |limit: u32| u64::from(limit) * u64::from(units_share) / 100;
+        let cost = u64::from(cost.0);
+        self.account_per_minute > 0
+            && self.project_per_minute > 0
+            && cost <= allowed(self.account_per_minute)
+            && cost <= allowed(self.project_per_minute)
+            && cost <= self.project_per_day
+    }
 }
 
 impl Priority {

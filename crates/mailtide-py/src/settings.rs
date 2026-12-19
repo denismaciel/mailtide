@@ -326,12 +326,24 @@ fn budget(raw: &RawQuota) -> Result<Budget, Invalid> {
             raw.account_bytes_per_day,
         )?,
     };
-    // The largest request (an import, 60 units) must fit the smallest share
+    // The largest sync request (an import, 60 units) must fit the smallest share
     // (backfill gets 70% of a minute's budget), or imports never run.
     if u64::from(budget.account_per_minute) * 70 / 100 < 60 {
         return Err(invalid(
             "quota.account_per_minute",
             "too small for one import (needs at least 86)",
+        ));
+    }
+    if u64::from(budget.project_per_minute) * 70 / 100 < 60 {
+        return Err(invalid(
+            "quota.project_per_minute",
+            "too small for one import (needs at least 86)",
+        ));
+    }
+    if budget.project_per_day < 60 {
+        return Err(invalid(
+            "quota.project_per_day",
+            "too small for one import (needs at least 60)",
         ));
     }
     Ok(budget)

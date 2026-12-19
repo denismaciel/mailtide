@@ -231,9 +231,26 @@ where
         {
             return verify_replay(row, raw, &options).await;
         }
+        if key.is_none()
+            && let Some(token) = mailtide_mime::tracking_id(&raw)
+            && let Some(row) = self
+                .fetch_submission(account, &SubmissionKey(token))
+                .await?
+        {
+            return verify_replay(row, raw, &options).await;
+        }
         let limit = self.config.writes.max_message_bytes;
         if raw.len() > limit {
             return Err(SendError::TooLarge { limit });
+        }
+        let send_cost = mailtide::quota::cost(&GmailRequest::MessagesSend {
+            raw: Vec::new(),
+            thread_id: None,
+        });
+        if !self.quota.can_ever_admit(send_cost, Priority::Foreground) {
+            return Err(SendError::Run(RunError::Quota(
+                "quota budget is too small for one send (needs at least 100 units)".into(),
+            )));
         }
         let derived_key = key.is_none();
         let (raw, key, tracking_id, content_digest, has_recipient) =
@@ -487,6 +504,24 @@ where
         deadline: Instant,
         report: &mut SyncReport,
     ) -> Result<bool, RunError> {
+        let send_cost = mailtide::quota::cost(&GmailRequest::MessagesSend {
+            raw: Vec::new(),
+            thread_id: None,
+        });
+        if !self.quota.can_ever_admit(send_cost, Priority::Foreground) {
+            self.store()
+                .write_submission(
+                    account,
+                    generation,
+                    &SubmissionWrite::Release(attempt),
+                    self.clock.now(),
+                )
+                .await
+                .map_err(RunError::Store)?;
+            return Err(RunError::Quota(
+                "quota budget is too small for one send (needs at least 100 units)".into(),
+            ));
+        }
         let now = self.clock.now();
         let taken = self
             .store()

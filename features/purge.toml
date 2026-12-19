@@ -537,12 +537,12 @@ name = "only_a_messages_deleted_record_confirms_a_purge"
 covers = "PurgeScan after the delete: ids with a messagesDeleted record are purged, the rest are sent"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_recorded_deletion_is_a_tombstone_like_any_other"
 covers = "record_deleted removes the row, keeps the tombstone, logs MessageDeleted with the last thread and labels, cancels jobs and intents and schedules the blob cleanup"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "history_replaying_a_recorded_deletion_logs_nothing"
 covers = "The sync later reads the same messagesDeleted record: no second MessageDeleted entry"
 
@@ -669,7 +669,7 @@ name = "the_public_call_refuses_every_write_before_any_token_or_quota"
 covers = "label-edit's test of the shared ruling, extended with DeleteMessage and BatchDeleteMessages: the public call_gmail refuses them on a default runner (purge off) before any token or quota"
 
 [[test]]
-target = "crates/mailtide-io/src/runner/mod.rs"
+target = "crates/mailtide-io/src/runner/tests.rs"
 name = "read_only_mode_refuses_a_direct_write_before_any_token_or_quota"
 covers = "direct_call, the features' path, still refuses a delete in read-only mode before any token or quota"
 
@@ -836,12 +836,12 @@ name = "an_http2_refused_stream_does_not_issue_a_second_wire_request"
 covers = "HTTP/2 NACKs are returned without transport replay"
 
 [[test]]
-target = "crates/mailtide-io/src/runner/mod.rs"
+target = "crates/mailtide-io/src/runner/tests.rs"
 name = "release_failure_keeps_the_answer_or_unknown_disposition"
 covers = "A quota release failure preserves the direct call's response or unknown outcome"
 
 [[test]]
-target = "crates/mailtide-io/src/runner/mod.rs"
+target = "crates/mailtide-io/src/runner/tests.rs"
 name = "cooldown_failure_keeps_the_rate_limit_disposition"
 covers = "The quota cooldown failure and 429 disposition are both available"
 

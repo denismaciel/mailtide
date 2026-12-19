@@ -923,7 +923,7 @@ fn submission_replay_keeps_original_disposition_when_max_message_bytes_is_lowere
         assert_eq!(sent_receipt.state, SubmissionState::Sent);
 
         // Rebuild runner over the same store with a lower max_message_bytes.
-        let lowered = sqlite_send_runner(store, UnusedTransport, lowered_limit);
+        let lowered = sqlite_send_runner(store.clone(), UnusedTransport, lowered_limit);
 
         // Identical replay with the existing key returns the stored receipt,
         // NOT SendError::TooLarge.
@@ -931,12 +931,31 @@ fn submission_replay_keeps_original_disposition_when_max_message_bytes_is_lowere
             .submit(
                 &account(),
                 Some(key.clone()),
-                payload,
+                payload.clone(),
                 SendOptions::default(),
             )
             .await
             .expect("replay keeps original receipt");
         assert_eq!(replayed, sent_receipt);
+
+        // Identical replay with implicit key (derived from X-Mailtide-Id)
+        // also returns the stored receipt instead of SendError::TooLarge.
+        let implicit_payload = bytes(3);
+        assert!(implicit_payload.len() > lowered_limit);
+        let implicit_admitted = r
+            .submit(
+                &account(),
+                None,
+                implicit_payload.clone(),
+                SendOptions::default(),
+            )
+            .await
+            .expect("implicit-key admission");
+        let implicit_replayed = lowered
+            .submit(&account(), None, implicit_payload, SendOptions::default())
+            .await
+            .expect("implicit-key replay keeps original receipt");
+        assert_eq!(implicit_replayed, implicit_admitted);
 
         // Conflicting payload on the existing key still returns KeyConflict.
         let conflict = lowered
@@ -960,6 +979,45 @@ fn submission_replay_keeps_original_disposition_when_max_message_bytes_is_lowere
             Err(SendError::TooLarge {
                 limit: lowered_limit
             })
+        );
+    });
+}
+
+#[test]
+fn undersized_quota_refuses_submission_before_claiming() {
+    use mailtide_store::sqlite::SqliteStore;
+
+    block_on(async {
+        let store = SqliteStore::connect("sqlite::memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        let undersized_budget = mailtide::quota::Budget {
+            account_per_minute: 86,
+            ..mailtide::quota::Budget::GMAIL_DEFAULT
+        };
+        let undersized = mailtide_io::runner::Runner::new(
+            store,
+            mailtide_io::blobs::ObjectBlobs::memory(),
+            UnusedTransport,
+            mailtide_io::quota_gate::LocalGate::new(undersized_budget),
+            mailtide_io::auth::StaticTokens(std::collections::BTreeMap::new()),
+            mailtide_io::runner::RunnerConfig {
+                access: Access::ReadWrite,
+                engine: mailtide::EngineConfig::default(),
+                watch: mailtide_io::runner::WatchMode::Disabled,
+                log_accounts: mailtide_io::runner::LogAccounts::Hashed,
+                writes: WriteSettings::default(),
+            },
+        );
+        undersized.track(&account()).await.unwrap();
+        let quota_err = undersized
+            .submit(&account(), None, bytes(4), SendOptions::default())
+            .await;
+        assert!(
+            matches!(
+                quota_err,
+                Err(SendError::Run(mailtide_io::runner::RunError::Quota(_)))
+            ),
+            "undersized quota must reject new send before claiming: {quota_err:?}"
         );
     });
 }

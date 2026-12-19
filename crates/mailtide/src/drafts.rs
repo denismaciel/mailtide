@@ -718,17 +718,22 @@ fn reconcile_listed_all(
         .map(|d| (&d.id, d))
         .collect();
 
-    // Any existing row that will not settle keeps its current message; if it
-    // holds an unsettled send, no other draft may take that message. Iterating
-    // to a fixed point propagates blocks across chained re-pointings.
+    // Any existing row that is present in `listed` and will not settle keeps
+    // its current message, as does any unsettled send; no other settling draft
+    // may take that message. Iterating to a fixed point propagates blocks
+    // across chained re-pointings so listed drafts are never evicted as Gone.
+    let listed_ids: BTreeSet<&DraftId> = listed.iter().map(|d| &d.id).collect();
     loop {
-        let held_by_unsettled: BTreeSet<&MessageId> = index
+        let held: BTreeSet<&MessageId> = index
             .values()
-            .filter(|r| !applying.contains_key(&r.id) && r.state.attempt().is_some())
+            .filter(|r| {
+                !applying.contains_key(&r.id)
+                    && (r.state.attempt().is_some() || listed_ids.contains(&r.id))
+            })
             .map(|r| &r.message)
             .collect();
         let before = applying.len();
-        applying.retain(|_, d| !held_by_unsettled.contains(&d.message));
+        applying.retain(|_, d| !held.contains(&d.message));
         if applying.len() == before {
             break;
         }
@@ -1803,5 +1808,47 @@ mod tests {
                 ..
             } if draft_id == &DraftId("B".into())
         )));
+    }
+
+    #[test]
+    fn reconcile_chained_conflict_through_unsettled_send_emits_no_false_removal() {
+        // A->m1, B->m2, C->m3 (C sending); listing [A->m2, B->m3, C->m4] blocks B
+        // (m3 held by C) and transitively blocks A (m2 held by listed B), never
+        // emitting a false DraftRemoved(Gone) for B.
+        let mut mirror = self::mirror();
+        save(&mut mirror, draft("a", "m1", "t1"), 1);
+        save(&mut mirror, draft("b", "m2", "t2"), 2);
+        save(&mut mirror, draft("c", "m3", "t3"), 3);
+        begin_send(&mut mirror, "c", 1_000);
+        let before = mirror.log.len();
+        reconcile(
+            &mut mirror,
+            vec![
+                draft("a", "m2", "t1"),
+                draft("b", "m3", "t2"),
+                draft("c", "m4", "t3"),
+            ],
+            2_000,
+        );
+        let added = &mirror.log[before..];
+        assert!(
+            !added
+                .iter()
+                .any(|(_, c)| matches!(c, Change::DraftRemoved { .. })),
+            "listed draft blocked by unsettled-send chain must not be evicted: {added:?}"
+        );
+        assert_eq!(
+            mirror.drafts[&DraftId("a".into())].message,
+            MessageId("m1".into())
+        );
+        assert_eq!(
+            mirror.drafts[&DraftId("b".into())].message,
+            MessageId("m2".into())
+        );
+        assert_eq!(
+            mirror.drafts[&DraftId("c".into())].message,
+            MessageId("m3".into())
+        );
+        assert!(crate::invariants::check_drafts(&mirror).is_empty());
     }
 }

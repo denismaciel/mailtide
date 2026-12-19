@@ -45,6 +45,14 @@ pub trait QuotaGate: Send + Sync {
         }
     }
 
+    /// Whether a request of `cost` in `priority` can ever be admitted by this
+    /// gate's budget (on an empty window). Gates without a local budget answer
+    /// `true`.
+    fn can_ever_admit(&self, cost: QuotaUnits, priority: Priority) -> bool {
+        let _ = (cost, priority);
+        true
+    }
+
     /// Give back a lease whose request was abandoned (the run was cancelled
     /// or dropped mid-request), without knowing what it downloaded. Runs from
     /// `Drop`, so it is synchronous and must not block for long; gates that
@@ -116,6 +124,10 @@ impl QuotaGate for LocalGate {
 
     async fn cool_down_until(&self, cooldown: Cooldown) -> Result<Timestamp, GateError> {
         Ok(self.ledger()?.cool_down(cooldown))
+    }
+
+    fn can_ever_admit(&self, cost: QuotaUnits, priority: Priority) -> bool {
+        self.budget.can_admit(cost, priority)
     }
 
     fn abandon(&self, lease: Lease) {

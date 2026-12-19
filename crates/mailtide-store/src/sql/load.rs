@@ -8,7 +8,7 @@ use mailtide::gmail::{Label, LabelColor, LabelKind, LabelListVisibility, Message
 use mailtide::ids::{
     AccountId, EngineVersion, Epoch, HistoryId, LabelId, MessageId, ThreadId, Timestamp,
 };
-use mailtide::jobs::{AttemptId, Job, JobKind, JobState};
+use mailtide::jobs::{AttemptId, Job, JobKind, JobOp, JobState};
 use mailtide::labels::LabelSet;
 use mailtide::mirror::{AccountMirror, AccountRecord, Content, MessageRecord, StoredContent};
 use mailtide::outbox::{ActionRequest, Intent, IntentOp};
@@ -21,7 +21,7 @@ use crate::StoreError;
 use super::drafts::{load_drafts, load_drafts_where};
 use super::feed::carrying;
 use super::queries::THREAD_MEMBERS;
-use super::submissions::load_import_submissions;
+use super::submissions::{load_import_submissions, submission_from_row};
 use super::{
     LOAD_CHUNK, SqlStore, corrupt, int, kind_from, parse, priority_from, scope_from, uint,
     unavailable,
@@ -253,7 +253,41 @@ impl SqlStore {
         Self::load_account_jobs(tx, account, &mut mirror).await?;
         Self::load_commit_drafts(tx, account, commit, &ids, &mut mirror).await?;
         load_import_submissions(tx, account, &commit.messages, &mut mirror).await?;
+        Self::load_pending_submission_if_finishing(tx, account, commit, &mut mirror).await?;
         Ok(mirror)
+    }
+
+    async fn load_pending_submission_if_finishing(
+        tx: &mut Transaction<'static, Any>,
+        account: &AccountId,
+        commit: &Commit,
+        mirror: &mut AccountMirror,
+    ) -> Result<(), StoreError> {
+        let finishes_submissions = commit
+            .claim
+            .as_ref()
+            .is_some_and(|claim| claim.kind == JobKind::SendSubmissions)
+            || commit.jobs.iter().any(|op| {
+                matches!(
+                    op,
+                    JobOp::Finish { claim, .. } if claim.kind == JobKind::SendSubmissions
+                )
+            });
+        if finishes_submissions
+            && let Some(row) = sqlx::query(
+                "SELECT data FROM mailtide_submissions
+                 WHERE account = $1 AND due_at IS NOT NULL
+                 ORDER BY due_at LIMIT 1",
+            )
+            .bind(account.as_str())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| unavailable(&e))?
+        {
+            let row = submission_from_row(&row)?;
+            mirror.submissions.insert(row.view.key.clone(), row);
+        }
+        Ok(())
     }
 
     /// The draft rows a commit can touch: all of them for a listing;

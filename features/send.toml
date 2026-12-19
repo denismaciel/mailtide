@@ -1211,7 +1211,7 @@ name = "the_public_call_refuses_every_write_before_any_token_or_quota"
 covers = "An attempt to bypass admission through the read-only direct API spends no credentials, quota or wire request"
 
 [[test]]
-target = "crates/mailtide-io/src/runner/mod.rs"
+target = "crates/mailtide-io/src/runner/tests.rs"
 name = "raw_send_keeps_its_disposition_when_quota_cleanup_fails"
 covers = "The bounded detailed direct call retains the raw receipt, definitive refusal or unknown outcome even when releasing a lease or installing cooldown fails"
 

@@ -630,22 +630,22 @@ covers = "The fold of an empty member list is None, which is how a deleted threa
 # The mirror (crates/mailtide/src/mirror/mod.rs)
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_thread_action_reaches_exactly_the_views_non_draft_messages"
 covers = "Admission and the view share thread_members: what a thread action targets is what message_count counts"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_reply_found_by_history_joins_its_thread_before_it_is_imported"
 covers = "The thread's labels and unread state change in the commit that discovers the reply; latest changes when the import commits"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "a_full_observation_in_another_thread_moves_the_message"
 covers = "Fail-safe for threads-thread-id-is-stable: the row follows the thread id of the newest full observation and leaves its old thread's view"
 
 [[test]]
-target = "crates/mailtide/src/mirror/mod.rs"
+target = "crates/mailtide/src/mirror/tests.rs"
 name = "an_empty_thread_id_is_never_a_thread"
 covers = "Fail-safe for threads-history-names-the-thread: rows whose thread id is empty are not grouped together, and a thread action on the empty id admits nothing"
 
