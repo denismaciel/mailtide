@@ -4,19 +4,19 @@ members = ["crates/*"]
 
 [workspace.package]
 license = "MIT OR Apache-2.0"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 repository = "https://github.com/denismaciel/mailtide"
 authors = ["Denis Maciel <denispmaciel@gmail.com>"]
 
 [workspace.dependencies]
-mailtide = { path = "crates/mailtide", version = "0.4.0" }
-mailtide-fake = { path = "crates/mailtide-fake", version = "0.4.0" }
-mailtide-gmail = { path = "crates/mailtide-gmail", version = "0.4.0" }
-mailtide-io = { path = "crates/mailtide-io", version = "0.4.0" }
-mailtide-mime = { path = "crates/mailtide-mime", version = "0.4.0" }
-mailtide-store = { path = "crates/mailtide-store", version = "0.4.0" }
+mailtide = { path = "crates/mailtide", version = "0.5.0" }
+mailtide-fake = { path = "crates/mailtide-fake", version = "0.5.0" }
+mailtide-gmail = { path = "crates/mailtide-gmail", version = "0.5.0" }
+mailtide-io = { path = "crates/mailtide-io", version = "0.5.0" }
+mailtide-mime = { path = "crates/mailtide-mime", version = "0.5.0" }
+mailtide-store = { path = "crates/mailtide-store", version = "0.5.0" }
 base64 = "0.23"
 bytes = "1"
 getrandom = "0.4"
