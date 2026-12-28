@@ -171,6 +171,15 @@ struct SendCall<'a> {
     retry_at: Timestamp,
 }
 
+/// Context for the pre-send `drafts.get` check.
+struct PreSendRead<'a> {
+    row: &'a mailtide::drafts::DraftRecord,
+    started: Timestamp,
+    retry: bool,
+    stale: bool,
+    if_message: Option<&'a MessageId>,
+}
+
 /// How long after its connection closed a send may still be applied:
 /// `send`'s live test `send-late-apply` saw a request closed unread applied
 /// within about a second, never later. A retry also waits this out.
@@ -713,10 +722,13 @@ where
         if retry || stale || if_message_id.is_some() {
             self.read_before_send(
                 account,
-                &row,
-                started,
-                retry,
-                if_message_id.as_ref(),
+                PreSendRead {
+                    row: &row,
+                    started,
+                    retry,
+                    stale,
+                    if_message: if_message_id.as_ref(),
+                },
                 deadline,
             )
             .await?;
@@ -848,12 +860,16 @@ where
     async fn read_before_send(
         &self,
         account: &AccountId,
-        row: &mailtide::drafts::DraftRecord,
-        started: Timestamp,
-        retry: bool,
-        if_message: Option<&MessageId>,
+        check: PreSendRead<'_>,
         deadline: Instant,
     ) -> Result<(), DraftError> {
+        let PreSendRead {
+            row,
+            started,
+            retry,
+            stale,
+            if_message,
+        } = check;
         let end = |end: SendEnd| DraftWrite::EndSend {
             draft: row.id.clone(),
             started,
@@ -889,10 +905,12 @@ where
                 self.record_answer(account, &end(SendEnd::Gone)).await;
                 Err(DraftError::NotFound)
             }
-            // A read changes nothing: whatever happened to it, the
-            // draft was not sent by this call.
+            // A failed read proves nothing about Gmail: restore `Sending`
+            // (for a retry) or `Stale` so a later retry or refresh still
+            // verifies the draft instead of treating it as `Saved`.
             Err(error) => {
-                self.record_answer(account, &end(SendEnd::Unsent)).await;
+                self.record_answer(account, &end(SendEnd::ReadFailed { retry, stale }))
+                    .await;
                 Err(match error {
                     DraftError::OutcomeUnknown(detail) => DraftError::Retryable(RetryableFailure {
                         class: Retryable::Transient,

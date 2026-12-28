@@ -313,6 +313,16 @@ pub enum SendEnd {
     },
     /// Nothing was sent (refused, rate limited, deferred): back to saved.
     Unsent,
+    /// The pre-send read failed before Gmail answered whether the draft
+    /// still exists or changed: restore its prior state so a retry or
+    /// refresh still verifies it.
+    ReadFailed {
+        /// Whether this attempt took over a timed-out send whose outcome
+        /// is still unknown.
+        retry: bool,
+        /// Whether the row was stale before this send began.
+        stale: bool,
+    },
     /// A retry found the draft gone: it may have been sent.
     Unconfirmed,
     /// A retry found the draft holding another message: back to saved, at
@@ -603,7 +613,19 @@ fn end_send(
     };
     record.since = now;
     match end {
-        SendEnd::Unsent | SendEnd::Sent { .. } => record.state = DraftState::Saved,
+        SendEnd::ReadFailed { retry: true, .. } => {
+            record.state = DraftState::Sending(SendAttempt {
+                retry_at: now,
+                ..attempt
+            });
+        }
+        SendEnd::ReadFailed { stale: true, .. } => record.state = DraftState::Stale,
+        SendEnd::Unsent
+        | SendEnd::Sent { .. }
+        | SendEnd::ReadFailed {
+            retry: false,
+            stale: false,
+        } => record.state = DraftState::Saved,
         SendEnd::Unconfirmed => record.state = DraftState::SendUnconfirmed(attempt),
         SendEnd::Gone => {
             if let Some(record) = index.remove(draft) {
@@ -1850,5 +1872,164 @@ mod tests {
             MessageId("m3".into())
         );
         assert!(crate::invariants::check_drafts(&mirror).is_empty());
+    }
+
+    #[test]
+    fn end_send_read_failed_preserves_retry_sending_state() {
+        // Retry case: preserves Sending with attempt's started & cursor and retry_at = now.
+        let mut mirror = self::mirror();
+        let mut c = commit(&mirror, 0);
+        c.cursor = Some(crate::commit::CursorMove {
+            expected: None,
+            to: HistoryId(42),
+        });
+        c.sync = Some(crate::state::SyncState::Live);
+        apply(&mut mirror, &c);
+        save(&mut mirror, draft("r1", "m1", "t1"), 1);
+        begin_send(&mut mirror, "r1", 1_000);
+        let DraftRecorded::Started {
+            draft: row,
+            retry: true,
+            stale: false,
+        } = begin_send(&mut mirror, "r1", 61_000)
+        else {
+            panic!("expected retry start");
+        };
+        let started = row.state.attempt().expect("attempt").started;
+        let failed = DraftWrite::EndSend {
+            draft: DraftId("r1".into()),
+            started,
+            end: SendEnd::ReadFailed {
+                retry: true,
+                stale: false,
+            },
+        };
+        assert_eq!(
+            mirror.record_draft(&failed, Timestamp(61_500)),
+            DraftRecorded::Done
+        );
+        assert_eq!(
+            state(&mirror, "r1"),
+            Some(DraftState::Sending(SendAttempt {
+                started,
+                retry_at: Timestamp(61_500),
+                cursor: Some(HistoryId(42)),
+            }))
+        );
+        // Immediate caller retry succeeds without SendInProgress.
+        assert!(matches!(
+            begin_send(&mut mirror, "r1", 61_500),
+            DraftRecorded::Started {
+                retry: true,
+                stale: false,
+                ..
+            }
+        ));
+        // A late ReadFailed from the superseded attempt is ignored.
+        assert_eq!(
+            mirror.record_draft(&failed, Timestamp(61_600)),
+            DraftRecorded::Superseded
+        );
+
+        // RefreshDrafts at >= retry_at still transitions a missing draft to SendUnconfirmed.
+        let mut mirror = self::mirror();
+        save(&mut mirror, draft("r1", "m1", "t1"), 1);
+        begin_send(&mut mirror, "r1", 1_000);
+        let DraftRecorded::Started {
+            draft: row,
+            retry: true,
+            ..
+        } = begin_send(&mut mirror, "r1", 61_000)
+        else {
+            panic!("expected retry start");
+        };
+        let started = row.state.attempt().expect("attempt").started;
+        let failed = DraftWrite::EndSend {
+            draft: DraftId("r1".into()),
+            started,
+            end: SendEnd::ReadFailed {
+                retry: true,
+                stale: true,
+            },
+        };
+        assert_eq!(
+            mirror.record_draft(&failed, Timestamp(61_500)),
+            DraftRecorded::Done
+        );
+        reconcile(&mut mirror, Vec::new(), 61_500);
+        assert!(matches!(
+            state(&mirror, "r1"),
+            Some(DraftState::SendUnconfirmed(_))
+        ));
+    }
+
+    #[test]
+    fn end_send_read_failed_restores_stale_or_saved_state() {
+        // Stale case: restores DraftState::Stale so the next send still checks Gmail.
+        let mut mirror = self::mirror();
+        save(&mut mirror, draft("r1", "m1", "t1"), 1);
+        mirror.record_draft(
+            &DraftWrite::Stale {
+                draft: DraftId("r1".into()),
+                refresh_at: Timestamp(10_000),
+            },
+            Timestamp(500),
+        );
+        let DraftRecorded::Started {
+            draft: row,
+            retry: false,
+            stale: true,
+        } = begin_send(&mut mirror, "r1", 1_000)
+        else {
+            panic!("expected stale start");
+        };
+        let started = row.state.attempt().expect("attempt").started;
+        let failed = DraftWrite::EndSend {
+            draft: DraftId("r1".into()),
+            started,
+            end: SendEnd::ReadFailed {
+                retry: false,
+                stale: true,
+            },
+        };
+        assert_eq!(
+            mirror.record_draft(&failed, Timestamp(1_500)),
+            DraftRecorded::Done
+        );
+        assert_eq!(state(&mirror, "r1"), Some(DraftState::Stale));
+        assert!(matches!(
+            begin_send(&mut mirror, "r1", 2_000),
+            DraftRecorded::Started {
+                retry: false,
+                stale: true,
+                ..
+            }
+        ));
+
+        // Neither retry nor stale (e.g., if_message_id check on a Saved draft): returns to Saved.
+        let mut mirror = self::mirror();
+        save(&mut mirror, draft("r1", "m1", "t1"), 1);
+        let DraftRecorded::Started {
+            draft: row,
+            retry: false,
+            stale: false,
+        } = begin_send(&mut mirror, "r1", 1_000)
+        else {
+            panic!("expected saved start");
+        };
+        let started = row.state.attempt().expect("attempt").started;
+        let failed = DraftWrite::EndSend {
+            draft: DraftId("r1".into()),
+            started,
+            end: SendEnd::ReadFailed {
+                retry: false,
+                stale: false,
+            },
+        };
+        assert_eq!(
+            mirror.record_draft(&failed, Timestamp(1_500)),
+            DraftRecorded::Done
+        );
+        assert_eq!(state(&mirror, "r1"), Some(DraftState::Saved));
     }
 }

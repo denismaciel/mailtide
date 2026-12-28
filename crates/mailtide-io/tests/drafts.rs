@@ -2098,3 +2098,111 @@ fn draft_mutations_refuse_untracked_account_before_calling_gmail() {
         );
     });
 }
+
+#[test]
+fn a_retry_send_whose_pre_read_fails_stays_sending_and_still_detects_unconfirmed() {
+    block_on(async {
+        let (runner, setup) = runner();
+        synced(&runner).await;
+        let draft = create(&runner, 1, "a").await;
+        setup
+            .gmail
+            .fail_next("POST drafts/send", Fault::Lost { applied: true });
+        let error = runner
+            .send_draft(&account(), &draft.id, None, BUDGET)
+            .await
+            .expect_err("lost");
+        assert!(matches!(error, DraftError::OutcomeUnknown(_)), "{error:?}");
+        assert!(matches!(
+            view(&runner, &draft.id).await.expect("row").state,
+            DraftStatus::Sending { .. }
+        ));
+
+        setup.clock.advance(send_window());
+        let get_key = format!("GET drafts/{}", draft.id.0);
+        setup.gmail.fail_next(&get_key, Fault::Status(503));
+        let error = runner
+            .send_draft(&account(), &draft.id, None, BUDGET)
+            .await
+            .expect_err("503 on pre-read");
+        assert!(matches!(error, DraftError::Retryable(_)), "{error:?}");
+        let state = view(&runner, &draft.id).await.expect("row").state;
+        assert!(
+            matches!(state, DraftStatus::Sending { retry_at, .. } if retry_at <= setup.clock.now()),
+            "must remain Sending (retryable immediately), got {state:?}"
+        );
+
+        let before = requests(&setup).len();
+        let error = runner
+            .send_draft(&account(), &draft.id, None, BUDGET)
+            .await
+            .expect_err("gone");
+        assert_eq!(error, DraftError::SendUnconfirmed);
+        assert_eq!(
+            requests(&setup)[before..],
+            [format!("GET drafts/{}?minimal", draft.id.0)]
+        );
+        assert_eq!(setup.gmail.sent("POST drafts/send").len(), 1);
+        assert_eq!(
+            view(&runner, &draft.id).await.expect("row").state,
+            DraftStatus::SendUnconfirmed
+        );
+    });
+}
+
+#[test]
+fn a_stale_send_whose_pre_read_fails_stays_stale_and_still_checks_conflict() {
+    block_on(async {
+        let (runner, setup) = runner();
+        synced(&runner).await;
+        let draft = create(&runner, 1, "a").await;
+        let elsewhere = setup
+            .gmail
+            .lock()
+            .update_draft(
+                &draft.id.0,
+                &raw(&token(1), "elsewhere"),
+                Some(&draft.thread_id.0),
+            )
+            .expect("draft");
+        sync(&runner).await;
+        assert_eq!(
+            view(&runner, &draft.id).await.expect("row").state,
+            DraftStatus::Stale
+        );
+
+        let get_key = format!("GET drafts/{}", draft.id.0);
+        setup.gmail.fail_next(&get_key, Fault::Status(503));
+        let error = runner
+            .send_draft(&account(), &draft.id, None, BUDGET)
+            .await
+            .expect_err("503 on pre-read");
+        assert!(matches!(error, DraftError::Retryable(_)), "{error:?}");
+        assert_eq!(
+            view(&runner, &draft.id).await.expect("row").state,
+            DraftStatus::Stale,
+            "failed pre-read must keep Stale state"
+        );
+        assert!(setup.gmail.sent("POST drafts/send").is_empty());
+
+        let before = requests(&setup).len();
+        let error = runner
+            .send_draft(&account(), &draft.id, None, BUDGET)
+            .await
+            .expect_err("conflict");
+        assert_eq!(
+            error,
+            DraftError::Conflict {
+                current: message_id(&elsewhere)
+            }
+        );
+        assert_eq!(
+            requests(&setup)[before..],
+            [format!("GET drafts/{}?minimal", draft.id.0)]
+        );
+        assert!(setup.gmail.sent("POST drafts/send").is_empty());
+        let row = view(&runner, &draft.id).await.expect("row");
+        assert_eq!(row.state, DraftStatus::Saved);
+        assert_eq!(row.message_id, message_id(&elsewhere));
+    });
+}
