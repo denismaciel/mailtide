@@ -102,6 +102,9 @@ where
         ("status reads without claiming", |s| {
             Box::pin(status_does_not_claim(s))
         }),
+        ("account_head matches status without claiming", |s| {
+            Box::pin(account_head_matches_status(s))
+        }),
         ("resume restores a blocked account", |s| {
             Box::pin(resume_restores(s))
         }),
@@ -1674,6 +1677,96 @@ async fn status_does_not_claim<S: Store>(store: &S) -> Result<(), String> {
     expect(
         matches!(apply(store, &later).await?, CommitOutcome::Applied { .. }),
         "the engine keeps its claim",
+    )
+}
+
+async fn assert_head_matches_status<S: Store>(
+    store: &S,
+    label: &str,
+    expected_pending: bool,
+) -> Result<(), String> {
+    let head = store
+        .account_head(&account())
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let status = store
+        .status(&account())
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    match (head, status) {
+        (None, None) => Ok(()),
+        (Some(head), Some(status)) => {
+            expect(head.account == status.account, &format!("{label}: account"))?;
+            expect(head.sync == status.sync, &format!("{label}: sync"))?;
+            expect(head.epoch == status.epoch, &format!("{label}: epoch"))?;
+            expect(head.cursor == status.cursor, &format!("{label}: cursor"))?;
+            expect(
+                head.watch_expiration == status.watch_expiration,
+                &format!("{label}: watch_expiration"),
+            )?;
+            expect(
+                head.last_activity == status.last_activity,
+                &format!("{label}: last_activity"),
+            )?;
+            expect(
+                head.cooldown == status.cooldown,
+                &format!("{label}: cooldown"),
+            )?;
+            expect(head.state == status.state, &format!("{label}: state"))?;
+            expect(
+                head.generation == status.generation,
+                &format!("{label}: generation"),
+            )?;
+            expect(
+                head.has_pending_imports == (status.pending_imports > 0),
+                &format!("{label}: has_pending_imports matches pending_imports > 0"),
+            )?;
+            expect(
+                head.has_pending_imports == expected_pending,
+                &format!("{label}: has_pending_imports == {expected_pending}"),
+            )
+        }
+        (head, status) => Err(format!(
+            "{label}: head/status presence mismatch: head={head:?}, status={status:?}"
+        )),
+    }
+}
+
+async fn account_head_matches_status<S: Store>(store: &S) -> Result<(), String> {
+    // Unknown account.
+    assert_head_matches_status(store, "unknown", false).await?;
+
+    // Empty tracked account.
+    let snapshot = claim(store).await?;
+    assert_head_matches_status(store, "empty", false).await?;
+
+    // Pending-import account.
+    let mut c = commit(&snapshot, 0);
+    c.cursor = Some(CursorMove {
+        expected: None,
+        to: HistoryId(10),
+    });
+    c.sync = Some(mailtide::state::SyncState::Live);
+    c.messages = vec![observe("a", &["INBOX"], 10)];
+    apply(store, &c).await?;
+    assert_head_matches_status(store, "pending-import", true).await?;
+
+    // Imported account (all pending content imported).
+    let mut c = commit(&snapshot, 1);
+    c.messages = vec![import("a", &["INBOX"], 10)];
+    apply(store, &c).await?;
+    assert_head_matches_status(store, "imported", false).await?;
+
+    // Blocked account.
+    apply(store, &block_commit(&snapshot, 2)).await?;
+    assert_head_matches_status(store, "blocked", false).await?;
+
+    // Reading account_head never bumped the epoch.
+    let mut later = commit(&snapshot, 3);
+    later.messages = vec![observe("b", &["INBOX"], 11)];
+    expect(
+        matches!(apply(store, &later).await?, CommitOutcome::Applied { .. }),
+        "the engine keeps its claim after account_head",
     )
 }
 

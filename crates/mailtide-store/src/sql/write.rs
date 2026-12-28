@@ -186,6 +186,15 @@ impl SqlStore {
         generation: Option<u64>,
     ) -> Result<TrackOutcome, StoreError> {
         self.ensure_schema().await?;
+        if sqlx::query("SELECT 1 FROM mailtide_accounts WHERE account = $1")
+            .bind(account.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| unavailable(&e))?
+            .is_some()
+        {
+            return Ok(TrackOutcome::AlreadyTracked);
+        }
         let mut tx = self.begin().await?;
         let exists = sqlx::query("SELECT 1 FROM mailtide_accounts WHERE account = $1")
             .bind(account.as_str())

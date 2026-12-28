@@ -26,7 +26,7 @@ use mailtide::revision::{
     AckOutcome, ChangeFeed, ConsumerList, ConsumerName, FeedCursor, FeedPosition, Retention,
 };
 use mailtide::state::StoreSnapshot;
-use mailtide::status::{AccountStatus, ForgetOutcome, ResumeOutcome, TrackOutcome};
+use mailtide::status::{AccountHead, AccountStatus, ForgetOutcome, ResumeOutcome, TrackOutcome};
 use mailtide::submission::{
     SubmissionKey, SubmissionRow, SubmissionState, SubmissionWrite, SubmissionWritten,
 };
@@ -43,8 +43,8 @@ use crate::transport::{GmailTransport, TransportError};
 
 use super::direct::DIRECT_CALL;
 use super::{
-    Access, CallError, DirectCallResponse, LogAccounts, RunError, Runner, RunnerConfig, StopReason,
-    WatchMode, WriteSettings,
+    Access, CallError, DirectCallResponse, LogAccounts, Notified, RunError, Runner, RunnerConfig,
+    StopReason, WatchMode, WriteSettings,
 };
 
 fn account() -> AccountId {
@@ -647,6 +647,8 @@ struct SinglePermitStore {
     permit: Arc<tokio::sync::Semaphore>,
     in_flight_transport_active: Arc<AtomicBool>,
     store_called_during_transport: Arc<AtomicBool>,
+    status_calls: Arc<AtomicU32>,
+    head_calls: Arc<AtomicU32>,
 }
 
 impl SinglePermitStore {
@@ -656,6 +658,8 @@ impl SinglePermitStore {
             permit: Arc::new(tokio::sync::Semaphore::new(1)),
             in_flight_transport_active,
             store_called_during_transport: Arc::new(AtomicBool::new(false)),
+            status_calls: Arc::new(AtomicU32::new(0)),
+            head_calls: Arc::new(AtomicU32::new(0)),
         }
     }
 }
@@ -802,8 +806,15 @@ impl Store for SinglePermitStore {
             .await
     }
 
+    async fn account_head(&self, account: &AccountId) -> Result<Option<AccountHead>, StoreError> {
+        let _guard = self.permit.acquire().await.expect("open");
+        self.head_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.account_head(account).await
+    }
+
     async fn status(&self, account: &AccountId) -> Result<Option<AccountStatus>, StoreError> {
         let _guard = self.permit.acquire().await.expect("open");
+        self.status_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.status(account).await
     }
 
@@ -1153,4 +1164,79 @@ async fn concurrent_list_labels_and_commit_never_deadlock_sqlite_store() {
     assert_eq!(runner.transport().label_calls.load(Ordering::SeqCst), 1);
     let labels = runner.labels(&account()).await.expect("labels");
     assert!(labels.iter().any(|label| label.id.0 == "Label_1"));
+}
+
+#[tokio::test]
+async fn compact_and_notify_use_account_head_without_calling_status() {
+    let inner = MemoryStore::tracking(&[account()]);
+    seed_live_account_without_labels(&inner).await;
+
+    let store = SinglePermitStore::new(inner, Arc::new(AtomicBool::new(false)));
+    let status_calls = Arc::clone(&store.status_calls);
+    let head_calls = Arc::clone(&store.head_calls);
+
+    let runner = Runner::new(
+        store,
+        ObjectBlobs::memory(),
+        ConcurrentHistoryAndLabelsTransport {
+            in_flight_transport_active: Arc::new(AtomicBool::new(false)),
+            history_calls: AtomicU32::new(0),
+            label_calls: AtomicU32::new(0),
+        },
+        LocalGate::new(Budget::GMAIL_DEFAULT),
+        static_tokens(),
+        RunnerConfig {
+            access: Access::ReadWrite,
+            engine: EngineConfig::default(),
+            watch: WatchMode::Disabled,
+            log_accounts: LogAccounts::default(),
+            writes: WriteSettings::default(),
+        },
+    )
+    .with_clock(crate::Clock::from_fn(|| Timestamp(2_000)));
+
+    let head = runner
+        .head(&account())
+        .await
+        .expect("head")
+        .expect("tracked");
+    assert_eq!(head.cursor, Some(HistoryId(10)));
+    assert!(!head.has_pending_imports);
+
+    let through = FeedPosition {
+        generation: head.generation,
+        at: head.state.into(),
+    };
+    let compacted = runner
+        .compact(&account(), Some(through), Duration::from_secs(60))
+        .await
+        .expect("compact");
+    assert_eq!(compacted, 0);
+
+    let notified = runner
+        .notify(&account(), HistoryId(10), Duration::from_secs(5))
+        .await
+        .expect("notify current");
+    assert!(matches!(notified, Notified::Current), "{notified:?}");
+
+    let unknown = AccountId("unknown@example.com".into());
+    let notified_unknown = runner
+        .notify(&unknown, HistoryId(10), Duration::from_secs(5))
+        .await
+        .expect("notify unknown");
+    assert!(
+        matches!(notified_unknown, Notified::UnknownAccount),
+        "{notified_unknown:?}"
+    );
+
+    assert_eq!(
+        status_calls.load(Ordering::SeqCst),
+        0,
+        "head, compact, and notify must never call store.status()"
+    );
+    assert_eq!(
+        head_calls.load(Ordering::SeqCst),
+        4,
+        "head, compact, and both notify calls should use store.account_head()"
+    );
 }

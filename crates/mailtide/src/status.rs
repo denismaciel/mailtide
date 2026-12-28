@@ -38,6 +38,32 @@ pub struct ImportProgress {
     pub discovery_complete: bool,
 }
 
+/// Lightweight per-account head state, read without claiming the account and
+/// without counting messages, jobs or intents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountHead {
+    /// The account.
+    pub account: AccountId,
+    /// The stored lifecycle (with the block reason, if blocked).
+    pub sync: crate::state::SyncState,
+    /// The engine that last claimed the account.
+    pub epoch: crate::ids::Epoch,
+    /// The committed cursor.
+    pub cursor: Option<HistoryId>,
+    /// When the watch expires, if one was set.
+    pub watch_expiration: Option<Timestamp>,
+    /// When the mailbox last saw activity.
+    pub last_activity: Option<Timestamp>,
+    /// Active cooldown.
+    pub cooldown: Option<Cooldown>,
+    /// The change-feed position (pass to `changes` to read from here).
+    pub state: crate::revision::StateSeq,
+    /// The account's generation (see [`crate::revision::FeedPosition`]).
+    pub generation: u64,
+    /// Whether any message row is still awaiting content import.
+    pub has_pending_imports: bool,
+}
+
 /// What the store holds about an account, read without claiming it (so a
 /// dashboard never preempts a running sync).
 #[derive(Debug, Clone, PartialEq, Eq)]

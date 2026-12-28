@@ -1066,6 +1066,49 @@ pub(crate) struct Notification {
     pub(crate) history_id: u64,
 }
 
+/// Lightweight per-account head state (read without claiming it or counting rows).
+#[pyclass(frozen, get_all, module = "mailtide._core")]
+pub(crate) struct AccountHead {
+    pub(crate) account: String,
+    /// `bootstrapping`, `live`, `reconciling` or `blocked`.
+    pub(crate) phase: &'static str,
+    /// Why it is blocked, when `phase == "blocked"`.
+    pub(crate) blocked: Option<String>,
+    pub(crate) epoch: u64,
+    pub(crate) cursor: Option<u64>,
+    pub(crate) watch_expiration_ms: Option<i64>,
+    pub(crate) last_activity_ms: Option<i64>,
+    pub(crate) cooldown_until_ms: Option<i64>,
+    /// The change-feed position; pass to `changes` to read from here.
+    pub(crate) state: String,
+    pub(crate) generation: u64,
+    pub(crate) has_pending_imports: bool,
+}
+
+impl From<mailtide::status::AccountHead> for AccountHead {
+    fn from(h: mailtide::status::AccountHead) -> Self {
+        let blocked = match &h.sync {
+            mailtide::state::SyncState::Blocked { reason, .. } => Some(describe(reason)),
+            mailtide::state::SyncState::Bootstrapping(_)
+            | mailtide::state::SyncState::Live
+            | mailtide::state::SyncState::Reconciling(_) => None,
+        };
+        Self {
+            account: h.account.as_str().to_owned(),
+            phase: phase_name(h.sync.phase()),
+            blocked,
+            epoch: h.epoch.0,
+            cursor: h.cursor.map(|c| c.0),
+            watch_expiration_ms: h.watch_expiration.map(|t| t.0),
+            last_activity_ms: h.last_activity.map(|t| t.0),
+            cooldown_until_ms: h.cooldown.map(|c| c.until.0),
+            state: position(h.generation, h.state),
+            generation: h.generation,
+            has_pending_imports: h.has_pending_imports,
+        }
+    }
+}
+
 /// What the store holds about an account (read without claiming it).
 #[pyclass(frozen, get_all, module = "mailtide._core")]
 pub(crate) struct AccountStatus {
@@ -1696,6 +1739,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LabelDeletion>()?;
     m.add_class::<LabelColor>()?;
     m.add_class::<Notification>()?;
+    m.add_class::<AccountHead>()?;
     m.add_class::<AccountStatus>()?;
     m.add_class::<Progress>()?;
     m.add_class::<TrackResult>()?;

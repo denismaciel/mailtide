@@ -7,7 +7,7 @@ use mailtide::ids::{AccountId, LabelId, MessageId, ThreadId};
 use mailtide::labels::LabelSet;
 use mailtide::mirror::{Located, MessageRecord, MessageView};
 use mailtide::outbox::Intent;
-use mailtide::status::{AccountStatus, ActionCounts, JobCounts};
+use mailtide::status::{AccountHead, AccountStatus, ActionCounts, JobCounts};
 use mailtide::thread::ThreadView;
 use sqlx::{AssertSqlSafe, Row};
 
@@ -38,6 +38,41 @@ impl SqlStore {
             .collect()
     }
 
+    pub(super) async fn account_head_op(
+        &self,
+        account: &AccountId,
+    ) -> Result<Option<AccountHead>, StoreError> {
+        self.ensure_schema().await?;
+        let mut tx = self.begin_read_snapshot().await?;
+        let Some((record, seq)) = self.load_account_unlocked(&mut tx, account).await? else {
+            tx.rollback().await.map_err(|e| unavailable(&e))?;
+            return Ok(None);
+        };
+        let row = sqlx::query(
+            "SELECT CAST(CASE WHEN EXISTS(SELECT 1 FROM mailtide_messages WHERE account = $1 AND content IS NULL) THEN 1 ELSE 0 END AS BIGINT) AS has_pending",
+        )
+        .bind(account.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| unavailable(&e))?;
+        let has_pending: i64 = row
+            .try_get("has_pending")
+            .map_err(|e| corrupt("has_pending", e))?;
+        tx.rollback().await.map_err(|e| unavailable(&e))?;
+        Ok(Some(AccountHead {
+            account: account.clone(),
+            sync: record.sync,
+            epoch: record.epoch,
+            cursor: record.cursor,
+            watch_expiration: record.watch_expiration,
+            last_activity: record.last_activity,
+            cooldown: record.cooldown,
+            state: seq,
+            generation: record.generation,
+            has_pending_imports: has_pending != 0,
+        }))
+    }
+
     pub(super) async fn status_op(
         &self,
         account: &AccountId,
@@ -49,10 +84,9 @@ impl SqlStore {
             return Ok(None);
         };
         let counts = sqlx::query(
-            "SELECT COUNT(*) AS messages,
-                    CAST(COALESCE(SUM(CASE WHEN content IS NULL THEN 1 ELSE 0 END), 0) AS BIGINT) AS pending_imports,
-                    CAST(COALESCE(SUM(CASE WHEN unverified IS NOT NULL THEN 1 ELSE 0 END), 0) AS BIGINT) AS unverified
-             FROM mailtide_messages WHERE account = $1",
+            "SELECT (SELECT COUNT(*) FROM mailtide_messages WHERE account = $1) AS messages,
+                    (SELECT COUNT(*) FROM mailtide_messages WHERE account = $1 AND content IS NULL) AS pending_imports,
+                    (SELECT COUNT(*) FROM mailtide_messages WHERE account = $1 AND unverified IS NOT NULL) AS unverified",
         )
         .bind(account.as_str())
         .fetch_one(&mut *tx)

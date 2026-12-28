@@ -422,13 +422,13 @@ where
     /// The mirror's cursor, read before any row so that every row read
     /// after it is at least as new: history from it covers them all.
     async fn purge_cursor(&self, account: &AccountId) -> Result<HistoryId, PurgeError> {
-        let status = self
+        let head = self
             .store()
-            .status(account)
+            .account_head(account)
             .await
             .map_err(store_error)?
             .ok_or(PurgeError::NotTracked)?;
-        match (&status.sync, status.cursor) {
+        match (&head.sync, head.cursor) {
             (SyncState::Blocked { reason, .. }, _) => {
                 Err(PurgeError::AccountBlocked(reason.clone()))
             }

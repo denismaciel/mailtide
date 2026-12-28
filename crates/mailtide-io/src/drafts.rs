@@ -238,7 +238,7 @@ where
     async fn draft_tracked(&self, account: &AccountId) -> Result<(), DraftError> {
         match self
             .store()
-            .status(account)
+            .account_head(account)
             .await
             .map_err(|e| DraftError::Run(RunError::Store(e)))?
         {

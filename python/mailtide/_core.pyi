@@ -544,6 +544,20 @@ class ParsedMessage:
     attachments: list[Attachment]
 
 @final
+class AccountHead:
+    account: str
+    phase: Literal["bootstrapping", "live", "reconciling", "blocked"]
+    blocked: str | None
+    epoch: int
+    cursor: int | None
+    watch_expiration_ms: int | None
+    last_activity_ms: int | None
+    cooldown_until_ms: int | None
+    state: str
+    generation: int
+    has_pending_imports: bool
+
+@final
 class AccountStatus:
     account: str
     phase: Literal["bootstrapping", "live", "reconciling", "blocked"]
@@ -763,6 +777,7 @@ class Runner:
         destination: Literal["inbox", "archive"] = "inbox",
     ) -> Awaitable[int]: ...
     def prioritise(self, account: str, message_ids: list[str]) -> Awaitable[PrioritiseResult]: ...
+    def head(self, account: str) -> Awaitable[AccountHead | None]: ...
     def status(self, account: str) -> Awaitable[AccountStatus | None]: ...
     def accounts(self) -> Awaitable[list[str]]: ...
     def drift(
@@ -995,6 +1010,7 @@ class BlockingRunner:
         destination: Literal["inbox", "archive"] = "inbox",
     ) -> int: ...
     def prioritise(self, account: str, message_ids: list[str]) -> PrioritiseResult: ...
+    def head(self, account: str) -> AccountHead | None: ...
     def status(self, account: str) -> AccountStatus | None: ...
     def accounts(self) -> list[str]: ...
     def drift(

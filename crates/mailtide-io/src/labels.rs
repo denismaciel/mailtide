@@ -419,7 +419,12 @@ where
     /// schema this build does not match) before anything reaches Gmail: a
     /// write whose answer could not be recorded must not be sent.
     async fn tracked(&self, account: &AccountId) -> Result<(), LabelError> {
-        match self.store().status(account).await.map_err(store_error)? {
+        match self
+            .store()
+            .account_head(account)
+            .await
+            .map_err(store_error)?
+        {
             Some(_) => Ok(()),
             None => Err(store_error(mailtide_store::StoreError::NotTracked)),
         }

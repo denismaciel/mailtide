@@ -25,7 +25,7 @@ use mailtide::revision::{
     AckOutcome, ChangeFeed, ConsumerList, ConsumerName, FeedCursor, FeedPosition, Retention,
 };
 use mailtide::state::StoreSnapshot;
-use mailtide::status::{AccountStatus, ForgetOutcome, ResumeOutcome, TrackOutcome};
+use mailtide::status::{AccountHead, AccountStatus, ForgetOutcome, ResumeOutcome, TrackOutcome};
 use mailtide::submission::{
     SubmissionKey, SubmissionRow, SubmissionState, SubmissionWrite, SubmissionWritten,
 };
@@ -224,6 +224,14 @@ pub trait Store: Send + Sync {
         after: Option<&MessageId>,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<MessageId>, StoreError>> + Send;
+
+    /// Lightweight per-account head state, read without claiming the account
+    /// and without counting messages, jobs or intents. `None` for an unknown
+    /// account.
+    fn account_head(
+        &self,
+        account: &AccountId,
+    ) -> impl Future<Output = Result<Option<AccountHead>, StoreError>> + Send;
 
     /// What the store holds about an account, read without claiming it (so
     /// it never preempts a running sync). `None` for an unknown account.
@@ -522,6 +530,13 @@ macro_rules! delegate_store {
             ) -> Result<Vec<mailtide::ids::MessageId>, $crate::StoreError> {
                 $crate::Store::message_ids_labelled(&self.$field, account, label, after, limit)
                     .await
+            }
+
+            async fn account_head(
+                &self,
+                account: &mailtide::ids::AccountId,
+            ) -> Result<Option<mailtide::status::AccountHead>, $crate::StoreError> {
+                $crate::Store::account_head(&self.$field, account).await
             }
 
             async fn status(

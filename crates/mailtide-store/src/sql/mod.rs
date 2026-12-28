@@ -37,7 +37,7 @@ use mailtide::revision::{
     AckOutcome, ChangeFeed, ConsumerList, ConsumerName, FeedCursor, FeedPosition, Retention,
 };
 use mailtide::state::StoreSnapshot;
-use mailtide::status::{AccountStatus, ForgetOutcome, ResumeOutcome, TrackOutcome};
+use mailtide::status::{AccountHead, AccountStatus, ForgetOutcome, ResumeOutcome, TrackOutcome};
 use mailtide::submission::{
     SubmissionKey, SubmissionRow, SubmissionState, SubmissionWrite, SubmissionWritten,
 };
@@ -408,6 +408,10 @@ impl crate::Store for SqlStore {
         limit: u32,
     ) -> Result<Vec<MessageId>, StoreError> {
         self.message_ids_op(account, after, limit).await
+    }
+
+    async fn account_head(&self, account: &AccountId) -> Result<Option<AccountHead>, StoreError> {
+        self.account_head_op(account).await
     }
 
     async fn status(&self, account: &AccountId) -> Result<Option<AccountStatus>, StoreError> {

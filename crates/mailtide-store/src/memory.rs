@@ -21,7 +21,7 @@ use mailtide::revision::{
     StateSeq,
 };
 use mailtide::state::StoreSnapshot;
-use mailtide::status::{AccountStatus, ForgetOutcome, ResumeOutcome, TrackOutcome};
+use mailtide::status::{AccountHead, AccountStatus, ForgetOutcome, ResumeOutcome, TrackOutcome};
 use mailtide::submission::{
     SubmissionKey, SubmissionRow, SubmissionState, SubmissionWrite, SubmissionWritten,
 };
@@ -242,6 +242,10 @@ impl Store for MemoryStore {
             .lock()?
             .get(account)
             .map_or_default(|mirror| mirror.message_ids(after, limit)))
+    }
+
+    async fn account_head(&self, account: &AccountId) -> Result<Option<AccountHead>, StoreError> {
+        Ok(self.lock()?.get(account).map(AccountMirror::head))
     }
 
     async fn status(&self, account: &AccountId) -> Result<Option<AccountStatus>, StoreError> {

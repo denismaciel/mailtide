@@ -988,6 +988,26 @@ impl AccountMirror {
         applied
     }
 
+    /// Lightweight per-account head state (pure; no claim).
+    #[must_use]
+    pub fn head(&self) -> crate::status::AccountHead {
+        crate::status::AccountHead {
+            account: self.account.clone(),
+            sync: self.record.sync.clone(),
+            epoch: self.record.epoch,
+            cursor: self.record.cursor,
+            watch_expiration: self.record.watch_expiration,
+            last_activity: self.record.last_activity,
+            cooldown: self.record.cooldown.clone(),
+            state: self.seq,
+            generation: self.record.generation,
+            has_pending_imports: self
+                .messages
+                .values()
+                .any(|r| matches!(r.content, Content::Pending)),
+        }
+    }
+
     /// What the store holds about the account (pure; no claim).
     #[must_use]
     pub fn status(&self) -> crate::status::AccountStatus {

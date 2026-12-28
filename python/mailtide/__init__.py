@@ -10,6 +10,7 @@ from mailtide import config
 from mailtide._core import (
     SCHEMA_VERSION,
     AccountBlocked,
+    AccountHead,
     AccountNotTracked,
     AccountStatus,
     Address,
@@ -152,6 +153,7 @@ Change = (
 
 __all__ = [
     "AccountBlocked",
+    "AccountHead",
     "AccountNotTracked",
     "AccountStatus",
     "Address",

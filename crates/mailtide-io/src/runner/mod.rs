@@ -33,7 +33,7 @@ use mailtide::purge::PurgePolicy;
 use mailtide::quota::Priority;
 use mailtide::revision::{AckOutcome, ConsumerList, ConsumerName, FeedPosition, Retention};
 use mailtide::schedule::TimerKind;
-use mailtide::status::{AccountStatus, ResumeOutcome, TrackOutcome};
+use mailtide::status::{AccountHead, AccountStatus, ResumeOutcome, TrackOutcome};
 use mailtide::thread::ThreadView;
 use mailtide::{Engine, EngineConfig};
 use mailtide_store::{Store, StoreError};
@@ -224,6 +224,14 @@ where
         self.store.track_new(account).await.map_err(RunError::Store)
     }
 
+    /// Lightweight per-account head state, read without claiming it or counting rows.
+    pub async fn head(&self, account: &AccountId) -> Result<Option<AccountHead>, RunError> {
+        self.store
+            .account_head(account)
+            .await
+            .map_err(RunError::Store)
+    }
+
     /// What the store holds about `account`, without claiming it.
     pub async fn status(&self, account: &AccountId) -> Result<Option<AccountStatus>, RunError> {
         self.store.status(account).await.map_err(RunError::Store)
@@ -284,8 +292,8 @@ where
         let mut retention = Retention::new(self.clock.now());
         retention.max_idle = max_idle;
         if let Some(through) = through {
-            let status = self.status(account).await?;
-            if status.is_none_or(|s| s.generation != through.generation) {
+            let head = self.head(account).await?;
+            if head.is_none_or(|h| h.generation != through.generation) {
                 return Ok(0);
             }
             // Whole commits only: a position inside a commit keeps that
@@ -422,10 +430,14 @@ where
         history_id: HistoryId,
         budget: Duration,
     ) -> Result<Notified, RunError> {
-        let status = self.store.status(account).await.map_err(RunError::Store)?;
-        match status {
+        let head = self
+            .store
+            .account_head(account)
+            .await
+            .map_err(RunError::Store)?;
+        match head {
             None => Ok(Notified::UnknownAccount),
-            Some(status) if status.cursor.is_some_and(|cursor| cursor >= history_id) => {
+            Some(head) if head.cursor.is_some_and(|cursor| cursor >= history_id) => {
                 Ok(Notified::Current)
             }
             Some(_) => self

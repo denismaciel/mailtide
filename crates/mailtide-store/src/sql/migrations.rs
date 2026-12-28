@@ -121,7 +121,13 @@ const MIGRATIONS: &[&[&str]] = &[&[
        PRIMARY KEY(account, tracking_id))",
 ],
 // 13: message-keyed job lookups (`load_rows`, `load_account_jobs`).
-&["CREATE INDEX IF NOT EXISTS mailtide_jobs_message ON mailtide_jobs (account, message)"]];
+&["CREATE INDEX IF NOT EXISTS mailtide_jobs_message ON mailtide_jobs (account, message)"],
+// 14: partial indexes for pending content imports and unverified messages
+// (`status_op`, `account_head_op`).
+&[
+    "CREATE INDEX IF NOT EXISTS mailtide_messages_pending_content ON mailtide_messages (account) WHERE content IS NULL",
+    "CREATE INDEX IF NOT EXISTS mailtide_messages_unverified ON mailtide_messages (account) WHERE unverified IS NOT NULL",
+]];
 
 /// The schema version this build expects.
 #[allow(clippy::cast_possible_truncation)] // a handful of migrations, checked at compile time below

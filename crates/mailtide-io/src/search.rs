@@ -243,24 +243,24 @@ where
     ) -> Result<Answered, SearchError> {
         let deadline = crate::deadline_from_now(budget);
         let request = query.request(account, scope)?;
-        let status = self
+        let head = self
             .store()
-            .status(account)
+            .account_head(account)
             .await
             .map_err(|e| SearchError::Run(RunError::Store(e)))?
             .ok_or(SearchError::NotTracked)?;
-        if let SyncState::Blocked { reason, .. } = &status.sync {
+        if let SyncState::Blocked { reason, .. } = &head.sync {
             return Err(SearchError::AccountBlocked(reason.clone()));
         }
         // Read before Gmail is asked, so a change landing during the call
         // is after it.
         let position = Position {
             mirror_state: FeedPosition {
-                generation: status.generation,
-                at: status.state.into(),
+                generation: head.generation,
+                at: head.state.into(),
             },
-            cursor: status.cursor,
-            phase: status.sync.phase(),
+            cursor: head.cursor,
+            phase: head.sync.phase(),
         };
         self.check_labels(account, &request, query, deadline)
             .await?;

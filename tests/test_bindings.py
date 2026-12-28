@@ -167,3 +167,54 @@ def test_async_runner_sample_handles_non_positive_and_bounds_size() -> None:
         assert negative == []
         assert len(three) == 3
         assert len(set(three)) == 3
+
+
+def test_head_matches_status_for_blocking_and_async_runners() -> None:
+    with FakeGmail() as gmail:
+        gmail.add("m1", ["INBOX"])
+        blocking = mailtide.BlockingRunner(make_config(gmail.origin), tokens)
+        blocking.migrate()
+        assert blocking.head(ACCOUNT) is None
+
+        tracked = blocking.track(ACCOUNT)
+        empty_head = blocking.head(ACCOUNT)
+        empty_status = blocking.status(ACCOUNT)
+        assert isinstance(empty_head, mailtide.AccountHead)
+        assert empty_status is not None
+        assert empty_head.account == empty_status.account == ACCOUNT
+        assert empty_head.phase == empty_status.phase == "bootstrapping"
+        assert empty_head.blocked is None
+        assert empty_head.epoch == empty_status.epoch
+        assert empty_head.cursor == empty_status.cursor is None
+        assert empty_head.watch_expiration_ms == empty_status.watch_expiration_ms
+        assert empty_head.last_activity_ms == empty_status.last_activity_ms
+        assert empty_head.cooldown_until_ms == empty_status.cooldown_until_ms
+        assert empty_head.state == empty_status.state
+        assert empty_head.generation == tracked.generation
+        assert empty_head.has_pending_imports is False
+
+        blocking.run(ACCOUNT, budget_s=30)
+        live_head = blocking.head(ACCOUNT)
+        live_status = blocking.status(ACCOUNT)
+        assert live_head is not None and live_status is not None
+        assert live_head.phase == live_status.phase == "live"
+        assert live_head.cursor == live_status.cursor
+        assert live_head.state == live_status.state
+        assert live_head.epoch == live_status.epoch
+        assert live_head.has_pending_imports is False
+
+        async def check_async() -> tuple[mailtide.AccountHead | None, mailtide.AccountHead | None]:
+            runner = mailtide.Runner(make_config(gmail.origin), tokens)
+            await runner.migrate()
+            before = await runner.head(ACCOUNT)
+            await runner.track(ACCOUNT)
+            await runner.run(ACCOUNT, budget_s=30)
+            after = await runner.head(ACCOUNT)
+            return before, after
+
+        before, after = asyncio.run(check_async())
+        assert before is None
+        assert isinstance(after, mailtide.AccountHead)
+        assert after.account == ACCOUNT
+        assert after.phase == "live"
+        assert after.has_pending_imports is False

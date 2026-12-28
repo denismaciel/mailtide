@@ -461,10 +461,10 @@ where
     }
 
     async fn submission_generation(&self, account: &AccountId) -> Result<u64, SendError> {
-        self.status(account)
+        self.head(account)
             .await
             .map_err(SendError::Run)?
-            .map(|status| status.generation)
+            .map(|head| head.generation)
             .ok_or(SendError::Run(RunError::Store(StoreError::NotTracked)))
     }
 

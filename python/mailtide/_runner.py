@@ -14,6 +14,7 @@ from typing import Literal
 
 from mailtide import _core
 from mailtide._core import (
+    AccountHead,
     AccountStatus,
     ChangePage,
     ConsumerCursor,
@@ -201,6 +202,10 @@ class Runner:
         entry, or ``content`` in ``messages()``, says when a body is stored.
         At most 100 ids per call (``ValueError`` beyond)."""
         return await self._core.prioritise(account, message_ids)
+
+    async def head(self, account: str) -> AccountHead | None:
+        """Lightweight per-account head state, read without claiming it or counting rows."""
+        return await self._core.head(account)
 
     async def status(self, account: str) -> AccountStatus | None:
         """What the store holds about ``account``, read without claiming it."""

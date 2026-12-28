@@ -183,6 +183,7 @@ mod tests {
             store.refresh_facts(account, &[update]).await.err(),
         );
         purge_calls_refused(store, account, &refused).await;
+        refused("account_head", store.account_head(account).await.err());
         refused("status", store.status(account).await.err());
         refused("accounts", store.accounts().await.err());
         refused("resume", store.resume(account, now).await.err());
@@ -1044,6 +1045,9 @@ mod tests {
         ];
         // Revert newer migrations before rolling back the audit.
         [
+            "DROP INDEX IF EXISTS mailtide_messages_unverified",
+            "DROP INDEX IF EXISTS mailtide_messages_pending_content",
+            "DELETE FROM mailtide_schema WHERE version = 14",
             "DROP INDEX IF EXISTS mailtide_jobs_message",
             "DELETE FROM mailtide_schema WHERE version = 13",
             "DELETE FROM mailtide_jobs WHERE kind = 5",
@@ -1391,7 +1395,7 @@ mod tests {
     #[tokio::test]
     async fn migration_13_adds_jobs_message_index_used_by_lookups() {
         use crate::sql::SCHEMA_VERSION;
-        assert_eq!(SCHEMA_VERSION, 13);
+        const { assert!(SCHEMA_VERSION >= 13) };
         let store = SqliteStore::connect("sqlite::memory:")
             .await
             .expect("store");
@@ -1420,6 +1424,75 @@ mod tests {
             plan.iter()
                 .any(|step| step.contains("mailtide_jobs_message")),
             "{plan:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_14_adds_partial_message_indexes_used_by_status_and_head() {
+        use crate::sql::SCHEMA_VERSION;
+        assert_eq!(SCHEMA_VERSION, 14);
+        let store = SqliteStore::connect("sqlite::memory:")
+            .await
+            .expect("store");
+        store.migrate().await.expect("migrate");
+        for index in [
+            "mailtide_messages_pending_content",
+            "mailtide_messages_unverified",
+        ] {
+            assert_eq!(
+                store
+                    .inner
+                    .text_for_tests(&format!(
+                        "SELECT CAST(COUNT(*) AS TEXT) FROM sqlite_master
+                         WHERE type = 'index' AND name = '{index}'"
+                    ))
+                    .await
+                    .expect("index count"),
+                "1",
+                "{index}"
+            );
+        }
+        let pending_plan = store
+            .inner
+            .plan_for_tests(
+                "SELECT COUNT(*) FROM mailtide_messages WHERE account = $1 AND content IS NULL",
+                &["a@example.com"],
+            )
+            .await
+            .expect("pending plan");
+        assert!(
+            pending_plan
+                .iter()
+                .any(|step| step.contains("mailtide_messages_pending_content")),
+            "{pending_plan:?}"
+        );
+        let unverified_plan = store
+            .inner
+            .plan_for_tests(
+                "SELECT COUNT(*) FROM mailtide_messages WHERE account = $1 AND unverified IS NOT NULL",
+                &["a@example.com"],
+            )
+            .await
+            .expect("unverified plan");
+        assert!(
+            unverified_plan
+                .iter()
+                .any(|step| step.contains("mailtide_messages_unverified")),
+            "{unverified_plan:?}"
+        );
+        let exists_plan = store
+            .inner
+            .plan_for_tests(
+                "SELECT CAST(CASE WHEN EXISTS(SELECT 1 FROM mailtide_messages WHERE account = $1 AND content IS NULL) THEN 1 ELSE 0 END AS BIGINT) AS has_pending",
+                &["a@example.com"],
+            )
+            .await
+            .expect("exists plan");
+        assert!(
+            exists_plan
+                .iter()
+                .any(|step| step.contains("mailtide_messages_pending_content")),
+            "{exists_plan:?}"
         );
     }
 

@@ -20,7 +20,7 @@ def test_host_applied_migrations_are_current(tmp_path: Path) -> None:
         for migration in mailtide.migrations():
             for statement in migration.statements:
                 db.execute(statement)
-    assert mailtide.SCHEMA_VERSION == 13  # mailtide_jobs_message index
+    assert mailtide.SCHEMA_VERSION == 14  # partial indexes on mailtide_messages
     assert [m.version for m in mailtide.migrations()] == list(range(1, mailtide.SCHEMA_VERSION + 1))
     config = Config(Database(f"sqlite:{path}"), Blobs("memory:///"))
     runner = mailtide.BlockingRunner(config, tokens)
@@ -55,6 +55,7 @@ def every_database_call(
         "search": lambda: runner.search(ACCOUNT, "x"),
         "search_threads": lambda: runner.search_threads(ACCOUNT, "x"),
         "notify": lambda: runner.notify(ACCOUNT, 7),
+        "head": lambda: runner.head(ACCOUNT),
         "status": lambda: runner.status(ACCOUNT),
         "accounts": runner.accounts,
         "resume": lambda: runner.resume(ACCOUNT),

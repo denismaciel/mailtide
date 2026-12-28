@@ -37,12 +37,12 @@ use crate::errors::{
 };
 use crate::mime::{ForwardPlan, ReplyPlan, forward_view};
 use crate::types::{
-    AccountStatus, ConsumerCursor, DraftContent, DraftRef, DraftView, DriftResult, EmptyOutcome,
-    FactsRefresh, ForgetResult, Health, Label, LabelColor, LabelDeletion, LabelUpdate, MessageView,
-    NotifyResult, PartInfo, PartStream, PrioritiseResult, Progress, PurgeOutcome, ResumeResult,
-    RunOutcome, SchemaStatus, SearchPage, SendOutcome, SentDraft, StreamSlot, Submission,
-    ThreadSearchPage, ThreadView, TrackResult, change_page, consumer_cursor, message_view,
-    parse_since, parse_state, thread_view, too_old,
+    AccountHead, AccountStatus, ConsumerCursor, DraftContent, DraftRef, DraftView, DriftResult,
+    EmptyOutcome, FactsRefresh, ForgetResult, Health, Label, LabelColor, LabelDeletion,
+    LabelUpdate, MessageView, NotifyResult, PartInfo, PartStream, PrioritiseResult, Progress,
+    PurgeOutcome, ResumeResult, RunOutcome, SchemaStatus, SearchPage, SendOutcome, SentDraft,
+    StreamSlot, Submission, ThreadSearchPage, ThreadView, TrackResult, change_page,
+    consumer_cursor, message_view, parse_since, parse_state, thread_view, too_old,
 };
 
 /// `read_part` refuses larger parts unless told otherwise: 25 MiB, as
@@ -912,6 +912,15 @@ impl Shared {
             .await
             .map(PrioritiseResult::from)
             .map_err(run_error)
+    }
+
+    async fn head(self: Arc<Self>, account: AccountId) -> PyResult<Option<AccountHead>> {
+        Ok(self
+            .inner
+            .head(&account)
+            .await
+            .map_err(run_error)?
+            .map(AccountHead::from))
     }
 
     async fn status(self: Arc<Self>, account: AccountId) -> PyResult<Option<AccountStatus>> {
@@ -1852,6 +1861,11 @@ runner_impls! {
     fn prioritise(account: &str, message_ids: Vec<String>) -> PrioritiseResult {
         let ids = message_ids.into_iter().map(MessageId).collect();
         shared.clone().prioritise(account_id(account)?, ids)
+    }
+
+    /// Lightweight per-account head state, read without claiming it or counting rows.
+    fn head(account: &str) -> Option<AccountHead> {
+        shared.clone().head(account_id(account)?)
     }
 
     /// What the store holds about `account`, without claiming it.
