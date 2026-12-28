@@ -243,6 +243,28 @@ impl SqlStore {
             .map_err(|e| unavailable(&e))
     }
 
+    /// Raw `(id, content)` pairs for every message of `account` in id order (tests only).
+    #[cfg(test)]
+    pub(crate) async fn raw_contents_for_tests(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<(String, Option<String>)>, StoreError> {
+        let rows =
+            sqlx::query("SELECT id, content FROM mailtide_messages WHERE account = $1 ORDER BY id")
+                .bind(account.as_str())
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| unavailable(&e))?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    row.try_get("id").map_err(|e| corrupt("id", e))?,
+                    row.try_get("content").map_err(|e| corrupt("content", e))?,
+                ))
+            })
+            .collect()
+    }
+
     /// Delete every row (tests only).
     #[cfg(test)]
     pub(crate) async fn reset_for_tests(&self) -> Result<(), StoreError> {

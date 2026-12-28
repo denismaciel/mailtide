@@ -12,6 +12,7 @@ use sqlx::{Any, AssertSqlSafe, Row, Transaction};
 
 use crate::StoreError;
 
+use super::load::LoadContent;
 use super::submissions::load_token;
 use super::{SqlStore, VIEW_CHUNK, corrupt, json, parse, unavailable};
 
@@ -49,7 +50,14 @@ impl SqlStore {
             ..
         } = write
         {
-            Self::load_rows(&mut tx, account, std::slice::from_ref(message), &mut mirror).await?;
+            Self::load_rows(
+                &mut tx,
+                account,
+                std::slice::from_ref(message),
+                LoadContent::PresenceOnly,
+                &mut mirror,
+            )
+            .await?;
         }
         let before = mirror.clone();
         let outcome = mirror.record_draft(write, now);

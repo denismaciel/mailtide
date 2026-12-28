@@ -118,7 +118,7 @@ impl AccountMirror {
         };
         match &self.messages.get(id)?.content {
             Content::Imported(stored) => Some((**stored).clone()),
-            Content::Pending => None,
+            Content::Pending | Content::ImportedUnloaded => None,
         }
     }
 

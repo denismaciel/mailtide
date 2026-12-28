@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mailtide::commit::{Commit, CommitOutcome, DeletionEvidence, LabelOp, Rejection};
 use mailtide::gmail::{Label, LabelKind};
-use mailtide::ids::{AccountId, EngineVersion, Epoch, LabelId, MessageId, Timestamp};
+use mailtide::ids::{AccountId, EngineVersion, Epoch, HistoryId, LabelId, MessageId, Timestamp};
 use mailtide::jobs::{
     AttemptId, ClaimContext, ClaimOutcome, ClaimedJob, ClaimedWork, Job, JobKind, JobState,
     Prioritised,
 };
 use mailtide::mirror::{AccountMirror, AccountRecord, Content, FactsUpdate, MessageRecord};
-use mailtide::outbox::{ActionRequest, IntentOp, plan_delivery};
+use mailtide::outbox::{ActionRequest, Intent, IntentOp, plan_delivery};
 use mailtide::quota::Priority;
 use mailtide::reconcile::ListScope;
 use mailtide::revision::{Change, StateSeq};
@@ -21,7 +21,7 @@ use sqlx::{Any, AssertSqlSafe, Row, Transaction};
 use crate::StoreError;
 
 use super::drafts::write_drafts;
-use super::load::{LabelAttrs, job_from_row, load_intents, load_labels};
+use super::load::{LabelAttrs, LoadContent, job_from_row, load_intents, load_labels};
 use super::migrations::Dialect;
 use super::submissions::write_submission_diff;
 use super::{
@@ -107,40 +107,40 @@ impl SqlStore {
             .keys()
             .chain(after.messages.keys())
             .collect();
-        let mut changed = Vec::new();
+        let mut inserted_or_content = Vec::new();
+        let mut metadata_updated = Vec::new();
+        let mut deleted_messages = Vec::new();
         for id in ids {
             match (before.messages.get(id), after.messages.get(id)) {
-                (_, Some(record)) if before.messages.get(id) != Some(record) => {
-                    changed.push(record);
+                (None, Some(record)) => {
+                    inserted_or_content.push(record);
+                }
+                (Some(prev), Some(record)) if prev != record => {
+                    if prev.content == record.content {
+                        metadata_updated.push(record);
+                    } else {
+                        inserted_or_content.push(record);
+                    }
                 }
                 (Some(_), None) => {
-                    sqlx::query("DELETE FROM mailtide_messages WHERE account = $1 AND id = $2")
-                        .bind(account)
-                        .bind(id.0.as_str())
-                        .execute(&mut **tx)
-                        .await
-                        .map_err(|e| unavailable(&e))?;
+                    deleted_messages.push(id);
                 }
-                (_, Some(_)) | (None, None) => {}
+                (Some(_), Some(_)) | (None, None) => {}
             }
         }
-        put_messages(tx, account, &changed).await?;
-        for (id, checkpoint) in &after.tombstones {
-            if before.tombstones.get(id) != Some(checkpoint) {
-                sqlx::query(
-                    "INSERT INTO mailtide_tombstones (account, id, checkpoint) VALUES ($1, $2, $3)
-                     ON CONFLICT (account, id) DO UPDATE SET checkpoint = excluded.checkpoint",
-                )
-                .bind(account)
-                .bind(id.0.as_str())
-                .bind(int("checkpoint", checkpoint.0)?)
-                .execute(&mut **tx)
-                .await
-                .map_err(|e| unavailable(&e))?;
-            }
-        }
+        delete_messages(tx, account, &deleted_messages).await?;
+        update_message_metadata(tx, account, &metadata_updated).await?;
+        put_messages(tx, account, &inserted_or_content).await?;
+        let changed_tombstones: Vec<(&MessageId, HistoryId)> = after
+            .tombstones
+            .iter()
+            .filter(|(id, checkpoint)| before.tombstones.get(*id) != Some(*checkpoint))
+            .map(|(id, checkpoint)| (id, *checkpoint))
+            .collect();
+        put_tombstones(tx, account, &changed_tombstones).await?;
         let kinds: BTreeSet<&JobKind> = before.jobs.keys().chain(after.jobs.keys()).collect();
         let mut changed_jobs = Vec::new();
+        let mut deleted_jobs: BTreeMap<i64, Vec<&str>> = BTreeMap::new();
         for kind in kinds {
             match (before.jobs.get(kind), after.jobs.get(kind)) {
                 (_, Some(job)) if before.jobs.get(kind) != Some(job) => {
@@ -148,17 +148,12 @@ impl SqlStore {
                 }
                 (Some(_), None) => {
                     let (code, message) = kind_code(kind);
-                    sqlx::query("DELETE FROM mailtide_jobs WHERE account = $1 AND kind = $2 AND message = $3")
-                        .bind(account)
-                        .bind(code)
-                        .bind(message)
-                        .execute(&mut **tx)
-                        .await
-                        .map_err(|e| unavailable(&e))?;
+                    deleted_jobs.entry(code).or_default().push(message);
                 }
                 (_, Some(_)) | (None, None) => {}
             }
         }
+        delete_jobs(tx, account, &deleted_jobs).await?;
         put_jobs(tx, account, &changed_jobs).await?;
         write_seen(tx, account, before, after).await?;
         write_intents(tx, account, before, after).await?;
@@ -656,7 +651,7 @@ impl SqlStore {
         mirror.record = record;
         mirror.seq = seq;
         let ids: Vec<MessageId> = updates.iter().map(|update| update.id.clone()).collect();
-        Self::load_rows(&mut tx, account, &ids, &mut mirror).await?;
+        Self::load_rows(&mut tx, account, &ids, LoadContent::Full, &mut mirror).await?;
         let before = mirror.clone();
         let applied = mirror.refresh_facts(updates);
         Self::write_diff(&mut tx, &before, &mirror).await?;
@@ -687,7 +682,14 @@ impl SqlStore {
             .into_iter()
             .cloned()
             .collect();
-        Self::load_rows(&mut tx, account, &distinct, &mut mirror).await?;
+        Self::load_rows(
+            &mut tx,
+            account,
+            &distinct,
+            LoadContent::PresenceOnly,
+            &mut mirror,
+        )
+        .await?;
         let row = sqlx::query(
             "SELECT COUNT(*) AS n FROM mailtide_jobs WHERE account = $1 AND kind = $2
              AND priority = $3 AND state IN ('ready', 'deferred', 'running')",
@@ -731,7 +733,14 @@ impl SqlStore {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        Self::load_rows(&mut tx, account, &ids, &mut mirror).await?;
+        Self::load_rows(
+            &mut tx,
+            account,
+            &ids,
+            LoadContent::PresenceOnly,
+            &mut mirror,
+        )
+        .await?;
         let before = mirror.clone();
         let deleted = mirror.record_deleted(deletions, now);
         Self::write_diff(&mut tx, &before, &mirror).await?;
@@ -774,8 +783,94 @@ pub(super) async fn put_changes(
     Ok(())
 }
 
-/// Insert or replace `records`, a chunk of rows per statement (a label
-/// removal rewrites every row that carried it).
+async fn delete_messages(
+    tx: &mut Transaction<'static, Any>,
+    account: &str,
+    ids: &[&MessageId],
+) -> Result<(), StoreError> {
+    for chunk in ids.chunks(VIEW_CHUNK) {
+        let placeholders = (2..chunk.len() + 2)
+            .map(|n| format!("${n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // Only numbered placeholders are interpolated; ids are bound.
+        let mut query = sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM mailtide_messages WHERE account = $1 AND id IN ({placeholders})"
+        )))
+        .bind(account);
+        for id in chunk {
+            query = query.bind(id.0.as_str());
+        }
+        query
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| unavailable(&e))?;
+    }
+    Ok(())
+}
+
+/// Update only metadata columns on existing message rows, leaving `content`
+/// untouched so PostgreSQL HOT updates work and stored JSON is never
+/// re-serialized or rewritten.
+async fn update_message_metadata(
+    tx: &mut Transaction<'static, Any>,
+    account: &str,
+    records: &[&MessageRecord],
+) -> Result<(), StoreError> {
+    for chunk in records.chunks(WRITE_CHUNK) {
+        let values = (0..chunk.len())
+            .map(|i| {
+                let base = 5 * i + 2;
+                format!(
+                    "(${}, ${}, ${}, CAST(${} AS BIGINT), CAST(${} AS BIGINT))",
+                    base,
+                    base + 1,
+                    base + 2,
+                    base + 3,
+                    base + 4,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        // Only numbered placeholders are interpolated; values are bound.
+        let mut query = sqlx::query(AssertSqlSafe(format!(
+            "WITH updates(id, thread_id, labels, checkpoint, unverified) AS (VALUES {values})
+             UPDATE mailtide_messages
+             SET thread_id = updates.thread_id,
+                 labels = updates.labels,
+                 checkpoint = updates.checkpoint,
+                 unverified = updates.unverified
+             FROM updates
+             WHERE mailtide_messages.account = $1 AND mailtide_messages.id = updates.id"
+        )))
+        .bind(account);
+        for record in chunk {
+            query = query
+                .bind(record.id.0.as_str())
+                .bind(record.thread_id.0.as_str())
+                .bind(json(&record.labels)?)
+                .bind(
+                    record
+                        .checkpoint
+                        .map(|c| int("checkpoint", c.0))
+                        .transpose()?,
+                )
+                .bind(
+                    record
+                        .unverified
+                        .map(|c| int("unverified", c.0))
+                        .transpose()?,
+                );
+        }
+        query
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| unavailable(&e))?;
+    }
+    Ok(())
+}
+
+/// Insert or replace `records`, a chunk of rows per statement.
 pub(super) async fn put_messages(
     tx: &mut Transaction<'static, Any>,
     account: &str,
@@ -802,6 +897,12 @@ pub(super) async fn put_messages(
             let content = match &record.content {
                 Content::Pending => None,
                 Content::Imported(stored) => Some(json(stored.as_ref())?),
+                Content::ImportedUnloaded => {
+                    return Err(corrupt(
+                        "content",
+                        format!("cannot rewrite unloaded content for {}", record.id.0),
+                    ));
+                }
             };
             query = query
                 .bind(record.id.0.as_str())
@@ -825,6 +926,64 @@ pub(super) async fn put_messages(
             .execute(&mut **tx)
             .await
             .map_err(|e| unavailable(&e))?;
+    }
+    Ok(())
+}
+
+async fn put_tombstones(
+    tx: &mut Transaction<'static, Any>,
+    account: &str,
+    tombstones: &[(&MessageId, HistoryId)],
+) -> Result<(), StoreError> {
+    for chunk in tombstones.chunks(WRITE_CHUNK) {
+        let values = (0..chunk.len())
+            .map(|i| format!("($1, ${}, ${})", 2 * i + 2, 2 * i + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // Only numbered placeholders are interpolated; values are bound.
+        let mut query = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO mailtide_tombstones (account, id, checkpoint) VALUES {values}
+             ON CONFLICT (account, id) DO UPDATE SET checkpoint = excluded.checkpoint"
+        )))
+        .bind(account);
+        for (id, checkpoint) in chunk {
+            query = query
+                .bind(id.0.as_str())
+                .bind(int("checkpoint", checkpoint.0)?);
+        }
+        query
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| unavailable(&e))?;
+    }
+    Ok(())
+}
+
+async fn delete_jobs(
+    tx: &mut Transaction<'static, Any>,
+    account: &str,
+    by_kind: &BTreeMap<i64, Vec<&str>>,
+) -> Result<(), StoreError> {
+    for (code, messages) in by_kind {
+        for chunk in messages.chunks(VIEW_CHUNK) {
+            let placeholders = (3..chunk.len() + 3)
+                .map(|n| format!("${n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            // Only numbered placeholders are interpolated; keys are bound.
+            let mut query = sqlx::query(AssertSqlSafe(format!(
+                "DELETE FROM mailtide_jobs WHERE account = $1 AND kind = $2 AND message IN ({placeholders})"
+            )))
+            .bind(account)
+            .bind(*code);
+            for message in chunk {
+                query = query.bind(*message);
+            }
+            query
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| unavailable(&e))?;
+        }
     }
     Ok(())
 }
@@ -888,31 +1047,86 @@ pub(super) async fn write_intents(
 ) -> Result<(), StoreError> {
     let keys: BTreeSet<&(MessageId, LabelId)> =
         before.intents.keys().chain(after.intents.keys()).collect();
+    let mut changed: Vec<&Intent> = Vec::new();
+    let mut removed: Vec<(&str, &str)> = Vec::new();
     for key in keys {
         match (before.intents.get(key), after.intents.get(key)) {
             (_, Some(intent)) if before.intents.get(key) != Some(intent) => {
-                sqlx::query(
-                    "INSERT INTO mailtide_intents (account, message, label, intent) VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (account, message, label) DO UPDATE SET intent = excluded.intent",
-                )
-                .bind(account)
-                .bind(key.0.0.as_str())
-                .bind(key.1.0.as_str())
-                .bind(json(intent)?)
+                changed.push(intent);
+            }
+            (Some(_), None) => {
+                removed.push((key.0.0.as_str(), key.1.0.as_str()));
+            }
+            (_, Some(_)) | (None, None) => {}
+        }
+    }
+    for chunk in changed.chunks(WRITE_CHUNK) {
+        let values = (0..chunk.len())
+            .map(|i| format!("($1, ${}, ${}, ${})", 3 * i + 2, 3 * i + 3, 3 * i + 4))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // Only numbered placeholders are interpolated; values are bound.
+        let mut query = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO mailtide_intents (account, message, label, intent) VALUES {values}
+             ON CONFLICT (account, message, label) DO UPDATE SET intent = excluded.intent"
+        )))
+        .bind(account);
+        for intent in chunk {
+            query = query
+                .bind(intent.message.0.as_str())
+                .bind(intent.label.0.as_str())
+                .bind(json(intent)?);
+        }
+        query
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| unavailable(&e))?;
+    }
+    delete_intents(tx, account, &removed).await
+}
+
+async fn delete_intents(
+    tx: &mut Transaction<'static, Any>,
+    account: &str,
+    removed: &[(&str, &str)],
+) -> Result<(), StoreError> {
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let distinct_messages: BTreeSet<&str> = removed.iter().map(|(m, _)| *m).collect();
+    let distinct_labels: BTreeSet<&str> = removed.iter().map(|(_, l)| *l).collect();
+    let (group_col, in_col, grouped) = if distinct_labels.len() <= distinct_messages.len() {
+        let mut by_label: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (message, label) in removed {
+            by_label.entry(*label).or_default().push(*message);
+        }
+        ("label", "message", by_label)
+    } else {
+        let mut by_message: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (message, label) in removed {
+            by_message.entry(*message).or_default().push(*label);
+        }
+        ("message", "label", by_message)
+    };
+    for (group_key, items) in grouped {
+        for chunk in items.chunks(VIEW_CHUNK) {
+            let placeholders = (3..chunk.len() + 3)
+                .map(|n| format!("${n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            // Only constant column names and numbered placeholders are interpolated; keys are bound.
+            let mut query = sqlx::query(AssertSqlSafe(format!(
+                "DELETE FROM mailtide_intents WHERE account = $1 AND {group_col} = $2 AND {in_col} IN ({placeholders})"
+            )))
+            .bind(account)
+            .bind(group_key);
+            for item in chunk {
+                query = query.bind(*item);
+            }
+            query
                 .execute(&mut **tx)
                 .await
                 .map_err(|e| unavailable(&e))?;
-            }
-            (Some(_), None) => {
-                sqlx::query("DELETE FROM mailtide_intents WHERE account = $1 AND message = $2 AND label = $3")
-                    .bind(account)
-                    .bind(key.0.0.as_str())
-                    .bind(key.1.0.as_str())
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(|e| unavailable(&e))?;
-            }
-            (_, Some(_)) | (None, None) => {}
         }
     }
     Ok(())

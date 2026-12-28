@@ -309,13 +309,14 @@ pub fn check_refresh(before: &AccountMirror, after: &AccountMirror) -> Vec<Viola
             continue;
         };
         let same_content = match (&old.content, &new.content) {
-            (Content::Pending, Content::Pending) => true,
+            (Content::Pending, Content::Pending)
+            | (Content::ImportedUnloaded, Content::ImportedUnloaded) => true,
             (Content::Imported(old), Content::Imported(new)) => {
                 old.blob == new.blob
                     && old.internal_date == new.internal_date
                     && old.headers == new.headers
             }
-            (Content::Pending | Content::Imported(_), _) => false,
+            (Content::Pending | Content::Imported(_) | Content::ImportedUnloaded, _) => false,
         };
         let same_row = old.thread_id == new.thread_id
             && old.labels == new.labels

@@ -71,8 +71,28 @@ pub struct MessageRecord {
 pub enum Content {
     /// Not yet imported; an import job is recorded.
     Pending,
-    /// Stored.
+    /// Stored and loaded into memory.
     Imported(Box<StoredContent>),
+    /// Stored in the backing store, omitted from a metadata-only partial load.
+    ///
+    /// Distinct from [`Self::Pending`]: the row is already imported, does not
+    /// count as a pending import, must not emit a duplicate `MessageImported`
+    /// entry, and its persisted `content` column must be left untouched.
+    ImportedUnloaded,
+}
+
+impl Content {
+    /// Whether raw content has been imported (loaded or omitted from a partial load).
+    #[must_use]
+    pub fn is_imported(&self) -> bool {
+        matches!(self, Self::Imported(_) | Self::ImportedUnloaded)
+    }
+
+    /// Whether raw content is still pending import.
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
 }
 
 /// Where and what the raw content is.
@@ -151,7 +171,7 @@ impl MessageRecord {
             checkpoint: self.checkpoint,
             unverified: self.unverified.is_some(),
             content: match &self.content {
-                Content::Pending => None,
+                Content::Pending | Content::ImportedUnloaded => None,
                 Content::Imported(stored) => Some((**stored).clone()),
             },
             pending_actions: count(false),
@@ -363,7 +383,7 @@ impl AccountMirror {
                 let located = match (self.messages.get(id), self.tombstones.contains_key(id)) {
                     (_, true) => Located::Tombstone,
                     (Some(record), false) => Located::Row {
-                        imported: matches!(record.content, Content::Imported(_)),
+                        imported: record.content.is_imported(),
                     },
                     (None, false) => Located::Absent,
                 };
@@ -436,14 +456,35 @@ impl AccountMirror {
         if let Err(rejection) = check_guards(&self.record, commit, claimed) {
             return CommitOutcome::Rejected(rejection);
         }
-        let mut next = self.clone();
-        let skipped = next.apply_unguarded(commit);
         // Never persist a lifecycle and cursor that contradict each other
         // (e.g. Live without a cursor): the next engine couldn't start.
-        if next.snapshot().validate().is_err() {
+        // Validate the resulting (sync, cursor) before mutating in place so
+        // an invalid transition rejects atomically without cloning the mirror.
+        let mut next_sync = commit
+            .sync
+            .clone()
+            .unwrap_or_else(|| self.record.sync.clone());
+        for op in &commit.account_ops {
+            if let AccountOp::Block(reason) = op {
+                let resume = match next_sync {
+                    SyncState::Blocked { resume, .. } => resume,
+                    current => Box::new(current),
+                };
+                next_sync = SyncState::Blocked {
+                    reason: reason.clone(),
+                    resume,
+                };
+            }
+        }
+        let next_cursor = commit
+            .cursor
+            .as_ref()
+            .map(|cursor| cursor.to)
+            .or(self.record.cursor);
+        if crate::state::check_sync_cursor(&next_sync, next_cursor).is_err() {
             return CommitOutcome::Rejected(Rejection::InvalidTransition);
         }
-        *self = next;
+        let skipped = self.apply_unguarded(commit);
         CommitOutcome::Applied {
             state: self.seq,
             skipped,
@@ -517,7 +558,7 @@ impl AccountMirror {
         for op in &commit.messages {
             let before = message_op_id(op).and_then(|id| self.messages.get(id));
             let existed = before.is_some();
-            let was_imported = before.is_some_and(|r| matches!(r.content, Content::Imported(_)));
+            let was_imported = before.is_some_and(|r| r.content.is_imported());
             if matches!(op, MessageOp::FinishReconcile { .. }) {
                 self.abandon_active_audit();
             }
@@ -926,23 +967,71 @@ impl AccountMirror {
     }
 
     /// [`MessageOp::FinishReconcile`]: every row, with the scopes it was
-    /// listed in.
+    /// listed in. Mutates in place so large accounts never clone every
+    /// `MessageRecord` (and its `StoredContent`).
     fn finish_reconciliation(&mut self, baseline: HistoryId, plan: &JobPlan, seq: StateSeq) {
         let mut seen = std::mem::take(&mut self.seen);
         // A label deleted since it was enumerated lists nothing.
+        let deleted = &self.record.deleted_labels;
         for scopes in seen.values_mut() {
             scopes.retain(|scope| match scope {
                 ListScope::All => true,
-                ListScope::Label(label) => !self.record.deleted_labels.contains_key(label),
+                ListScope::Label(label) => !deleted.contains_key(label),
             });
         }
-        let decisions: Vec<Decision> = self
-            .messages
-            .values()
-            .map(|record| finish_reconcile(record, seen.get(&record.id), baseline, plan))
-            .collect();
-        for decision in decisions {
-            self.realize(decision, seq);
+        let jobs = &mut self.jobs;
+        let log = &mut self.log;
+        let release_job = |jobs: &mut BTreeMap<JobKind, Job>, kind: JobKind, due_at: Timestamp| {
+            if let Some(job) = jobs.get_mut(&kind)
+                && matches!(job.state, JobState::Running(_))
+            {
+                job.state = JobState::Ready { due_at };
+            }
+        };
+        for record in self.messages.values_mut() {
+            match (record.checkpoint, seen.get(&record.id)) {
+                (Some(checkpoint), _) if checkpoint >= baseline => {}
+                (None, Some(scopes)) => {
+                    let new_labels: LabelSet = scopes
+                        .iter()
+                        .filter_map(|scope| match scope {
+                            ListScope::All => None,
+                            ListScope::Label(label) => Some(label.clone()),
+                        })
+                        .collect();
+                    if record.labels != new_labels {
+                        log.push((
+                            seq,
+                            Change::LabelsChanged {
+                                id: record.id.clone(),
+                                thread_id: record.thread_id.clone(),
+                                added: new_labels.difference(&record.labels).cloned().collect(),
+                                removed: record.labels.difference(&new_labels).cloned().collect(),
+                            },
+                        ));
+                        record.labels = new_labels;
+                    }
+                    release_job(jobs, JobKind::Import(record.id.clone()), plan.import_due_at);
+                    release_job(jobs, JobKind::Verify(record.id.clone()), plan.verify_due_at);
+                }
+                (checkpoint, _) => {
+                    record.unverified = Some(
+                        record
+                            .unverified
+                            .unwrap_or(HistoryId(0))
+                            .max(checkpoint.unwrap_or(HistoryId(0))),
+                    );
+                    release_job(jobs, JobKind::Import(record.id.clone()), plan.import_due_at);
+                    release_job(jobs, JobKind::Verify(record.id.clone()), plan.verify_due_at);
+                    let new = NewJob {
+                        kind: JobKind::Verify(record.id.clone()),
+                        priority: plan.priority,
+                        due_at: plan.verify_due_at,
+                    };
+                    let job = enqueue(jobs.get(&new.kind), &new);
+                    jobs.insert(new.kind, job);
+                }
+            }
         }
     }
 
@@ -1001,10 +1090,7 @@ impl AccountMirror {
             cooldown: self.record.cooldown.clone(),
             state: self.seq,
             generation: self.record.generation,
-            has_pending_imports: self
-                .messages
-                .values()
-                .any(|r| matches!(r.content, Content::Pending)),
+            has_pending_imports: self.messages.values().any(|r| r.content.is_pending()),
         }
     }
 
@@ -1033,7 +1119,7 @@ impl AccountMirror {
             state: self.seq,
             generation: self.record.generation,
             messages: self.messages.len() as u64,
-            pending_imports: count(&|r| matches!(r.content, Content::Pending)),
+            pending_imports: count(&|r| r.content.is_pending()),
             unverified: count(&|r| r.unverified.is_some()),
             jobs,
             actions,
@@ -1203,7 +1289,7 @@ impl AccountMirror {
                 self.messages.get(id).map(|r| &r.content),
                 self.jobs.get(&kind),
             ) {
-                (Some(Content::Imported(_)), _) => &mut report.imported,
+                (Some(Content::Imported(_) | Content::ImportedUnloaded), _) => &mut report.imported,
                 // No row (never discovered, or tombstoned); a pending row
                 // always has its import (I6), so none is created here.
                 (None, _) | (Some(Content::Pending), None) => &mut report.unknown,

@@ -290,7 +290,7 @@ impl AccountMirror {
     fn rfc822_message_id(&self, message: &MessageId) -> Option<String> {
         match &self.messages.get(message)?.content {
             Content::Imported(stored) => stored.headers.rfc822_message_id.clone(),
-            Content::Pending => None,
+            Content::Pending | Content::ImportedUnloaded => None,
         }
     }
 }

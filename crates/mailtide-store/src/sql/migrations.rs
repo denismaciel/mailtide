@@ -127,7 +127,27 @@ const MIGRATIONS: &[&[&str]] = &[&[
 &[
     "CREATE INDEX IF NOT EXISTS mailtide_messages_pending_content ON mailtide_messages (account) WHERE content IS NULL",
     "CREATE INDEX IF NOT EXISTS mailtide_messages_unverified ON mailtide_messages (account) WHERE unverified IS NOT NULL",
+],
+// 15: partial indexes for claiming and next-due job lookups, and drop
+// `mailtide_messages_checkpoint` (avoids non-HOT rewrites on label edits and
+// prevents Postgres from scanning it for `WHERE account = $1`).
+&[
+    "DROP INDEX IF EXISTS mailtide_jobs_ready",
+    "CREATE INDEX IF NOT EXISTS mailtide_jobs_ready ON mailtide_jobs (account, priority DESC, due_at ASC, kind ASC, message ASC) WHERE state IN ('ready', 'deferred')",
+    "CREATE INDEX IF NOT EXISTS mailtide_jobs_due ON mailtide_jobs (account, due_at) WHERE state IN ('ready', 'deferred')",
+    "DROP INDEX IF EXISTS mailtide_messages_checkpoint",
 ]];
+
+/// Postgres-only storage parameters applied once migration 15 runs (not part
+/// of the portable `MIGRATIONS` list because `SQLite` rejects `ALTER TABLE ...
+/// SET (...)`).
+const POSTGRES_MIGRATION_15: &[&str] = &[
+    "ALTER TABLE mailtide_jobs SET (fillfactor = 70, autovacuum_vacuum_scale_factor = 0.05, autovacuum_vacuum_threshold = 50)",
+    "ALTER TABLE mailtide_changes SET (fillfactor = 70, autovacuum_vacuum_scale_factor = 0.05, autovacuum_vacuum_threshold = 50)",
+    "ALTER TABLE mailtide_audit_seen SET (fillfactor = 70, autovacuum_vacuum_scale_factor = 0.05, autovacuum_vacuum_threshold = 50)",
+    "ALTER TABLE mailtide_seen SET (fillfactor = 70, autovacuum_vacuum_scale_factor = 0.05, autovacuum_vacuum_threshold = 50)",
+    "ALTER TABLE mailtide_accounts SET (fillfactor = 70, autovacuum_vacuum_scale_factor = 0.05, autovacuum_vacuum_threshold = 50)",
+];
 
 /// The schema version this build expects.
 #[allow(clippy::cast_possible_truncation)] // a handful of migrations, checked at compile time below
@@ -289,6 +309,14 @@ impl SqlStore {
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| unavailable(&e))?;
+            }
+            if self.dialect == Dialect::Postgres && version == 15 {
+                for statement in POSTGRES_MIGRATION_15 {
+                    sqlx::query(*statement)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| unavailable(&e))?;
+                }
             }
             sqlx::query("INSERT INTO mailtide_schema (version) VALUES ($1)")
                 .bind(version)

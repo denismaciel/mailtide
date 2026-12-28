@@ -27,6 +27,17 @@ use super::{
     unavailable,
 };
 
+/// Whether [`SqlStore::load_rows`] reads and parses `mailtide_messages.content`
+/// JSON or only checks whether `content IS NOT NULL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoadContent {
+    /// Load and parse `StoredContent` JSON into [`Content::Imported`].
+    Full,
+    /// Only check `content IS NOT NULL`, yielding [`Content::Pending`] or
+    /// [`Content::ImportedUnloaded`] without reading or parsing JSON.
+    PresenceOnly,
+}
+
 impl SqlStore {
     pub(super) async fn load_account(
         &self,
@@ -249,7 +260,12 @@ impl SqlStore {
             }
         }
         let ids: Vec<MessageId> = ids.into_iter().collect();
-        Self::load_rows(tx, account, &ids, &mut mirror).await?;
+        let load_content = if commit.drafts.is_empty() {
+            LoadContent::PresenceOnly
+        } else {
+            LoadContent::Full
+        };
+        Self::load_rows(tx, account, &ids, load_content, &mut mirror).await?;
         Self::load_account_jobs(tx, account, &mut mirror).await?;
         Self::load_commit_drafts(tx, account, commit, &ids, &mut mirror).await?;
         load_import_submissions(tx, account, &commit.messages, &mut mirror).await?;
@@ -301,6 +317,18 @@ impl SqlStore {
         mirror: &mut AccountMirror,
     ) -> Result<(), StoreError> {
         if commit.drafts.is_empty() {
+            let touches_drafts = commit.messages.iter().any(|op| {
+                matches!(
+                    op,
+                    MessageOp::Observe(_)
+                        | MessageOp::PatchLabels { .. }
+                        | MessageOp::MarkImported { .. }
+                        | MessageOp::Tombstone { .. }
+                )
+            });
+            if !touches_drafts {
+                return Ok(());
+            }
             let tracking: Vec<&str> = commit
                 .messages
                 .iter()
@@ -331,6 +359,7 @@ impl SqlStore {
         tx: &mut Transaction<'static, Any>,
         account: &AccountId,
         ids: &[MessageId],
+        content: LoadContent,
         mirror: &mut AccountMirror,
     ) -> Result<(), StoreError> {
         for chunk in ids.chunks(LOAD_CHUNK) {
@@ -346,18 +375,7 @@ impl SqlStore {
                 query
             };
             // Only numbered placeholders are interpolated; ids are bound.
-            for row in fetch(format!(
-                "SELECT id, thread_id, labels, checkpoint, unverified, content FROM mailtide_messages
-                 WHERE account = $1 AND id IN ({placeholders})"
-            ))
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(|e| unavailable(&e))?
-            {
-                let id = MessageId(row.try_get("id").map_err(|e| corrupt("id", e))?);
-                let record = message_from_row(&id, &row)?;
-                mirror.messages.insert(id, record);
-            }
+            load_message_chunk(tx, account, chunk, &placeholders, content, mirror).await?;
             for row in fetch(format!(
                 "SELECT id, checkpoint FROM mailtide_tombstones WHERE account = $1 AND id IN ({placeholders})"
             ))
@@ -439,6 +457,46 @@ impl SqlStore {
     }
 }
 
+async fn load_message_chunk(
+    tx: &mut Transaction<'static, Any>,
+    account: &AccountId,
+    chunk: &[MessageId],
+    placeholders: &str,
+    content: LoadContent,
+    mirror: &mut AccountMirror,
+) -> Result<(), StoreError> {
+    let sql = match content {
+        LoadContent::Full => format!(
+            "SELECT id, thread_id, labels, checkpoint, unverified, content FROM mailtide_messages
+             WHERE account = $1 AND id IN ({placeholders})"
+        ),
+        LoadContent::PresenceOnly => format!(
+            "SELECT id, thread_id, labels, checkpoint, unverified,
+                    CAST(CASE WHEN content IS NULL THEN 0 ELSE 1 END AS BIGINT) AS imported
+             FROM mailtide_messages
+             WHERE account = $1 AND id IN ({placeholders})"
+        ),
+    };
+    // Only numbered placeholders are interpolated; ids are bound.
+    let mut query = sqlx::query(AssertSqlSafe(sql)).bind(account.as_str());
+    for id in chunk {
+        query = query.bind(id.0.as_str());
+    }
+    for row in query
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| unavailable(&e))?
+    {
+        let id = MessageId(row.try_get("id").map_err(|e| corrupt("id", e))?);
+        let record = match content {
+            LoadContent::Full => message_from_row(&id, &row)?,
+            LoadContent::PresenceOnly => message_from_metadata_row(&id, &row)?,
+        };
+        mirror.messages.insert(id, record);
+    }
+    Ok(())
+}
+
 pub(super) async fn load_intents(
     tx: &mut Transaction<'static, Any>,
     account: &AccountId,
@@ -484,6 +542,41 @@ pub(super) fn message_from_row(id: &MessageId, row: &AnyRow) -> Result<MessageRe
         content: match content {
             None => Content::Pending,
             Some(text) => Content::Imported(Box::new(parse::<StoredContent>("content", &text)?)),
+        },
+    })
+}
+
+pub(super) fn message_from_metadata_row(
+    id: &MessageId,
+    row: &AnyRow,
+) -> Result<MessageRecord, StoreError> {
+    let labels: String = row.try_get("labels").map_err(|e| corrupt("labels", e))?;
+    let imported: i64 = row
+        .try_get("imported")
+        .map_err(|e| corrupt("imported", e))?;
+    let checkpoint: Option<i64> = row
+        .try_get("checkpoint")
+        .map_err(|e| corrupt("checkpoint", e))?;
+    let unverified: Option<i64> = row
+        .try_get("unverified")
+        .map_err(|e| corrupt("unverified", e))?;
+    Ok(MessageRecord {
+        id: id.clone(),
+        thread_id: ThreadId(
+            row.try_get("thread_id")
+                .map_err(|e| corrupt("thread_id", e))?,
+        ),
+        labels: parse::<LabelSet>("labels", &labels)?,
+        checkpoint: checkpoint
+            .map(|c| uint("history id", c).map(HistoryId))
+            .transpose()?,
+        unverified: unverified
+            .map(|c| uint("history id", c).map(HistoryId))
+            .transpose()?,
+        content: if imported == 0 {
+            Content::Pending
+        } else {
+            Content::ImportedUnloaded
         },
     })
 }

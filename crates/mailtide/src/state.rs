@@ -131,18 +131,21 @@ impl ValidSnapshot {
 impl StoreSnapshot {
     /// Check that the fields agree with each other.
     pub fn validate(self) -> Result<ValidSnapshot, InvalidSnapshot> {
-        check(&self.sync, self.cursor)?;
+        check_sync_cursor(&self.sync, self.cursor)?;
         Ok(ValidSnapshot(self))
     }
 }
 
-fn check(sync: &SyncState, cursor: Option<HistoryId>) -> Result<(), InvalidSnapshot> {
+pub(crate) fn check_sync_cursor(
+    sync: &SyncState,
+    cursor: Option<HistoryId>,
+) -> Result<(), InvalidSnapshot> {
     match (sync, cursor) {
         (SyncState::Live, None) => Err(InvalidSnapshot::LiveWithoutCursor),
         (SyncState::Bootstrapping(_), Some(_)) => Err(InvalidSnapshot::BootstrappingWithCursor),
         (SyncState::Blocked { resume, .. }, cursor) => match resume.as_ref() {
             SyncState::Blocked { .. } => Err(InvalidSnapshot::NestedBlock),
-            other => check(other, cursor),
+            other => check_sync_cursor(other, cursor),
         },
         (SyncState::Live, Some(_))
         | (SyncState::Bootstrapping(_), None)

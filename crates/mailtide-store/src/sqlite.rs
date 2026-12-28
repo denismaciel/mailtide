@@ -1045,6 +1045,11 @@ mod tests {
         ];
         // Revert newer migrations before rolling back the audit.
         [
+            "CREATE INDEX IF NOT EXISTS mailtide_messages_checkpoint ON mailtide_messages (account, checkpoint)",
+            "DROP INDEX IF EXISTS mailtide_jobs_due",
+            "DROP INDEX IF EXISTS mailtide_jobs_ready",
+            "CREATE INDEX IF NOT EXISTS mailtide_jobs_ready ON mailtide_jobs (account, state, priority, due_at)",
+            "DELETE FROM mailtide_schema WHERE version = 15",
             "DROP INDEX IF EXISTS mailtide_messages_unverified",
             "DROP INDEX IF EXISTS mailtide_messages_pending_content",
             "DELETE FROM mailtide_schema WHERE version = 14",
@@ -1430,7 +1435,7 @@ mod tests {
     #[tokio::test]
     async fn migration_14_adds_partial_message_indexes_used_by_status_and_head() {
         use crate::sql::SCHEMA_VERSION;
-        assert_eq!(SCHEMA_VERSION, 14);
+        const { assert!(SCHEMA_VERSION >= 14) };
         let store = SqliteStore::connect("sqlite::memory:")
             .await
             .expect("store");
@@ -1623,5 +1628,635 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[tokio::test]
+    async fn migration_15_updates_job_indexes_and_drops_checkpoint_index() {
+        use crate::sql::{SCHEMA_VERSION, SchemaState, migrations};
+        assert_eq!(SCHEMA_VERSION, 15);
+        let store = SqliteStore::connect("sqlite::memory:")
+            .await
+            .expect("store");
+        // Apply migrations 1..=14 first so we also test upgrading an existing DB.
+        for migration in migrations().into_iter().filter(|m| m.version <= 14) {
+            for statement in migration.statements {
+                store
+                    .inner
+                    .execute_for_tests(&statement)
+                    .await
+                    .expect("pre-15 migration");
+            }
+        }
+        assert_eq!(
+            store.inner.schema().await.expect("schema"),
+            SchemaState::Behind {
+                applied: 14,
+                expected: SCHEMA_VERSION,
+            }
+        );
+        assert_eq!(
+            store
+                .inner
+                .text_for_tests(
+                    "SELECT CAST(COUNT(*) AS TEXT) FROM sqlite_master
+                     WHERE type = 'index' AND name = 'mailtide_messages_checkpoint'",
+                )
+                .await
+                .expect("checkpoint index before 15"),
+            "1"
+        );
+
+        store.migrate().await.expect("migrate to 15");
+        assert_eq!(
+            store.inner.schema().await.expect("schema"),
+            SchemaState::Current {
+                version: SCHEMA_VERSION,
+            }
+        );
+        assert_eq!(
+            store
+                .inner
+                .text_for_tests(
+                    "SELECT CAST(COUNT(*) AS TEXT) FROM sqlite_master
+                     WHERE type = 'index' AND name = 'mailtide_messages_checkpoint'",
+                )
+                .await
+                .expect("checkpoint index dropped"),
+            "0"
+        );
+        for index in ["mailtide_jobs_ready", "mailtide_jobs_due"] {
+            assert_eq!(
+                store
+                    .inner
+                    .text_for_tests(&format!(
+                        "SELECT CAST(COUNT(*) AS TEXT) FROM sqlite_master
+                         WHERE type = 'index' AND name = '{index}'"
+                    ))
+                    .await
+                    .expect("index exists"),
+                "1",
+                "{index}"
+            );
+        }
+
+        // Verify EXPLAIN QUERY PLAN for claim_jobs uses mailtide_jobs_ready.
+        let claim_plan = store
+            .inner
+            .plan_for_tests(
+                "SELECT kind, message, priority, failed_attempts, state, due_at, attempt, failure
+                 FROM mailtide_jobs
+                 WHERE account = $1 AND state IN ('ready', 'deferred') AND due_at <= $2 AND priority >= $4
+                 ORDER BY priority DESC, due_at ASC, kind ASC, message ASC LIMIT $3",
+                &["a@example.com", "1000", "10", "0"],
+            )
+            .await
+            .expect("claim plan");
+        assert!(
+            claim_plan
+                .iter()
+                .any(|step| step.contains("mailtide_jobs_ready")),
+            "{claim_plan:?}"
+        );
+
+        // Verify EXPLAIN QUERY PLAN for next_due uses mailtide_jobs_due.
+        let due_plan = store
+            .inner
+            .plan_for_tests(
+                "SELECT MIN(due_at) AS due FROM mailtide_jobs
+                 WHERE account = $1 AND state IN ('ready', 'deferred')",
+                &["a@example.com"],
+            )
+            .await
+            .expect("due plan");
+        assert!(
+            due_plan
+                .iter()
+                .any(|step| step.contains("mailtide_jobs_due")),
+            "{due_plan:?}"
+        );
+    }
+
+    fn make_large_commit(
+        account: &AccountId,
+        epoch: mailtide::ids::Epoch,
+        seq: u64,
+    ) -> mailtide::commit::Commit {
+        use mailtide::commit::{Commit, JobPlan};
+        use mailtide::ids::{CommitId, ENGINE_VERSION, Timestamp};
+        use mailtide::quota::Priority;
+        Commit {
+            id: CommitId { epoch, seq },
+            account: account.clone(),
+            epoch,
+            account_generation: 1,
+            engine_version: ENGINE_VERSION,
+            cursor: None,
+            claim: None,
+            sync: None,
+            messages: Vec::new(),
+            labels: Vec::new(),
+            account_ops: Vec::new(),
+            job_plan: JobPlan {
+                priority: Priority::Backfill,
+                import_due_at: Timestamp(10),
+                draft_import_due_at: Timestamp(10),
+                verify_due_at: Timestamp(10),
+                cleanup_due_at: Timestamp(10),
+                deliver_due_at: Timestamp(10),
+                confirm_due_at: Timestamp(10),
+                draft_refresh_due_at: Timestamp(10),
+            },
+            jobs: Vec::new(),
+            intents: Vec::new(),
+            drafts: Vec::new(),
+        }
+    }
+
+    async fn populate_large_account(
+        store: &SqliteStore,
+        account: &AccountId,
+        padding: &str,
+    ) -> (mailtide::ids::Epoch, u64) {
+        use mailtide::commit::{CursorMove, LabelOp, MessageOp};
+        use mailtide::gmail::{HeaderFacts, Label, LabelKind, MessageObservation};
+        use mailtide::ids::{
+            BlobRef, ENGINE_VERSION, HistoryId, LabelId, MessageId, ThreadId, Timestamp,
+        };
+        use mailtide::labels::set;
+        use mailtide::state::SyncState;
+
+        store.track(account, 1).await.expect("track");
+        let epoch = store
+            .claim(account, ENGINE_VERSION)
+            .await
+            .expect("claim")
+            .epoch;
+
+        let mut setup = make_large_commit(account, epoch, 1);
+        setup.cursor = Some(CursorMove {
+            expected: None,
+            to: HistoryId(10),
+        });
+        setup.sync = Some(SyncState::Live);
+        setup.labels = vec![LabelOp::ReplaceAll {
+            labels: vec![
+                Label::plain(LabelId("INBOX".into()), "INBOX", LabelKind::System),
+                Label::plain(LabelId("UNREAD".into()), "UNREAD", LabelKind::System),
+                Label::plain(LabelId("Label_1".into()), "Work", LabelKind::User),
+                Label::plain(LabelId("Label_2".into()), "Keep", LabelKind::User),
+            ],
+            generation: 0,
+            at: Timestamp(1),
+            removed: set([]),
+        }];
+        assert!(matches!(
+            store.apply(&setup).await.expect("setup"),
+            mailtide::commit::CommitOutcome::Applied { .. }
+        ));
+
+        let mut next_seq = 2_u64;
+        for chunk in (0..1_900_u32).collect::<Vec<_>>().chunks(500) {
+            let mut commit = make_large_commit(account, epoch, next_seq);
+            next_seq += 1;
+            commit.messages = chunk
+                .iter()
+                .map(|n| MessageOp::MarkImported {
+                    observation: MessageObservation {
+                        id: MessageId(format!("m{n:04}")),
+                        thread_id: ThreadId(format!("t{n:04}")),
+                        labels: set(["INBOX", "Label_1", "Label_2"]),
+                        checkpoint: HistoryId(10),
+                    },
+                    blob: BlobRef(format!("blobs/m{n:04}.eml")),
+                    size: 4_096 + u64::from(*n),
+                    internal_date: Timestamp(1_000 + i64::from(*n)),
+                    headers: Box::new(HeaderFacts {
+                        subject: Some(format!("Subject #{n:04} {padding}")),
+                        from: Some("sender@example.com".into()),
+                        to: vec!["large@example.com".into()],
+                        rfc822_message_id: Some(format!("<m{n:04}@example.com>")),
+                        ..HeaderFacts::default()
+                    }),
+                    facts: None,
+                })
+                .collect();
+            assert!(matches!(
+                store.apply(&commit).await.expect("import batch"),
+                mailtide::commit::CommitOutcome::Applied { .. }
+            ));
+        }
+
+        let mut pending_commit = make_large_commit(account, epoch, next_seq);
+        next_seq += 1;
+        pending_commit.messages = (1_900..2_000_u32)
+            .map(|n| {
+                MessageOp::Observe(MessageObservation {
+                    id: MessageId(format!("m{n:04}")),
+                    thread_id: ThreadId(format!("t{n:04}")),
+                    labels: set(["INBOX", "Label_1"]),
+                    checkpoint: HistoryId(10),
+                })
+            })
+            .collect();
+        assert!(matches!(
+            store.apply(&pending_commit).await.expect("pending batch"),
+            mailtide::commit::CommitOutcome::Applied { .. }
+        ));
+        admit_label_removals(store, account).await;
+        (epoch, next_seq)
+    }
+
+    async fn admit_label_removals(store: &SqliteStore, account: &AccountId) {
+        use mailtide::ids::{LabelId, MessageId, Timestamp};
+        use mailtide::outbox::{Action, ActionRequest, LabelDelta};
+
+        for (count, label, at) in [(100_u32, "Label_1", 20), (10_u32, "Label_2", 21)] {
+            let ids: Vec<MessageId> = (0..count).map(|n| MessageId(format!("m{n:04}"))).collect();
+            let delta = LabelDelta::new(vec![], vec![LabelId(label.into())]).expect("delta");
+            assert_eq!(
+                store
+                    .admit(
+                        account,
+                        &ActionRequest::Messages {
+                            ids,
+                            action: Action::ChangeLabels(delta),
+                        },
+                        Timestamp(at),
+                    )
+                    .await
+                    .expect("admit"),
+                count
+            );
+        }
+    }
+
+    async fn drain_feed(
+        store: &SqliteStore,
+        account: &AccountId,
+        seq: mailtide::revision::StateSeq,
+    ) -> Vec<mailtide::revision::Change> {
+        use mailtide::revision::{ChangeFeed, FeedCursor};
+        let mut cursor = FeedCursor { seq, entry: None };
+        let mut all = Vec::new();
+        loop {
+            let ChangeFeed::Page(page) =
+                store.changes(account, cursor, 500).await.expect("changes")
+            else {
+                panic!("expected page");
+            };
+            all.extend(page.changes.into_iter().map(|entry| entry.change));
+            cursor = page.next;
+            if !page.has_more {
+                break;
+            }
+        }
+        all
+    }
+
+    async fn run_large_finish_reconcile(
+        store: &SqliteStore,
+        account: &AccountId,
+        epoch: mailtide::ids::Epoch,
+        next_seq: u64,
+        snapshot_contents: &[(String, Option<String>)],
+        padding: &str,
+    ) {
+        use mailtide::commit::{CursorMove, MessageOp};
+        use mailtide::ids::{HistoryId, LabelId, MessageId, ThreadId};
+        use mailtide::labels::set;
+        use mailtide::reconcile::{ListScope, ReconcileProgress, ReconcileReason};
+        use mailtide::revision::Change;
+        use mailtide::state::SyncState;
+
+        let mut start = make_large_commit(account, epoch, next_seq);
+        start.sync = Some(SyncState::Reconciling(ReconcileProgress::begin(
+            ReconcileReason::HistoryExpired,
+        )));
+        start.messages = vec![MessageOp::Listed {
+            id: MessageId("m2000".into()),
+            thread_id: ThreadId("t2000".into()),
+            scope: ListScope::Label(LabelId("INBOX".into())),
+            baseline: HistoryId(20),
+        }];
+        assert!(matches!(
+            store.apply(&start).await.expect("start reconcile"),
+            mailtide::commit::CommitOutcome::Applied { .. }
+        ));
+
+        let head_before = store
+            .account_head(account)
+            .await
+            .expect("head")
+            .expect("tracked");
+        let mut finish = make_large_commit(account, epoch, next_seq + 1);
+        finish.cursor = Some(CursorMove {
+            expected: Some(HistoryId(10)),
+            to: HistoryId(20),
+        });
+        finish.sync = Some(SyncState::Live);
+        finish.messages = vec![MessageOp::FinishReconcile {
+            baseline: HistoryId(20),
+        }];
+        assert!(matches!(
+            store.apply(&finish).await.expect("finish reconcile"),
+            mailtide::commit::CommitOutcome::Applied { .. }
+        ));
+
+        let after_finish = store
+            .inner
+            .raw_contents_for_tests(account)
+            .await
+            .expect("raw contents after finish");
+        assert_eq!(after_finish.len(), 2_001);
+        assert_eq!(
+            &after_finish[..2_000],
+            snapshot_contents,
+            "FinishReconcile must leave mailtide_messages.content byte-for-byte intact"
+        );
+        assert_eq!(after_finish[2_000], ("m2000".into(), None));
+
+        let status = store
+            .status(account)
+            .await
+            .expect("status")
+            .expect("tracked");
+        assert_eq!(
+            (status.messages, status.pending_imports, status.unverified),
+            (2_001, 101, 2_001)
+        );
+        assert!(status.jobs.ready >= 2_102, "{:?}", status.jobs);
+
+        let sample = store
+            .messages(
+                account,
+                &[
+                    MessageId("m0000".into()),
+                    MessageId("m1899".into()),
+                    MessageId("m1900".into()),
+                    MessageId("m2000".into()),
+                ],
+            )
+            .await
+            .expect("sample views");
+        assert!(sample[0].unverified);
+        assert_eq!(sample[0].observed_labels, set(["INBOX", "Label_2"]));
+        assert_eq!(
+            sample[0]
+                .content
+                .as_ref()
+                .and_then(|c| c.headers.subject.as_deref()),
+            Some(format!("Subject #0000 {padding}").as_str())
+        );
+        assert!(sample[2].content.is_none());
+        assert_eq!(sample[3].observed_labels, set(["INBOX"]));
+
+        let finish_changes = drain_feed(store, account, head_before.state).await;
+        assert!(
+            !finish_changes
+                .iter()
+                .any(|c| matches!(c, Change::MessageImported { .. }))
+        );
+    }
+
+    async fn run_large_label_removal(
+        store: &SqliteStore,
+        account: &AccountId,
+        snapshot_contents: &[(String, Option<String>)],
+    ) {
+        use mailtide::commit::LabelOp;
+        use mailtide::ids::{LabelId, Timestamp};
+        use mailtide::labels::set;
+        use mailtide::revision::Change;
+
+        let head_before = store
+            .account_head(account)
+            .await
+            .expect("head")
+            .expect("tracked");
+        assert!(head_before.has_pending_imports);
+
+        store
+            .record_label(
+                account,
+                &LabelOp::Remove {
+                    id: LabelId("Label_1".into()),
+                    at: Timestamp(30),
+                },
+            )
+            .await
+            .expect("record_label remove");
+
+        assert_eq!(
+            store
+                .inner
+                .raw_contents_for_tests(account)
+                .await
+                .expect("raw contents after label removal"),
+            snapshot_contents,
+            "record_label(Remove) must leave mailtide_messages.content byte-for-byte intact"
+        );
+        let status = store
+            .status(account)
+            .await
+            .expect("status")
+            .expect("tracked");
+        assert_eq!(
+            (
+                status.messages,
+                status.pending_imports,
+                status.unverified,
+                status.actions.pending
+            ),
+            (2_000, 100, 0, 10)
+        );
+        assert!(
+            store
+                .message_ids_labelled(account, &LabelId("Label_1".into()), None, 10)
+                .await
+                .expect("labelled")
+                .is_empty()
+        );
+        let label_changes = drain_feed(store, account, head_before.state).await;
+        assert_eq!(
+            label_changes
+                .iter()
+                .filter(|c| matches!(c, Change::LabelsChanged { removed, .. } if *removed == set(["Label_1"])))
+                .count(),
+            2_000
+        );
+        assert!(
+            !label_changes
+                .iter()
+                .any(|c| matches!(c, Change::MessageImported { .. }))
+        );
+    }
+
+    async fn verify_reimport_unloaded_row(
+        store: &SqliteStore,
+        account: &AccountId,
+        epoch: mailtide::ids::Epoch,
+        seq: u64,
+    ) {
+        use mailtide::commit::MessageOp;
+        use mailtide::gmail::{HeaderFacts, MessageObservation};
+        use mailtide::ids::{BlobRef, HistoryId, MessageId, ThreadId, Timestamp};
+        use mailtide::labels::set;
+        use mailtide::revision::Change;
+
+        let head_before = store
+            .account_head(account)
+            .await
+            .expect("head")
+            .expect("tracked");
+
+        let mut reimport = make_large_commit(account, epoch, seq);
+        reimport.messages = vec![MessageOp::MarkImported {
+            observation: MessageObservation {
+                id: MessageId("m0000".into()),
+                thread_id: ThreadId("t0000".into()),
+                labels: set(["INBOX", "Label_2"]),
+                checkpoint: HistoryId(25),
+            },
+            blob: BlobRef("blobs/m0000-reimported.eml".into()),
+            size: 9_999,
+            internal_date: Timestamp(2_000),
+            headers: Box::new(HeaderFacts {
+                subject: Some("Reimported #0000".into()),
+                from: Some("sender@example.com".into()),
+                to: vec!["large@example.com".into()],
+                rfc822_message_id: Some("<m0000@example.com>".into()),
+                ..HeaderFacts::default()
+            }),
+            facts: None,
+        }];
+        assert!(matches!(
+            store.apply(&reimport).await.expect("reimport"),
+            mailtide::commit::CommitOutcome::Applied { .. }
+        ));
+
+        let views = store
+            .messages(account, &[MessageId("m0000".into())])
+            .await
+            .expect("reimported view");
+        assert_eq!(views.len(), 1);
+        assert!(!views[0].unverified);
+        let stored = views[0].content.as_ref().expect("updated content");
+        assert_eq!(stored.blob, BlobRef("blobs/m0000-reimported.eml".into()));
+        assert_eq!(stored.size, 9_999);
+        assert_eq!(stored.internal_date, Timestamp(2_000));
+        assert_eq!(stored.headers.subject.as_deref(), Some("Reimported #0000"));
+
+        let changes = drain_feed(store, account, head_before.state).await;
+        assert!(
+            !changes
+                .iter()
+                .any(|c| matches!(c, Change::MessageImported { .. })),
+            "MarkImported on an ImportedUnloaded row must not emit a duplicate MessageImported: {changes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_reconcile_and_label_removal_preserve_content_and_invariants() {
+        use mailtide::commit::DeletionEvidence;
+        use mailtide::ids::{HistoryId, MessageId, Timestamp};
+
+        let store = SqliteStore::connect("sqlite::memory:")
+            .await
+            .expect("store");
+        store.migrate().await.expect("migrate");
+        let account = AccountId("large@example.com".into());
+        let big_padding = "x".repeat(3_500);
+        let (epoch, next_seq) = populate_large_account(&store, &account, &big_padding).await;
+
+        // Pad m0000's stored content with non-canonical JSON whitespace so any
+        // round-trip through serde_json would visibly alter the raw bytes.
+        store
+            .inner
+            .execute_for_tests(
+                "UPDATE mailtide_messages
+                 SET content = '  ' || content || '  '
+                 WHERE account = 'large@example.com' AND id = 'm0000'",
+            )
+            .await
+            .expect("pad content");
+
+        let snapshot_contents = store
+            .inner
+            .raw_contents_for_tests(&account)
+            .await
+            .expect("raw contents before");
+        assert_eq!(snapshot_contents.len(), 2_000);
+        let m0000_raw = snapshot_contents[0].1.as_deref().expect("imported");
+        assert!(m0000_raw.len() > 3_500);
+        assert!(m0000_raw.starts_with("  ") && m0000_raw.ends_with("  "));
+        assert!(snapshot_contents[1_900].1.is_none());
+
+        // Abort if any statement updates mailtide_messages.content during
+        // metadata-only operations (record_label(Remove) and FinishReconcile).
+        store
+            .inner
+            .execute_for_tests(
+                "CREATE TEMP TRIGGER forbid_content_update
+                 BEFORE UPDATE OF content ON mailtide_messages
+                 BEGIN
+                     SELECT RAISE(ABORT, 'content rewritten');
+                 END",
+            )
+            .await
+            .expect("install content guard trigger");
+
+        // 1. record_label(Remove Label_1) touches all 2,000 rows + 100 intents.
+        run_large_label_removal(&store, &account, &snapshot_contents).await;
+
+        // 2. Reconcile + FinishReconcile across all 2,000 rows + one newly listed row.
+        run_large_finish_reconcile(
+            &store,
+            &account,
+            epoch,
+            next_seq,
+            &snapshot_contents,
+            &big_padding,
+        )
+        .await;
+
+        store
+            .inner
+            .execute_for_tests("DROP TRIGGER temp.forbid_content_update")
+            .await
+            .expect("drop content guard trigger");
+
+        // 3. MarkImported on an already-imported (ImportedUnloaded) row updates
+        //    stored content without emitting a duplicate Change::MessageImported.
+        verify_reimport_unloaded_row(&store, &account, epoch, next_seq + 2).await;
+
+        // 4. Batched message deletes, tombstone upserts, job deletes, and intent deletes (> 500).
+        let deletions: Vec<(MessageId, DeletionEvidence)> = (0..600_u32)
+            .map(|n| {
+                (
+                    MessageId(format!("m{n:04}")),
+                    DeletionEvidence::History { at: HistoryId(21) },
+                )
+            })
+            .collect();
+        assert_eq!(
+            store
+                .record_deleted(&account, &deletions, Timestamp(40))
+                .await
+                .expect("batched delete"),
+            600
+        );
+        let status = store
+            .status(&account)
+            .await
+            .expect("status after delete")
+            .expect("tracked");
+        assert_eq!(
+            (
+                status.messages,
+                status.pending_imports,
+                status.actions.pending
+            ),
+            (1_401, 101, 0)
+        );
     }
 }

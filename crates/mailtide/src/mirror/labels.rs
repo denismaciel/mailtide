@@ -8,7 +8,7 @@ use crate::ids::{LabelId, MessageId, Timestamp};
 use crate::labels::{self, LabelSet};
 use crate::revision::{Change, StateSeq};
 
-use super::{AccountMirror, DELETED_LABEL_MEMORY, row_changes};
+use super::{AccountMirror, DELETED_LABEL_MEMORY};
 
 /// Whether `label` is one of Gmail's own: listed as a system label, or one
 /// of the fixed system ids. Never forgotten, whatever a listing says.
@@ -157,20 +157,17 @@ impl AccountMirror {
     /// message's are, and its id is remembered as deleted from `at`.
     pub(super) fn forget_label(&mut self, id: &LabelId, at: Timestamp, seq: StateSeq) {
         self.record.deleted_labels.insert(id.clone(), at);
-        let carrying: Vec<MessageId> = self
-            .messages
-            .values()
-            .filter(|record| record.labels.contains(id))
-            .map(|record| record.id.clone())
-            .collect();
-        for message in carrying {
-            if let Some(previous) = self.messages.get(&message) {
-                let mut record = previous.clone();
-                record.labels.remove(id);
-                for change in row_changes(Some(previous), &record) {
-                    self.log.push((seq, change));
-                }
-                self.messages.insert(message, record);
+        for record in self.messages.values_mut() {
+            if record.labels.remove(id) {
+                self.log.push((
+                    seq,
+                    Change::LabelsChanged {
+                        id: record.id.clone(),
+                        thread_id: record.thread_id.clone(),
+                        added: LabelSet::new(),
+                        removed: [id.clone()].into_iter().collect(),
+                    },
+                ));
             }
         }
         let affected: BTreeSet<MessageId> = self

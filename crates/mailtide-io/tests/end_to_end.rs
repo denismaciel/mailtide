@@ -347,7 +347,7 @@ async fn bootstraps_then_follows_history() {
     ));
     let headers = match &mirror.messages[&MessageId("m4".into())].content {
         Content::Imported(stored) => stored.headers.subject.clone(),
-        Content::Pending => None,
+        Content::Pending | Content::ImportedUnloaded => None,
     };
     assert_eq!(headers.as_deref(), Some("Message m4"));
     assert_eq!(outcome.report.cursor_after.map(|c| c.0), Some(5));

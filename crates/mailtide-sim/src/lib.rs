@@ -1509,7 +1509,7 @@ impl Sim {
                         facts: MessageFacts::empty(),
                     })
                 }
-                Content::Imported(_) | Content::Pending => None,
+                Content::Imported(_) | Content::ImportedUnloaded | Content::Pending => None,
             })
             .collect();
         let stale = self.mirror.tombstones.keys().take(2).map(|id| FactsUpdate {

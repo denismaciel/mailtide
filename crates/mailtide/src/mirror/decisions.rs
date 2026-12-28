@@ -284,7 +284,7 @@ pub fn tombstone(
         return Decision::skip();
     }
     let checkpoint = existing.map_or(evidence.checkpoint(), |t| t.max(evidence.checkpoint()));
-    let has_content = matches!(current.map(|r| &r.content), Some(Content::Imported(_)));
+    let has_content = current.is_some_and(|r| r.content.is_imported());
     let mut decision = Decision::row(MessageEffect::Delete {
         id: id.clone(),
         checkpoint,
@@ -483,8 +483,8 @@ pub fn row_changes(previous: Option<&MessageRecord>, record: &MessageRecord) -> 
         }
         Some(_) => {}
     }
-    let newly_imported = matches!(record.content, Content::Imported(_))
-        && !matches!(previous.map(|p| &p.content), Some(Content::Imported(_)));
+    let newly_imported =
+        record.content.is_imported() && !previous.is_some_and(|p| p.content.is_imported());
     if let (true, Content::Imported(stored)) = (newly_imported, &record.content) {
         changes.push(Change::MessageImported {
             id: record.id.clone(),
