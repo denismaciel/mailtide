@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Generator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 PREFIX = "/gmail/v1/users/me/"
@@ -619,9 +620,19 @@ def handler_for(mailbox: Mailbox) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+class _LoopbackHTTPServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # Skip HTTPServer's socket.getfqdn() reverse-DNS lookup on 127.0.0.1,
+        # which can stall for 30+ seconds on macOS runners.
+        TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
 def serve() -> Generator[tuple[Mailbox, str], None, None]:
     mailbox = Mailbox()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(mailbox))
+    server = _LoopbackHTTPServer(("127.0.0.1", 0), handler_for(mailbox))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

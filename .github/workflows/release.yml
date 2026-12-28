@@ -89,7 +89,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel]
-        python: ["3.12", "3.15", "3.14t", "3.15t"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,13 +102,17 @@ jobs:
         with:
           enable-cache: false
           version: "0.12.4"
-          python-version: ${{ matrix.python }}
       - name: Install the wheel and run the Python tests
         run: |
-          uv venv --python "${{ matrix.python }}" .wheel-test
-          uv pip install --python .wheel-test --no-index --find-links dist mailtide
-          uv pip install --python .wheel-test pytest
-          .wheel-test/bin/python -m pytest -q tests -p no:cacheprovider
+          for py in 3.12 3.15 3.14t 3.15t; do
+            echo "::group::Test wheel on Python $py"
+            rm -rf .wheel-test
+            uv venv --python "$py" .wheel-test
+            uv pip install --python .wheel-test --no-index --find-links dist mailtide
+            uv pip install --python .wheel-test pytest
+            .wheel-test/bin/python -m pytest -q tests -p no:cacheprovider
+            echo "::endgroup::"
+          done
 
   sdist:
     needs: validate
