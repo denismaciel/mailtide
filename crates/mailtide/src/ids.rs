@@ -22,6 +22,12 @@ impl AccountId {
     /// Parse an email address into its canonical (trimmed, lowercased) form.
     pub fn parse(raw: &str) -> Result<Self, InvalidAccount> {
         let canonical = raw.trim().to_lowercase();
+        if canonical
+            .chars()
+            .any(|c| c == '/' || c.is_control() || c.is_whitespace())
+        {
+            return Err(InvalidAccount(raw.to_owned()));
+        }
         match canonical.split_once('@') {
             Some((local, domain)) if !local.is_empty() && domain.contains('.') => {
                 Ok(Self(canonical))
@@ -164,5 +170,11 @@ mod tests {
         );
         assert!(AccountId::parse("alice").is_err());
         assert!(AccountId::parse("@example.com").is_err());
+        assert!(AccountId::parse("a/b@example.com").is_err());
+        assert!(AccountId::parse("alice@ex/ample.com").is_err());
+        assert!(AccountId::parse("a b@example.com").is_err());
+        assert!(AccountId::parse("a\nb@example.com").is_err());
+        assert!(AccountId::parse("a\0b@example.com").is_err());
+        assert!(AccountId::parse("alice@example.com\x1f").is_err());
     }
 }

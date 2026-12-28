@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use mailtide::ids::{AccountId, Timestamp};
 use mailtide::quota::{Admission, Budget, Lease, Ledger, Priority, QuotaUnits};
@@ -22,6 +23,22 @@ pub trait QuotaGate: Send + Sync {
         priority: Priority,
         now: Timestamp,
     ) -> impl Future<Output = Result<Admission, GateError>> + Send;
+    /// Admit a request before `deadline`, or defer it.
+    ///
+    /// Gates that acquire leases across an async boundary should override this
+    /// so any lease granted after `deadline` or cancellation is immediately
+    /// abandoned. The default delegates to [`Self::admit`].
+    fn admit_before(
+        &self,
+        account: &AccountId,
+        cost: QuotaUnits,
+        priority: Priority,
+        now: Timestamp,
+        deadline: Option<Instant>,
+    ) -> impl Future<Output = Result<Admission, GateError>> + Send {
+        let _ = deadline;
+        self.admit(account, cost, priority, now)
+    }
     /// Release a lease and record downloaded bytes.
     fn release(
         &self,

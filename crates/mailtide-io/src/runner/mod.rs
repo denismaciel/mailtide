@@ -549,9 +549,8 @@ where
         budget: Duration,
         progress: Option<&(dyn Fn(&Progress) + Sync)>,
     ) -> Result<RunOutcome, RunError> {
-        let started = Instant::now();
-        let mut reported = started;
-        let deadline = crate::checked_deadline(started, budget);
+        let mut tracker = ProgressTracker::new(progress);
+        let deadline = crate::checked_deadline(tracker.started, budget);
         let Some(mut engine) = self.claim_engine(account).await? else {
             return Ok(RunOutcome {
                 report: SyncReport::default(),
@@ -575,15 +574,10 @@ where
                         .await;
                 }
                 // Complete the durable effects of responses already received.
-                if Instant::now() >= deadline
-                    && !matches!(
-                        command.kind,
-                        CommandKind::Commit(_) | CommandKind::AdvanceAudit(_)
-                    )
-                {
+                if Instant::now() >= deadline && !is_durable_command(&command.kind) {
                     continue;
                 }
-                maybe_report_progress(progress, &mut reported, &report, started);
+                tracker.maybe_report(&report);
                 let id = command.id;
                 match command.kind {
                     CommandKind::Schedule { timer, at } => {
@@ -594,23 +588,17 @@ where
                         // Pre-fetch any store state synchronously before pushing into
                         // `in_flight` so concurrent futures never hold DB connections.
                         let label_context = self.label_listing_context(&call).await?;
-                        in_flight.push(self.execute_async(
-                            id,
-                            AsyncCommand::Gmail {
-                                call,
-                                label_context,
-                            },
-                        ));
+                        let cmd = AsyncCommand::Gmail {
+                            call,
+                            label_context,
+                        };
+                        in_flight.push(self.execute_async(id, cmd, deadline));
                     }
                     CommandKind::DeleteBlob { account, message } => {
-                        in_flight.push(
-                            self.execute_async(id, AsyncCommand::DeleteBlob { account, message }),
-                        );
+                        let cmd = AsyncCommand::DeleteBlob { account, message };
+                        in_flight.push(self.execute_async(id, cmd, deadline));
                     }
-                    kind @ (CommandKind::Commit(_)
-                    | CommandKind::AdvanceAudit(_)
-                    | CommandKind::ClaimJobs { .. }
-                    | CommandKind::RunSubmissions { .. }) => {
+                    kind => {
                         if let Some(event) =
                             self.execute_sync(id, kind, &mut report, deadline).await?
                         {
@@ -624,13 +612,19 @@ where
                 return Ok(finish(report, &engine, stop));
             }
             if !in_flight.is_empty() {
-                if let Some(result) =
-                    next_in_flight(&mut in_flight, progress, &mut reported, &report, started).await
-                {
-                    let (event, metrics) = result?;
-                    report.merge(metrics);
-                    if let Some(event) = event {
-                        feed_event(&mut engine, &mut queue, self.clock.now(), event);
+                match next_in_flight(&mut in_flight, deadline, &mut tracker, &report).await {
+                    InFlight::Ready(Some(result)) => {
+                        let (event, metrics) = result?;
+                        report.merge(metrics);
+                        if let Some(event) = event {
+                            feed_event(&mut engine, &mut queue, self.clock.now(), event);
+                        }
+                    }
+                    InFlight::Ready(None) => {}
+                    InFlight::BudgetExpired => {
+                        drop(in_flight);
+                        debug_assert!(queue.is_empty());
+                        return Ok(finish(report, &engine, StopReason::BudgetExhausted));
                     }
                 }
                 continue;
@@ -641,8 +635,7 @@ where
             let clock = self.clock.now();
             if !fire_due_timers(&mut timers, &mut engine, &mut queue, clock) {
                 if let Some(wait) = self.due_soon(&timers, clock, deadline) {
-                    pause(wait, progress, &report, started).await;
-                    reported = Instant::now();
+                    tracker.pause(wait, &report).await;
                     continue;
                 }
                 let stop = idle_stop(&engine, timers.values().copied().min(), clock);
@@ -691,6 +684,7 @@ where
         &self,
         id: CommandId,
         kind: AsyncCommand,
+        deadline: Instant,
     ) -> Result<(Option<EventKind>, CommandMetrics), RunError> {
         let mut metrics = CommandMetrics::default();
         match kind {
@@ -698,11 +692,23 @@ where
                 call,
                 label_context,
             } => {
-                let event = self.gmail(id, call, label_context, &mut metrics).await?;
-                Ok((Some(event), metrics))
+                let event = self
+                    .gmail(id, call, label_context, &mut metrics, deadline)
+                    .await?;
+                Ok((event, metrics))
             }
             AsyncCommand::DeleteBlob { account, message } => {
-                match self.blobs.delete(&blob_key(&account, &message)).await {
+                let delete_deadline = crate::deadline_from_now(self.config.writes.request_timeout);
+                let deleted = match tokio::time::timeout_at(
+                    delete_deadline.into(),
+                    self.blobs.delete(&blob_key(&account, &message)),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(BlobError::Unavailable("blob delete timed out".into())),
+                };
+                match deleted {
                     Ok(()) => Ok((Some(EventKind::BlobDeleted { command: id }), metrics)),
                     Err(BlobError::Misconfigured(detail)) => Err(RunError::Blobs(detail)),
                     Err(error) => {
@@ -832,35 +838,87 @@ where
     }
 }
 
+struct ProgressTracker<'a> {
+    callback: Option<&'a (dyn Fn(&Progress) + Sync)>,
+    started: Instant,
+    reported: Instant,
+}
+
+impl<'a> ProgressTracker<'a> {
+    fn new(callback: Option<&'a (dyn Fn(&Progress) + Sync)>) -> Self {
+        let started = Instant::now();
+        Self {
+            callback,
+            started,
+            reported: started,
+        }
+    }
+
+    fn report(&mut self, report: &SyncReport) {
+        self.reported = Instant::now();
+        if let Some(progress) = self.callback {
+            progress(&Progress {
+                commits: report.commits,
+                imported: report.imported,
+                gmail_requests: report.gmail_requests,
+                elapsed: self.started.elapsed(),
+            });
+        }
+    }
+
+    fn maybe_report(&mut self, report: &SyncReport) {
+        if self.callback.is_some() && self.reported.elapsed() >= PROGRESS_EVERY {
+            self.report(report);
+        }
+    }
+
+    /// Sleep `wait`, reporting progress every second (heartbeats continue).
+    async fn pause(&mut self, wait: Duration, report: &SyncReport) {
+        let until = crate::deadline_from_now(wait);
+        while Instant::now() < until {
+            let step = PROGRESS_EVERY.min(until.saturating_duration_since(Instant::now()));
+            tokio::time::sleep(step).await;
+            self.report(report);
+        }
+    }
+}
+
+fn is_durable_command(kind: &CommandKind) -> bool {
+    matches!(kind, CommandKind::Commit(_) | CommandKind::AdvanceAudit(_))
+}
+
+enum InFlight<T> {
+    Ready(Option<T>),
+    BudgetExpired,
+}
+
 async fn next_in_flight<F, T>(
     in_flight: &mut FuturesUnordered<F>,
-    progress: Option<&(dyn Fn(&Progress) + Sync)>,
-    reported: &mut Instant,
+    deadline: Instant,
+    tracker: &mut ProgressTracker<'_>,
     report: &SyncReport,
-    started: Instant,
-) -> Option<T>
+) -> InFlight<T>
 where
     F: Future<Output = T>,
 {
-    if let Some(progress_cb) = progress {
+    let budget_sleep = tokio::time::sleep_until(deadline.into());
+    tokio::pin!(budget_sleep);
+    if tracker.callback.is_some() {
         loop {
-            let next_tick = crate::checked_deadline(*reported, PROGRESS_EVERY);
+            let next_tick = crate::checked_deadline(tracker.reported, PROGRESS_EVERY);
             tokio::select! {
                 biased;
-                item = in_flight.next() => return item,
-                () = tokio::time::sleep_until(next_tick.into()) => {
-                    *reported = Instant::now();
-                    progress_cb(&Progress {
-                        commits: report.commits,
-                        imported: report.imported,
-                        gmail_requests: report.gmail_requests,
-                        elapsed: started.elapsed(),
-                    });
-                }
+                item = in_flight.next() => return InFlight::Ready(item),
+                () = &mut budget_sleep => return InFlight::BudgetExpired,
+                () = tokio::time::sleep_until(next_tick.into()) => tracker.report(report),
             }
         }
     }
-    in_flight.next().await
+    tokio::select! {
+        biased;
+        item = in_flight.next() => InFlight::Ready(item),
+        () = &mut budget_sleep => InFlight::BudgetExpired,
+    }
 }
 
 fn fire_due_timers(
@@ -885,25 +943,6 @@ fn fire_due_timers(
         }));
     }
     true
-}
-
-fn maybe_report_progress(
-    progress: Option<&(dyn Fn(&Progress) + Sync)>,
-    reported: &mut Instant,
-    report: &SyncReport,
-    started: Instant,
-) {
-    if let Some(progress) = progress
-        && reported.elapsed() >= PROGRESS_EVERY
-    {
-        *reported = Instant::now();
-        progress(&Progress {
-            commits: report.commits,
-            imported: report.imported,
-            gmail_requests: report.gmail_requests,
-            elapsed: started.elapsed(),
-        });
-    }
 }
 
 fn feed_event(engine: &mut Engine, queue: &mut VecDeque<Command>, now: Timestamp, kind: EventKind) {
@@ -943,28 +982,6 @@ fn stopped(engine: &Engine) -> Option<StopReason> {
         Stopped::Superseded(_) => StopReason::Superseded,
         Stopped::Blocked(reason) => StopReason::Blocked(reason.clone()),
     })
-}
-
-/// Sleep `wait`, reporting progress every second (heartbeats continue).
-async fn pause(
-    wait: Duration,
-    progress: Option<&(dyn Fn(&Progress) + Sync)>,
-    report: &SyncReport,
-    started: Instant,
-) {
-    let until = crate::deadline_from_now(wait);
-    while Instant::now() < until {
-        let step = PROGRESS_EVERY.min(until.saturating_duration_since(Instant::now()));
-        tokio::time::sleep(step).await;
-        if let Some(progress) = progress {
-            progress(&Progress {
-                commits: report.commits,
-                imported: report.imported,
-                gmail_requests: report.gmail_requests,
-                elapsed: started.elapsed(),
-            });
-        }
-    }
 }
 
 fn finish(mut report: SyncReport, engine: &Engine, stop: StopReason) -> RunOutcome {

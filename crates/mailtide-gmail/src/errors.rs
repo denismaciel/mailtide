@@ -1,7 +1,8 @@
 //! Gmail and OAuth errors → engine failures.
 //!
-//! Gmail reports rate limits as 403 or 429. A 429 can mean the per-user
-//! concurrency limit or the per-user bandwidth cap; the message says which.
+//! Gmail reports rate limits as 403 or 429. Either can mean the per-user
+//! concurrency limit, the per-user bandwidth cap, a per-user rate limit, or a
+//! project-wide limit; the reason and message say which.
 //! Account problems (domain policy, mail disabled, delegation revoked, user
 //! deleted) block instead of retrying.
 
@@ -235,6 +236,25 @@ fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// Classify a 429 or 403 rate-limit response from its lowercased error
+/// message, falling back to `default` when no specific sub-limit is named.
+fn classify_rate_limit(message: &str, default: Retryable) -> Retryable {
+    if message.contains("concurrent") {
+        Retryable::AccountConcurrency
+    } else if message.contains("bandwidth") {
+        Retryable::AccountBandwidth
+    } else if message.contains("user-rate")
+        || message.contains("user rate")
+        || message.contains("per-user")
+        || message.contains("per user")
+        || message.contains("for user")
+    {
+        Retryable::AccountRateLimited
+    } else {
+        default
+    }
+}
+
 fn classify_response(
     response: &HttpResponse,
     keep_not_found_detail: bool,
@@ -299,16 +319,16 @@ fn classify_response(
         404 if !keep_not_found_detail => Failure::NotFound,
         // 401: the token expired between minting and use; retrying mints a new one.
         401 | 408 | 500..=599 => retryable(Retryable::Transient),
-        429 if message.contains("concurrent") => retryable(Retryable::AccountConcurrency),
-        429 if message.contains("bandwidth") => retryable(Retryable::AccountBandwidth),
-        429 => retryable(Retryable::AccountRateLimited),
+        429 => retryable(classify_rate_limit(&message, Retryable::AccountRateLimited)),
         403 if has("domainPolicy") => blocking(Blocking::Account(AccountProblem::DomainPolicy)),
         403 if scope_reason.is_some() || has("accessNotConfigured") || has("forbidden") => {
             blocking(Blocking::Account(AccountProblem::ApiAccessDenied))
         }
-        403 if has("userRateLimitExceeded") => retryable(Retryable::AccountRateLimited),
+        403 if has("userRateLimitExceeded") => {
+            retryable(classify_rate_limit(&message, Retryable::AccountRateLimited))
+        }
         403 if has("rateLimitExceeded") || has("quotaExceeded") || has("dailyLimitExceeded") => {
-            retryable(Retryable::ProjectRateLimited)
+            retryable(classify_rate_limit(&message, Retryable::ProjectRateLimited))
         }
         400 if message.contains("mail service not enabled") => {
             blocking(Blocking::Account(AccountProblem::MailDisabled))
@@ -429,6 +449,87 @@ mod tests {
                 "User-rate limit exceeded: bandwidth"
             ))),
             Some(Retryable::AccountBandwidth)
+        );
+    }
+
+    #[test]
+    fn http_403_account_scoped_rate_limits_share_message_classifier() {
+        assert_eq!(
+            class(&classify(&response(
+                403,
+                "rateLimitExceeded",
+                "Too many concurrent requests for user"
+            ))),
+            Some(Retryable::AccountConcurrency)
+        );
+        assert_eq!(
+            class(&classify(&response(
+                403,
+                "rateLimitExceeded",
+                "User-rate limit exceeded: bandwidth"
+            ))),
+            Some(Retryable::AccountBandwidth)
+        );
+        assert_eq!(
+            class(&classify(&response(
+                403,
+                "rateLimitExceeded",
+                "Mail service bandwidth limit exceeded"
+            ))),
+            Some(Retryable::AccountBandwidth)
+        );
+        for message in [
+            "User-rate limit exceeded",
+            "User rate limit exceeded",
+            "Per-user limit exceeded",
+            "Quota exceeded per user",
+            "Rate limit exceeded for user",
+        ] {
+            assert_eq!(
+                class(&classify(&response(403, "rateLimitExceeded", message))),
+                Some(Retryable::AccountRateLimited),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            class(&classify(&response(403, "rateLimitExceeded", "x"))),
+            Some(Retryable::ProjectRateLimited)
+        );
+        assert_eq!(
+            class(&classify(&response(
+                403,
+                "rateLimitExceeded",
+                "Rate limit exceeded"
+            ))),
+            Some(Retryable::ProjectRateLimited)
+        );
+        assert_eq!(
+            class(&classify(&response(
+                403,
+                "userRateLimitExceeded",
+                "Too many concurrent requests for user"
+            ))),
+            Some(Retryable::AccountConcurrency)
+        );
+        assert_eq!(
+            class(&classify(&response(
+                403,
+                "userRateLimitExceeded",
+                "Bandwidth limit exceeded"
+            ))),
+            Some(Retryable::AccountBandwidth)
+        );
+        assert_eq!(
+            class(&classify(&response(403, "quotaExceeded", "Quota exceeded"))),
+            Some(Retryable::ProjectRateLimited)
+        );
+        assert_eq!(
+            class(&classify(&response(
+                403,
+                "dailyLimitExceeded",
+                "Daily limit exceeded"
+            ))),
+            Some(Retryable::ProjectRateLimited)
         );
     }
 

@@ -358,7 +358,7 @@ impl GmailTransport for EmptyHistory {
         let body = if request.path.ends_with("/history") {
             r#"{"historyId":"10"}"#
         } else if request.path.ends_with("/labels") {
-            r#"{"labels":[{"id":"INBOX","name":"INBOX","type":"system"},{"id":"SENT","name":"SENT","type":"system"},{"id":"TRASH","name":"TRASH","type":"system"},{"id":"SPAM","name":"SPAM","type":"system"},{"id":"DRAFT","name":"DRAFT","type":"system"}]}"#
+            r#"{"labels":[{"id":"INBOX","name":"INBOX","type":"system"},{"id":"UNREAD","name":"UNREAD","type":"system"},{"id":"SENT","name":"SENT","type":"system"},{"id":"TRASH","name":"TRASH","type":"system"},{"id":"SPAM","name":"SPAM","type":"system"},{"id":"DRAFT","name":"DRAFT","type":"system"}]}"#
         } else if request.path.ends_with("/drafts") {
             r#"{"drafts":[]}"#
         } else {
@@ -1247,5 +1247,398 @@ async fn compact_and_notify_use_account_head_without_calling_status() {
         head_calls.load(Ordering::SeqCst),
         4,
         "head, compact, and both notify calls should use store.account_head()"
+    );
+}
+
+struct TrackingGate {
+    inner: LocalGate,
+    saw_deadline: AtomicBool,
+    granted: AtomicU32,
+    released: AtomicU32,
+    abandoned: AtomicU32,
+}
+
+impl QuotaGate for TrackingGate {
+    async fn admit(
+        &self,
+        account: &AccountId,
+        cost: QuotaUnits,
+        priority: Priority,
+        now: Timestamp,
+    ) -> Result<Admission, GateError> {
+        let res = self.inner.admit(account, cost, priority, now).await;
+        if matches!(res, Ok(Admission::Granted(_))) {
+            self.granted.fetch_add(1, Ordering::SeqCst);
+        }
+        res
+    }
+
+    async fn admit_before(
+        &self,
+        account: &AccountId,
+        cost: QuotaUnits,
+        priority: Priority,
+        now: Timestamp,
+        deadline: Option<Instant>,
+    ) -> Result<Admission, GateError> {
+        if deadline.is_some() {
+            self.saw_deadline.store(true, Ordering::SeqCst);
+        }
+        self.admit(account, cost, priority, now).await
+    }
+
+    async fn release(&self, lease: Lease, bytes: u64, now: Timestamp) -> Result<(), GateError> {
+        self.released.fetch_add(1, Ordering::SeqCst);
+        self.inner.release(lease, bytes, now).await
+    }
+
+    async fn cool_down(&self, cooldown: mailtide::retry::Cooldown) -> Result<(), GateError> {
+        self.inner.cool_down(cooldown).await
+    }
+
+    fn abandon(&self, lease: Lease) {
+        self.abandoned.fetch_add(1, Ordering::SeqCst);
+        self.inner.abandon(lease);
+    }
+}
+
+/// Completes `/history` immediately (advancing the cursor so a Commit is
+/// queued), while hanging `/labels` forever as a straggler.
+struct FastHistoryHangingLabels;
+
+impl GmailTransport for FastHistoryHangingLabels {
+    async fn send(
+        &self,
+        request: HttpRequest,
+        _token: &AccessToken,
+    ) -> Result<HttpResponse, TransportError> {
+        if request.path.ends_with("/labels") {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            unreachable!("straggler must be dropped when budget expires")
+        }
+        let body = if request.path.ends_with("/drafts") {
+            r#"{"drafts":[]}"#
+        } else {
+            r#"{"historyId":"11"}"#
+        };
+        Ok(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn run_enforces_budget_deadline_drops_stragglers_and_flushes_commits() {
+    let store = MemoryStore::tracking(&[account()]);
+    seed_live_account_without_labels(&store).await;
+    let runner = Runner::new(
+        store,
+        ObjectBlobs::memory(),
+        FastHistoryHangingLabels,
+        TrackingGate {
+            inner: LocalGate::new(Budget::GMAIL_DEFAULT),
+            saw_deadline: AtomicBool::new(false),
+            granted: AtomicU32::new(0),
+            released: AtomicU32::new(0),
+            abandoned: AtomicU32::new(0),
+        },
+        static_tokens(),
+        RunnerConfig {
+            access: Access::ReadWrite,
+            engine: EngineConfig::default(),
+            watch: WatchMode::Disabled,
+            log_accounts: LogAccounts::default(),
+            writes: WriteSettings::default(),
+        },
+    )
+    .with_clock(crate::Clock::from_fn(|| Timestamp(2_000)));
+
+    let started = Instant::now();
+    let outcome = runner
+        .run(&account(), Duration::from_millis(80))
+        .await
+        .expect("budget expiry stops cleanly");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "must stop promptly at budget, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(outcome.stop, StopReason::BudgetExhausted);
+    assert!(
+        outcome.report.commits >= 1,
+        "fast history commit must be flushed before returning: {outcome:?}"
+    );
+    assert_eq!(outcome.report.cursor_after, Some(HistoryId(11)));
+    assert!(
+        runner.quota.saw_deadline.load(Ordering::SeqCst),
+        "admit_before must receive run deadline"
+    );
+    let granted = runner.quota.granted.load(Ordering::SeqCst);
+    let released = runner.quota.released.load(Ordering::SeqCst);
+    let abandoned = runner.quota.abandoned.load(Ordering::SeqCst);
+    assert!(
+        abandoned >= 1,
+        "dropped straggler must abandon its lease via LeaseGuard::drop"
+    );
+    assert_eq!(
+        granted,
+        released + abandoned,
+        "no quota leases leaked (granted={granted}, released={released}, abandoned={abandoned})"
+    );
+}
+
+struct HangingBlobs {
+    hang_put: bool,
+    hang_delete: bool,
+    put_calls: AtomicU32,
+    delete_calls: AtomicU32,
+}
+
+impl BlobStore for HangingBlobs {
+    async fn put(&self, _key: &mailtide::ids::BlobRef, _bytes: Vec<u8>) -> Result<(), BlobError> {
+        self.put_calls.fetch_add(1, Ordering::SeqCst);
+        if self.hang_put {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        Ok(())
+    }
+
+    async fn get(&self, _key: &mailtide::ids::BlobRef) -> Result<Vec<u8>, BlobError> {
+        Err(BlobError::NotFound)
+    }
+
+    async fn delete(&self, _key: &mailtide::ids::BlobRef) -> Result<(), BlobError> {
+        self.delete_calls.fetch_add(1, Ordering::SeqCst);
+        if self.hang_delete {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        Ok(())
+    }
+
+    async fn delete_account(&self, _account: &AccountId) -> Result<u64, BlobError> {
+        Ok(0)
+    }
+}
+
+struct OneImportTransport;
+
+impl GmailTransport for OneImportTransport {
+    async fn send(
+        &self,
+        request: HttpRequest,
+        _token: &AccessToken,
+    ) -> Result<HttpResponse, TransportError> {
+        use base64::Engine as _;
+        let body = if request.path.ends_with("/history") {
+            r#"{"historyId":"11","history":[{"id":"11","messagesAdded":[{"message":{"id":"m9","threadId":"t9","labelIds":["INBOX"]}}]}]}"#
+                .to_owned()
+        } else if request.path.ends_with("/messages/m9") {
+            let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(b"Message-ID: <m9@example.com>\r\nSubject: Hi\r\n\r\nBody\r\n");
+            format!(
+                r#"{{"id":"m9","threadId":"t9","labelIds":["INBOX"],"historyId":"11","internalDate":"1000","sizeEstimate":40,"snippet":"hi","raw":"{raw}"}}"#
+            )
+        } else if request.path.ends_with("/labels") {
+            r#"{"labels":[{"id":"INBOX","name":"INBOX","type":"system"},{"id":"UNREAD","name":"UNREAD","type":"system"},{"id":"SENT","name":"SENT","type":"system"},{"id":"TRASH","name":"TRASH","type":"system"},{"id":"SPAM","name":"SPAM","type":"system"},{"id":"DRAFT","name":"DRAFT","type":"system"}]}"#
+                .to_owned()
+        } else if request.path.ends_with("/drafts") {
+            r#"{"drafts":[]}"#.to_owned()
+        } else {
+            r#"{"historyId":"11"}"#.to_owned()
+        };
+        Ok(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: body.into_bytes(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn run_bounds_hanging_blob_delete_by_timeout_and_budget() {
+    // 1. Hanging `blobs.delete` bounded by `request_timeout` frees job slots so
+    //    all 6 (> JOB_CONCURRENCY=4) cleanup jobs run and fail transiently.
+    let delete_timeout_runner = Runner::new(
+        store_with_blob_cleanups().await,
+        HangingBlobs {
+            hang_put: false,
+            hang_delete: true,
+            put_calls: AtomicU32::new(0),
+            delete_calls: AtomicU32::new(0),
+        },
+        EmptyHistory,
+        LocalGate::new(Budget::GMAIL_DEFAULT),
+        static_tokens(),
+        RunnerConfig {
+            access: Access::ReadWrite,
+            engine: EngineConfig::default(),
+            watch: WatchMode::Disabled,
+            log_accounts: LogAccounts::default(),
+            writes: WriteSettings {
+                request_timeout: Duration::from_millis(40),
+                ..WriteSettings::default()
+            },
+        },
+    )
+    .with_clock(crate::Clock::from_fn(|| Timestamp(2_000)));
+    let started = Instant::now();
+    let outcome = delete_timeout_runner
+        .run(&account(), Duration::from_secs(5))
+        .await
+        .expect("timed-out delete is transient");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "timed out promptly, took {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(outcome.stop, StopReason::Idle { next: Some(_) }));
+    assert_eq!(
+        delete_timeout_runner
+            .blobs()
+            .delete_calls
+            .load(Ordering::SeqCst),
+        6
+    );
+
+    // 2. Hanging `blobs.delete` cancelled cleanly by short run budget without
+    //    recording a spurious durable failure.
+    let delete_budget_runner = Runner::new(
+        store_with_blob_cleanups().await,
+        HangingBlobs {
+            hang_put: false,
+            hang_delete: true,
+            put_calls: AtomicU32::new(0),
+            delete_calls: AtomicU32::new(0),
+        },
+        EmptyHistory,
+        LocalGate::new(Budget::GMAIL_DEFAULT),
+        static_tokens(),
+        RunnerConfig {
+            access: Access::ReadWrite,
+            engine: EngineConfig::default(),
+            watch: WatchMode::Disabled,
+            log_accounts: LogAccounts::default(),
+            writes: WriteSettings {
+                request_timeout: Duration::from_secs(30),
+                ..WriteSettings::default()
+            },
+        },
+    )
+    .with_clock(crate::Clock::from_fn(|| Timestamp(2_000)));
+    let started = Instant::now();
+    let outcome = delete_budget_runner
+        .run(&account(), Duration::from_millis(60))
+        .await
+        .expect("cancelled at budget");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "cancelled at budget, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(outcome.stop, StopReason::BudgetExhausted);
+    assert_eq!(outcome.report.failed_requests, 0);
+    assert_eq!(outcome.report.last_failure, None);
+    assert!(
+        delete_budget_runner
+            .blobs()
+            .delete_calls
+            .load(Ordering::SeqCst)
+            >= 1
+    );
+}
+
+#[tokio::test]
+async fn run_bounds_hanging_blob_put_bytes_by_timeout_and_budget() {
+    // 1. `request_timeout` (40ms) < `budget` (5s) -> transient failure, Idle.
+    let store_a = MemoryStore::tracking(&[account()]);
+    seed_live_account_without_labels(&store_a).await;
+    let put_timeout_runner = Runner::new(
+        store_a,
+        HangingBlobs {
+            hang_put: true,
+            hang_delete: false,
+            put_calls: AtomicU32::new(0),
+            delete_calls: AtomicU32::new(0),
+        },
+        OneImportTransport,
+        LocalGate::new(Budget::GMAIL_DEFAULT),
+        static_tokens(),
+        RunnerConfig {
+            access: Access::ReadWrite,
+            engine: EngineConfig::default(),
+            watch: WatchMode::Disabled,
+            log_accounts: LogAccounts::default(),
+            writes: WriteSettings {
+                request_timeout: Duration::from_millis(40),
+                ..WriteSettings::default()
+            },
+        },
+    )
+    .with_clock(crate::Clock::from_fn(|| Timestamp(2_000)));
+    let started = Instant::now();
+    let outcome = put_timeout_runner
+        .run(&account(), Duration::from_secs(5))
+        .await
+        .expect("timed-out put_bytes is transient");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "put_bytes timed out promptly, took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(outcome.stop, StopReason::Idle { next: Some(_) }),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.report.last_failure, Some("blob_store"));
+    assert_eq!(
+        put_timeout_runner.blobs().put_calls.load(Ordering::SeqCst),
+        1
+    );
+
+    // 2. `budget` (60ms) < `request_timeout` (30s) -> BudgetExhausted cleanly
+    //    without recording a spurious durable failure.
+    let store_b = MemoryStore::tracking(&[account()]);
+    seed_live_account_without_labels(&store_b).await;
+    let put_budget_runner = Runner::new(
+        store_b,
+        HangingBlobs {
+            hang_put: true,
+            hang_delete: false,
+            put_calls: AtomicU32::new(0),
+            delete_calls: AtomicU32::new(0),
+        },
+        OneImportTransport,
+        LocalGate::new(Budget::GMAIL_DEFAULT),
+        static_tokens(),
+        RunnerConfig {
+            access: Access::ReadWrite,
+            engine: EngineConfig::default(),
+            watch: WatchMode::Disabled,
+            log_accounts: LogAccounts::default(),
+            writes: WriteSettings {
+                request_timeout: Duration::from_secs(30),
+                ..WriteSettings::default()
+            },
+        },
+    )
+    .with_clock(crate::Clock::from_fn(|| Timestamp(2_000)));
+    let started = Instant::now();
+    let outcome = put_budget_runner
+        .run(&account(), Duration::from_millis(60))
+        .await
+        .expect("cancelled at budget");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "put_bytes cancelled at budget, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(outcome.stop, StopReason::BudgetExhausted);
+    assert_eq!(outcome.report.failed_requests, 0);
+    assert_eq!(outcome.report.last_failure, None);
+    assert_eq!(
+        put_budget_runner.blobs().put_calls.load(Ordering::SeqCst),
+        1
     );
 }

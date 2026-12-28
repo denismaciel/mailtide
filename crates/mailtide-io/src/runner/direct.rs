@@ -240,7 +240,14 @@ where
         let (outcome, mut cleanup) = loop {
             let label_context = self.label_listing_context(&call).await?;
             match self
-                .attempt(DIRECT_CALL, &call, label_context, &mut metrics, send_before)
+                .attempt(
+                    DIRECT_CALL,
+                    &call,
+                    label_context,
+                    &mut metrics,
+                    send_before,
+                    None,
+                )
                 .await?
             {
                 Attempt::Done { outcome, cleanup } => break (outcome, cleanup),

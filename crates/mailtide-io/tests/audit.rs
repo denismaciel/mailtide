@@ -260,14 +260,17 @@ async fn a_late_rate_limit_updates_the_gate_and_store_for_audit_and_history() {
         let runner = &harness.runner;
         let now = Timestamp(harness.clock.load(Ordering::SeqCst));
         let until = now.plus(Duration::from_secs(300));
+        // Deliver the response right as the run budget elapses so the runner
+        // stops with BudgetExhausted after flushing the already-received
+        // cooldown commit.
         runner
             .transport()
-            .delay_responses(suffix, Duration::from_millis(400));
+            .deliver_after_budget(suffix, Duration::from_millis(150));
         runner
             .transport()
             .mailbox()
             .fail_next(request, Fault::RateLimit(429, "userRateLimitExceeded", 300));
-        let budget = Duration::from_millis(200);
+        let budget = Duration::from_millis(100);
         let outcome = if suffix == "/history" {
             let Notified::Ran(run) = runner
                 .notify(&account(), HistoryId(10_000), budget)
@@ -313,15 +316,17 @@ async fn a_late_rate_limit_updates_the_gate_and_store_for_audit_and_history() {
 async fn an_audit_page_finishes_its_store_step_after_the_run_budget() {
     let harness = AuditHarness::ready().await;
     let runner = &harness.runner;
+    // Deliver the page response right as the budget elapses so its
+    // AdvanceAudit store step still flushes before BudgetExhausted.
     runner
         .transport()
-        .delay_responses("/messages", Duration::from_millis(400));
+        .deliver_after_budget("/messages", Duration::from_millis(150));
     runner.transport().mailbox().fail_next(
         "GET messages",
         Fault::Body(r#"{"messages":[{"id":"m1"}],"nextPageToken":"next"}"#),
     );
     let outcome = runner
-        .run(&account(), Duration::from_millis(200))
+        .run(&account(), Duration::from_millis(100))
         .await
         .expect("slow page");
     assert_eq!(outcome.stop, StopReason::BudgetExhausted);

@@ -110,7 +110,8 @@ where
         call: GmailCall,
         label_context: LabelListingContext,
         metrics: &mut CommandMetrics,
-    ) -> Result<EventKind, RunError> {
+        deadline: Instant,
+    ) -> Result<Option<EventKind>, RunError> {
         if matches!(call.request, GmailRequest::MessagesSend { .. }) {
             return Err(RunError::Invariant(
                 "messages.send requires a fenced direct call",
@@ -118,19 +119,21 @@ where
         }
         if changes_mailbox(&call.request) && self.config.access == Access::ReadOnly {
             // Never sent: the intents block (shown as blocked), the job ends.
-            return Ok(EventKind::RequestFailed {
+            return Ok(Some(EventKind::RequestFailed {
                 command,
                 failure: Failure::Blocking(BlockingFailure {
                     class: Blocking::Permanent,
                     detail: "read-only runner: action not sent".into(),
                 }),
-            });
+            }));
         }
         let outcome = match self
-            .attempt(command, &call, label_context, metrics, None)
+            .attempt(command, &call, label_context, metrics, None, Some(deadline))
             .await?
         {
-            Attempt::Deferred(until) => return Ok(EventKind::RequestDeferred { command, until }),
+            Attempt::Deferred(until) => {
+                return Ok(Some(EventKind::RequestDeferred { command, until }));
+            }
             Attempt::Done {
                 cleanup: Some(error),
                 ..
@@ -141,20 +144,20 @@ where
             } => outcome,
         };
         match outcome {
-            Outcome::Event(event) => Ok(event),
+            Outcome::Event(event) => Ok(Some(event)),
             Outcome::Failed(failure, _) | Outcome::NotSent(failure) => {
-                Ok(EventKind::RequestFailed { command, failure })
+                Ok(Some(EventKind::RequestFailed { command, failure }))
             }
-            Outcome::DispatchExpired => Err(RunError::Invariant("engine dispatch expired")),
+            Outcome::DispatchExpired => Ok(None),
             // Retried after backoff, as any transient failure.
-            Outcome::Unanswered(detail) => Ok(EventKind::RequestFailed {
+            Outcome::Unanswered(detail) => Ok(Some(EventKind::RequestFailed {
                 command,
                 failure: transient(detail),
-            }),
-            Outcome::StoreFailed(error) => Ok(EventKind::RequestFailed {
+            })),
+            Outcome::StoreFailed(error) => Ok(Some(EventKind::RequestFailed {
                 command,
                 failure: blob_failure(error)?,
-            }),
+            })),
         }
     }
 
@@ -168,6 +171,7 @@ where
         label_context: LabelListingContext,
         metrics: &mut CommandMetrics,
         send_before: Option<DispatchDeadline>,
+        run_deadline: Option<Instant>,
     ) -> Result<Attempt, RunError> {
         let topic = match (&call.request, &self.config.watch) {
             (GmailRequest::Watch, WatchMode::Disabled) => {
@@ -179,17 +183,37 @@ where
             (_, WatchMode::Disabled) => String::new(),
         };
         let budget = send_before.map(|deadline| deadline.budget);
-        let Some(admission) = before_budget(
-            budget,
-            self.quota
-                .admit(&call.account, call.cost, call.priority, self.clock.now()),
+        let admit_deadline = budget.or(run_deadline);
+        let admission = match before_budget(
+            admit_deadline,
+            self.quota.admit_before(
+                &call.account,
+                call.cost,
+                call.priority,
+                self.clock.now(),
+                admit_deadline,
+            ),
         )
         .await
-        else {
-            return Ok(Attempt::Done {
-                outcome: Outcome::DispatchExpired,
-                cleanup: None,
-            });
+        {
+            Some(admission)
+                if admit_deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
+            {
+                if let Ok(Admission::Granted(lease)) = admission {
+                    self.quota.abandon(lease);
+                }
+                return Ok(Attempt::Done {
+                    outcome: Outcome::DispatchExpired,
+                    cleanup: None,
+                });
+            }
+            Some(admission) => admission,
+            None => {
+                return Ok(Attempt::Done {
+                    outcome: Outcome::DispatchExpired,
+                    cleanup: None,
+                });
+            }
         };
         let lease = match admission.map_err(|e| RunError::Quota(e.0))? {
             Admission::Granted(lease) => lease,
@@ -484,7 +508,17 @@ where
     ) -> Outcome {
         let key = blob_key(account, &raw.observation.id);
         let bytes = Bytes::from(raw.rfc822);
-        if let Err(error) = self.blobs.put_bytes(&key, bytes.clone()).await {
+        let put_deadline = crate::deadline_from_now(self.config.writes.request_timeout);
+        let stored = match tokio::time::timeout_at(
+            put_deadline.into(),
+            self.blobs.put_bytes(&key, bytes.clone()),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(BlobError::Unavailable("blob write timed out".into())),
+        };
+        if let Err(error) = stored {
             return Outcome::StoreFailed(error);
         }
         metrics.imported += 1;

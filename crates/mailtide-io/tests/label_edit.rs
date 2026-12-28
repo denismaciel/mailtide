@@ -1258,9 +1258,11 @@ async fn a_run_ending_mid_proof_discards_the_listing_and_its_completed_lookups()
         gmail.delete_label("Label_1", false);
         gmail.delete_label("Label_2", false);
     }
+    // Let Label_1 complete its proof lookup, then stall Label_2 past the
+    // budget so the run ends mid-proof and must discard Label_1's result.
     runner
         .transport()
-        .delay_responses("/labels/Label_1", Duration::from_millis(400));
+        .delay_responses("/labels/Label_2", Duration::from_secs(5));
     runner.advance(REFRESH);
     let run = runner
         .run(&account(), Duration::from_millis(200))
@@ -1280,16 +1282,17 @@ async fn a_run_ending_mid_proof_discards_the_listing_and_its_completed_lookups()
                 .any(|request| request == "GET labels/Label_1")
         );
         assert!(
-            !gmail
+            gmail
                 .requests
                 .iter()
-                .any(|request| request == "GET labels/Label_2")
+                .any(|request| request == "GET labels/Label_2"),
+            "reaching Label_2 proves Label_1's lookup completed before BudgetExhausted"
         );
     }
 
     runner
         .transport()
-        .delay_responses("/labels/Label_1", Duration::ZERO);
+        .delay_responses("/labels/Label_2", Duration::ZERO);
     sync(&runner).await;
     assert!(view(&runner, "m1").await.labels.is_empty());
     assert_eq!(

@@ -1,5 +1,6 @@
 //! Raw message content, written once per message at a deterministic key.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::ops::Range;
@@ -120,17 +121,43 @@ pub trait BlobStore: Send + Sync {
     ) -> impl Future<Output = Result<u64, BlobError>> + Send;
 }
 
+/// Encode one path segment so it cannot split across `/` or collide with
+/// already-escaped `%` sequences. Identity-preserving for standard emails and
+/// Gmail IDs that contain neither `/` nor `%`.
+fn encode_segment(raw: &str) -> Cow<'_, str> {
+    if !raw.contains(['/', '%']) {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '/' => out.push_str("%2F"),
+            other => out.push(other),
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// The deterministic key for a message's raw content, so a retried import
 /// writes the same object and cleanup can find it.
 #[must_use]
 pub fn blob_key(account: &AccountId, message: &MessageId) -> BlobRef {
-    BlobRef(format!("{}/{}.eml", account.as_str(), message.0))
+    BlobRef(format!(
+        "{}/{}.eml",
+        encode_segment(account.as_str()),
+        encode_segment(&message.0),
+    ))
 }
 
 /// A unique candidate staged under the account's outbox prefix.
 #[must_use]
 pub fn outbox_key(account: &AccountId, nonce: &str) -> BlobRef {
-    BlobRef(format!("{}/outbox/{nonce}.eml", account.as_str()))
+    BlobRef(format!(
+        "{}/outbox/{}.eml",
+        encode_segment(account.as_str()),
+        encode_segment(nonce),
+    ))
 }
 
 /// The settings a store is built with: backend environment variables
@@ -304,7 +331,10 @@ impl BlobStore for ObjectBlobs {
 
     async fn delete_account(&self, account: &AccountId) -> Result<u64, BlobError> {
         use futures_util::StreamExt as _;
-        let prefix = self.prefix.clone().join(account.as_str());
+        let prefix = self
+            .prefix
+            .clone()
+            .join(encode_segment(account.as_str()).as_ref());
         let locations = self
             .store
             .list(Some(&prefix))
@@ -454,6 +484,98 @@ mod isolation_tests {
         delete_one_account(&ObjectBlobs::memory()).await;
         let scratch = Scratch::new("prefix");
         delete_one_account(&scratch.blobs()).await;
+    }
+
+    #[test]
+    fn segment_encoding_is_identity_for_standard_ids_and_injective_for_slashes() {
+        let alice = account("alice@example.com");
+        assert_eq!(
+            blob_key(&alice, &MessageId("18c2f0a1b2c3d4e5".into())).0,
+            "alice@example.com/18c2f0a1b2c3d4e5.eml"
+        );
+        assert_eq!(
+            outbox_key(&alice, "0123456789abcdef").0,
+            "alice@example.com/outbox/0123456789abcdef.eml"
+        );
+        // A message ID containing "outbox/" cannot collide with outbox_key.
+        let slash_msg = blob_key(&alice, &MessageId("outbox/abc".into()));
+        let pct_msg = blob_key(&alice, &MessageId("outbox%2Fabc".into()));
+        let outbox = outbox_key(&alice, "abc");
+        assert_eq!(slash_msg.0, "alice@example.com/outbox%2Fabc.eml");
+        assert_eq!(pct_msg.0, "alice@example.com/outbox%252Fabc.eml");
+        assert_eq!(outbox.0, "alice@example.com/outbox/abc.eml");
+        assert_ne!(slash_msg, outbox);
+        assert_ne!(slash_msg, pct_msg);
+
+        // Accounts containing '/' vs '%2F' remain distinct single segments.
+        let slash_acc = AccountId("a/b@example.com".into());
+        let pct_acc = AccountId("a%2Fb@example.com".into());
+        assert_ne!(
+            blob_key(&slash_acc, &MessageId("m1".into())),
+            blob_key(&pct_acc, &MessageId("m1".into()))
+        );
+    }
+
+    async fn slash_account_and_outbox_isolation(blobs: &ObjectBlobs) {
+        let slash_acc = AccountId("a/b@example.com".into());
+        let pct_acc = AccountId("a%2Fb@example.com".into());
+        let prefix_acc = account("a@example.com");
+
+        let slash_msg = blob_key(&slash_acc, &MessageId("m1".into()));
+        let slash_outbox = outbox_key(&slash_acc, "n1");
+        let pct_msg = blob_key(&pct_acc, &MessageId("m1".into()));
+        let prefix_msg = blob_key(&prefix_acc, &MessageId("m1".into()));
+
+        blobs
+            .put(&slash_msg, b"slash-msg".to_vec())
+            .await
+            .expect("put");
+        blobs
+            .put(&slash_outbox, b"slash-outbox".to_vec())
+            .await
+            .expect("put");
+        blobs.put(&pct_msg, b"pct-msg".to_vec()).await.expect("put");
+        blobs
+            .put(&prefix_msg, b"prefix-msg".to_vec())
+            .await
+            .expect("put");
+
+        // Deleting slash_acc removes both its message and outbox blobs, and
+        // spares both pct_acc and prefix_acc.
+        assert_eq!(blobs.delete_account(&slash_acc).await, Ok(2));
+        assert_eq!(blobs.get(&slash_msg).await, Err(BlobError::NotFound));
+        assert_eq!(blobs.get(&slash_outbox).await, Err(BlobError::NotFound));
+        assert_eq!(
+            blobs.get(&pct_msg).await.as_deref(),
+            Ok(&b"pct-msg"[..]),
+            "percent-encoded account spared"
+        );
+        assert_eq!(
+            blobs.get(&prefix_msg).await.as_deref(),
+            Ok(&b"prefix-msg"[..]),
+            "prefix account spared"
+        );
+
+        // Message ID "outbox/secret" never collides with outbox_key("secret").
+        let alice = account("alice@example.com");
+        let crafted = blob_key(&alice, &MessageId("outbox/secret".into()));
+        let staged = outbox_key(&alice, "secret");
+        blobs.put(&crafted, b"msg".to_vec()).await.expect("put");
+        blobs.put(&staged, b"outbox".to_vec()).await.expect("put");
+        assert_eq!(blobs.get(&crafted).await.as_deref(), Ok(&b"msg"[..]));
+        assert_eq!(blobs.get(&staged).await.as_deref(), Ok(&b"outbox"[..]));
+        blobs.delete(&crafted).await.expect("delete");
+        assert_eq!(blobs.get(&crafted).await, Err(BlobError::NotFound));
+        assert_eq!(blobs.get(&staged).await.as_deref(), Ok(&b"outbox"[..]));
+        assert_eq!(blobs.delete_account(&alice).await, Ok(1));
+        assert_eq!(blobs.get(&staged).await, Err(BlobError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn delete_account_and_outbox_keys_align_for_slashes_and_percents() {
+        slash_account_and_outbox_isolation(&ObjectBlobs::memory()).await;
+        let scratch = Scratch::new("slash-align");
+        slash_account_and_outbox_isolation(&scratch.blobs()).await;
     }
 }
 

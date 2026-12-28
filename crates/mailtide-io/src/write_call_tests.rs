@@ -437,3 +437,211 @@ async fn send_draft_enforces_write_request_timeout() {
         started.elapsed()
     );
 }
+
+struct LateLeaseGate {
+    inner: LocalGate,
+    saw_deadline: Arc<AtomicBool>,
+    abandoned: Arc<AtomicU32>,
+}
+
+impl QuotaGate for LateLeaseGate {
+    async fn admit(
+        &self,
+        account: &AccountId,
+        cost: QuotaUnits,
+        priority: Priority,
+        now: Timestamp,
+    ) -> Result<Admission, GateError> {
+        self.inner.admit(account, cost, priority, now).await
+    }
+
+    async fn admit_before(
+        &self,
+        account: &AccountId,
+        cost: QuotaUnits,
+        priority: Priority,
+        now: Timestamp,
+        deadline: Option<Instant>,
+    ) -> Result<Admission, GateError> {
+        if let Some(deadline) = deadline {
+            self.saw_deadline.store(true, Ordering::SeqCst);
+            let admission = self.inner.admit(account, cost, priority, now).await;
+            // Complete synchronously just after `deadline` so `timeout_at`
+            // returns `Ok(Ok(Admission::Granted(lease)))` past the budget.
+            let past = deadline
+                .saturating_duration_since(Instant::now())
+                .saturating_add(Duration::from_millis(5));
+            std::thread::sleep(past);
+            return admission;
+        }
+        self.inner.admit(account, cost, priority, now).await
+    }
+
+    async fn release(&self, lease: Lease, bytes: u64, now: Timestamp) -> Result<(), GateError> {
+        self.inner.release(lease, bytes, now).await
+    }
+
+    async fn cool_down(&self, cooldown: Cooldown) -> Result<(), GateError> {
+        self.inner.cool_down(cooldown).await
+    }
+
+    fn abandon(&self, lease: Lease) {
+        self.abandoned.fetch_add(1, Ordering::SeqCst);
+        self.inner.abandon(lease);
+    }
+}
+
+/// `QuotaGate::admit_before` receives the dispatch deadline, and if a lease
+/// arrives after the deadline has elapsed it is immediately abandoned rather
+/// than leaked or used to dispatch a request.
+#[tokio::test]
+async fn admit_before_receives_deadline_and_abandons_late_lease() {
+    let saw_deadline = Arc::new(AtomicBool::new(false));
+    let abandoned = Arc::new(AtomicU32::new(0));
+    let mut single_slot = Budget::GMAIL_DEFAULT;
+    single_slot.account_concurrency = 1;
+    let runner = Runner::new(
+        MemoryStore::tracking(&[account()]),
+        ObjectBlobs::memory(),
+        Scripted::default(),
+        LateLeaseGate {
+            inner: LocalGate::new(single_slot),
+            saw_deadline: Arc::clone(&saw_deadline),
+            abandoned: Arc::clone(&abandoned),
+        },
+        Shared(Arc::new(Tokens::default())),
+        RunnerConfig {
+            access: Access::ReadWrite,
+            engine: EngineConfig::default(),
+            watch: WatchMode::Disabled,
+            log_accounts: LogAccounts::default(),
+            writes: WriteSettings::default(),
+        },
+    );
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let response = runner
+        .direct_call_before(
+            &account(),
+            send_r1(),
+            Priority::Foreground,
+            deadline,
+            deadline,
+        )
+        .await
+        .expect("no error");
+    assert!(response.is_none(), "late admission expires dispatch");
+    assert!(
+        saw_deadline.load(Ordering::SeqCst),
+        "admit_before received the dispatch deadline"
+    );
+    assert_eq!(
+        abandoned.load(Ordering::SeqCst),
+        1,
+        "late lease must be immediately abandoned"
+    );
+    assert!(
+        runner.transport().sent.lock().expect("lock").is_empty(),
+        "request must not be sent after deadline"
+    );
+    // Verify the single concurrency slot was returned to LocalGate.
+    let next = runner
+        .quota
+        .admit(
+            &account(),
+            QuotaUnits(5),
+            Priority::Foreground,
+            crate::now(),
+        )
+        .await
+        .expect("admit");
+    assert!(
+        matches!(next, Admission::Granted(_)),
+        "abandoned lease must free the concurrency slot: {next:?}"
+    );
+}
+
+/// A hanging `QuotaGate::admit_before` is cancelled cleanly when the dispatch
+/// deadline expires.
+#[tokio::test]
+async fn admit_before_cancels_hanging_admit_at_deadline() {
+    struct HangingGate {
+        saw_deadline: Arc<AtomicBool>,
+    }
+
+    impl QuotaGate for HangingGate {
+        async fn admit(
+            &self,
+            _account: &AccountId,
+            _cost: QuotaUnits,
+            _priority: Priority,
+            _now: Timestamp,
+        ) -> Result<Admission, GateError> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            unreachable!("should time out first")
+        }
+
+        async fn admit_before(
+            &self,
+            account: &AccountId,
+            cost: QuotaUnits,
+            priority: Priority,
+            now: Timestamp,
+            deadline: Option<Instant>,
+        ) -> Result<Admission, GateError> {
+            if deadline.is_some() {
+                self.saw_deadline.store(true, Ordering::SeqCst);
+            }
+            self.admit(account, cost, priority, now).await
+        }
+
+        async fn release(
+            &self,
+            _lease: Lease,
+            _bytes: u64,
+            _now: Timestamp,
+        ) -> Result<(), GateError> {
+            Ok(())
+        }
+
+        async fn cool_down(&self, _cooldown: Cooldown) -> Result<(), GateError> {
+            Ok(())
+        }
+    }
+
+    let saw_deadline = Arc::new(AtomicBool::new(false));
+    let runner = Runner::new(
+        MemoryStore::tracking(&[account()]),
+        ObjectBlobs::memory(),
+        Scripted::default(),
+        HangingGate {
+            saw_deadline: Arc::clone(&saw_deadline),
+        },
+        Shared(Arc::new(Tokens::default())),
+        RunnerConfig {
+            access: Access::ReadWrite,
+            engine: EngineConfig::default(),
+            watch: WatchMode::Disabled,
+            log_accounts: LogAccounts::default(),
+            writes: WriteSettings::default(),
+        },
+    );
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(40);
+    let response = runner
+        .direct_call_before(
+            &account(),
+            send_r1(),
+            Priority::Foreground,
+            deadline,
+            deadline,
+        )
+        .await
+        .expect("no error");
+    assert!(response.is_none());
+    assert!(saw_deadline.load(Ordering::SeqCst));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "timed out promptly, took {:?}",
+        started.elapsed()
+    );
+}

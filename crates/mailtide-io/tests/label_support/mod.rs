@@ -464,6 +464,7 @@ fn not_found() -> HttpResponse {
 pub struct FakeGmail {
     mailbox: Mutex<Mailbox>,
     response_delay: Mutex<Option<(&'static str, Duration)>>,
+    delivery_delay: Mutex<Option<(&'static str, Duration)>>,
 }
 
 impl FakeGmail {
@@ -472,10 +473,21 @@ impl FakeGmail {
         self.mailbox.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Delay responses on the given path beyond the runner's budget.
+    /// Delay responses on the given path asynchronously (cancellable at the
+    /// runner's budget deadline).
     pub fn delay_responses(&self, suffix: &'static str, delay: Duration) {
         *self
             .response_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((suffix, delay));
+    }
+
+    /// Complete a matching response synchronously after `delay` so the future
+    /// delivers its response right after the run budget elapses (testing that
+    /// already-received durable effects flush before `BudgetExhausted`).
+    pub fn deliver_after_budget(&self, suffix: &'static str, delay: Duration) {
+        *self
+            .delivery_delay
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some((suffix, delay));
     }
@@ -488,19 +500,25 @@ impl GmailTransport for FakeGmail {
         token: &AccessToken,
     ) -> Result<HttpResponse, TransportError> {
         assert_eq!(token.secret, "test-token");
+        let line = format!(
+            "{} {}",
+            request.method.as_str(),
+            request.path.trim_start_matches("/gmail/v1/users/me/")
+        );
+        self.mailbox().requests.push(line.clone());
         let delay = *self.response_delay.lock().expect("response delay");
         if let Some((suffix, duration)) = delay
             && request.path.ends_with(suffix)
         {
             tokio::time::sleep(duration).await;
         }
+        let delivery = *self.delivery_delay.lock().expect("delivery delay");
+        if let Some((suffix, duration)) = delivery
+            && request.path.ends_with(suffix)
+        {
+            std::thread::sleep(duration);
+        }
         let mut mailbox = self.mailbox();
-        let line = format!(
-            "{} {}",
-            request.method.as_str(),
-            request.path.trim_start_matches("/gmail/v1/users/me/")
-        );
-        mailbox.requests.push(line.clone());
         let fault = mailbox
             .faults
             .iter()

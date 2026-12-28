@@ -510,3 +510,31 @@ async fn read_part_rejects_excessive_encoded_range_before_reading_blob() {
     );
     assert_eq!(runner.blobs().gets(), 0);
 }
+
+#[tokio::test]
+async fn parts_read_part_and_open_part_reject_slash_in_message_id() {
+    let runner = runner(Counting::new(), MIXED).await;
+    let part = summary(MIXED)[0];
+    let crafted = MessageId("outbox/secret".into());
+
+    let err = runner
+        .parts(&account(), &crafted)
+        .await
+        .expect_err("parts rejects /");
+    assert!(matches!(err, PartError::InvalidPart(_)), "{err:?}");
+
+    let err = runner
+        .read_part(&account(), &crafted, &part, u64::MAX)
+        .await
+        .expect_err("read_part rejects /");
+    assert!(matches!(err, PartError::InvalidPart(_)), "{err:?}");
+
+    let err = runner
+        .open_part(&account(), &crafted, &part, 1024)
+        .await
+        .expect_err("open_part rejects /");
+    assert!(matches!(err, PartError::InvalidPart(_)), "{err:?}");
+
+    assert_eq!(runner.blobs().gets(), 0);
+    assert!(runner.blobs().ranges().is_empty());
+}

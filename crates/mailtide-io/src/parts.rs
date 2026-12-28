@@ -101,6 +101,16 @@ fn max_encoded_length(encoding: TransferEncoding, max_bytes: u64) -> u64 {
     }
 }
 
+/// Reject message IDs containing `/` before constructing any blob key.
+fn check_message_id(message: &MessageId) -> Result<(), PartError> {
+    if message.0.contains('/') {
+        return Err(PartError::InvalidPart(
+            "message id must not contain '/'".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The blob holds the bytes `part` was computed against, as far as its
 /// length tells.
 pub(crate) fn check_length(part: &PartRef, total: u64) -> Result<(), PartError> {
@@ -264,6 +274,7 @@ where
         account: &AccountId,
         message: &MessageId,
     ) -> Result<Vec<PartInfo>, PartError> {
+        check_message_id(message)?;
         let raw = self.blobs().get(&blob_key(account, message)).await?;
         tokio::task::spawn_blocking(move || mailtide_mime::parts(&raw))
             .await
@@ -280,6 +291,7 @@ where
         part: &PartRef,
         max_bytes: u64,
     ) -> Result<Vec<u8>, PartError> {
+        check_message_id(message)?;
         if part.size > max_bytes {
             return Err(PartError::TooLarge {
                 size: part.size,
@@ -442,6 +454,7 @@ where
         part: &PartRef,
         chunk_size: usize,
     ) -> Result<PartStream, PartError> {
+        check_message_id(message)?;
         let read = self
             .blobs()
             .get_chunks(&blob_key(account, message), part.range())
