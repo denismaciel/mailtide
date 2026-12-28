@@ -78,24 +78,51 @@ impl SqlStore {
         limit: u32,
     ) -> Result<Vec<DraftView>, StoreError> {
         self.ensure_schema().await?;
-        let (filter, key) = match (only, after) {
-            (Some(id), _) => ("d.id = $2", id.0.as_str()),
-            (None, after) => ("d.id > $2", after.map_or("", |id| id.0.as_str())),
-        };
-        // Only a constant filter is interpolated; values are bound.
-        let sql = format!(
-            "SELECT d.id, d.message, d.thread_id, d.tracking_id, d.state, d.since, m.content
-             FROM mailtide_drafts d LEFT JOIN mailtide_messages m
-               ON m.account = d.account AND m.id = d.message
-             WHERE d.account = $1 AND {filter} ORDER BY d.id LIMIT $3"
-        );
-        let rows = sqlx::query(AssertSqlSafe(sql))
-            .bind(account.as_str())
-            .bind(key)
-            .bind(i64::from(limit))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| unavailable(&e))?;
+        let c = self.c_collate();
+        let rows = match (only, after) {
+            (Some(id), _) => {
+                let sql = format!(
+                    "SELECT d.id, d.message, d.thread_id, d.tracking_id, d.state, d.since, m.content
+                     FROM mailtide_drafts d LEFT JOIN mailtide_messages m
+                       ON m.account = d.account AND m.id = d.message
+                     WHERE d.account = $1 AND d.id = $2 ORDER BY d.id{c} LIMIT $3"
+                );
+                sqlx::query(AssertSqlSafe(sql))
+                    .bind(account.as_str())
+                    .bind(id.0.as_str())
+                    .bind(i64::from(limit))
+                    .fetch_all(&self.pool)
+                    .await
+            }
+            (None, Some(after)) => {
+                let sql = format!(
+                    "SELECT d.id, d.message, d.thread_id, d.tracking_id, d.state, d.since, m.content
+                     FROM mailtide_drafts d LEFT JOIN mailtide_messages m
+                       ON m.account = d.account AND m.id = d.message
+                     WHERE d.account = $1 AND d.id{c} > $2 ORDER BY d.id{c} LIMIT $3"
+                );
+                sqlx::query(AssertSqlSafe(sql))
+                    .bind(account.as_str())
+                    .bind(after.0.as_str())
+                    .bind(i64::from(limit))
+                    .fetch_all(&self.pool)
+                    .await
+            }
+            (None, None) => {
+                let sql = format!(
+                    "SELECT d.id, d.message, d.thread_id, d.tracking_id, d.state, d.since, m.content
+                     FROM mailtide_drafts d LEFT JOIN mailtide_messages m
+                       ON m.account = d.account AND m.id = d.message
+                     WHERE d.account = $1 ORDER BY d.id{c} LIMIT $2"
+                );
+                sqlx::query(AssertSqlSafe(sql))
+                    .bind(account.as_str())
+                    .bind(i64::from(limit))
+                    .fetch_all(&self.pool)
+                    .await
+            }
+        }
+        .map_err(|e| unavailable(&e))?;
         rows.iter().map(draft_view_from_row).collect()
     }
 

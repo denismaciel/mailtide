@@ -138,7 +138,11 @@ const MIGRATIONS: &[&[&str]] = &[&[
     "DROP INDEX IF EXISTS mailtide_messages_checkpoint",
 ],
 // 16: thread-scoped draft lookups (`drafts_for_threads`).
-&["CREATE INDEX IF NOT EXISTS mailtide_drafts_thread ON mailtide_drafts (account, thread_id, id)"]];
+&["CREATE INDEX IF NOT EXISTS mailtide_drafts_thread ON mailtide_drafts (account, thread_id, id)"],
+// 17: Postgres-only `COLLATE "C"` indexes for byte-wise UTF-8 ordering on
+// non-C-locale databases (`POSTGRES_MIGRATION_17`). `SQLite` already uses
+// binary collation on all keys and secondary indexes, so no DDL is needed there.
+&[]];
 
 /// Postgres-only storage parameters applied once migration 15 runs (not part
 /// of the portable `MIGRATIONS` list because `SQLite` rejects `ALTER TABLE ...
@@ -150,6 +154,30 @@ const POSTGRES_MIGRATION_15: &[&str] = &[
     "ALTER TABLE mailtide_seen SET (fillfactor = 70, autovacuum_vacuum_scale_factor = 0.05, autovacuum_vacuum_threshold = 50)",
     "ALTER TABLE mailtide_accounts SET (fillfactor = 70, autovacuum_vacuum_scale_factor = 0.05, autovacuum_vacuum_threshold = 50)",
 ];
+
+/// Postgres-only `COLLATE "C"` indexes applied once migration 17 runs so
+/// keyset pagination, audit sweep/cleanup, submission scheduling, and
+/// `claim_jobs` stay indexed on non-C-locale Postgres databases (e.g.
+/// `en_US.UTF-8`). Not part of portable `MIGRATIONS` because `SQLite` rejects
+/// `COLLATE "C"`.
+const POSTGRES_MIGRATION_17: &[&str] = &[
+    r#"CREATE INDEX IF NOT EXISTS mailtide_messages_id_c ON mailtide_messages (account, id COLLATE "C")"#,
+    r#"CREATE INDEX IF NOT EXISTS mailtide_audit_seen_id_c ON mailtide_audit_seen (account, id COLLATE "C")"#,
+    r#"CREATE INDEX IF NOT EXISTS mailtide_drafts_id_c ON mailtide_drafts (account, id COLLATE "C")"#,
+    r#"CREATE INDEX IF NOT EXISTS mailtide_submissions_key_c ON mailtide_submissions (account, key COLLATE "C")"#,
+    "DROP INDEX IF EXISTS mailtide_submissions_due",
+    r#"CREATE INDEX IF NOT EXISTS mailtide_submissions_due ON mailtide_submissions (account, due_at, key COLLATE "C")"#,
+    "DROP INDEX IF EXISTS mailtide_jobs_ready",
+    r#"CREATE INDEX IF NOT EXISTS mailtide_jobs_ready ON mailtide_jobs (account, priority DESC, due_at ASC, kind ASC, message COLLATE "C" ASC) WHERE state IN ('ready', 'deferred')"#,
+];
+
+fn postgres_only_statements(version: u32) -> &'static [&'static str] {
+    match version {
+        15 => POSTGRES_MIGRATION_15,
+        17 => POSTGRES_MIGRATION_17,
+        _ => &[],
+    }
+}
 
 /// The schema version this build expects.
 #[allow(clippy::cast_possible_truncation)] // a handful of migrations, checked at compile time below
@@ -171,15 +199,33 @@ pub struct Migration {
     pub statements: Vec<String>,
 }
 
-/// Every migration, in order.
+/// Every portable migration, in order (shared by `SQLite` and Postgres).
+/// Hosts running migrations externally on Postgres should prefer
+/// [`migrations_for`]`(`[`Dialect::Postgres`]`)` so Postgres-only storage
+/// parameters and `COLLATE "C"` indexes are included.
 #[must_use]
 pub fn migrations() -> Vec<Migration> {
+    migrations_for(Dialect::Sqlite)
+}
+
+/// Every migration for `dialect`, in order. For [`Dialect::Postgres`],
+/// includes Postgres-only storage-parameter and `COLLATE "C"` index
+/// statements that `SQLite` does not accept.
+#[must_use]
+pub fn migrations_for(dialect: Dialect) -> Vec<Migration> {
     MIGRATIONS
         .iter()
         .zip(1_u32..)
         .map(|(statements, version)| {
             let mut all = vec![SCHEMA_TABLE.to_owned()];
             all.extend(statements.iter().map(|s| (*s).to_owned()));
+            if dialect == Dialect::Postgres {
+                all.extend(
+                    postgres_only_statements(version)
+                        .iter()
+                        .map(|s| (*s).to_owned()),
+                );
+            }
             all.push(format!(
                 "INSERT INTO mailtide_schema (version) VALUES ({version})"
             ));
@@ -278,9 +324,59 @@ impl SqlStore {
         }
     }
 
+    /// Enable WAL mode on file-backed `SQLite` databases before starting the
+    /// migration transaction. Switching into WAL requires an exclusive lock and
+    /// does not wait on `sqlite3_busy_timeout`, so concurrent migrators guard
+    /// the switch behind a read check and retry on busy errors.
+    async fn enable_sqlite_wal(&self) -> Result<(), StoreError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match self.try_enable_sqlite_wal().await {
+                Ok(()) => return Ok(()),
+                Err(error) if is_sqlite_busy(&error) && std::time::Instant::now() < deadline => {
+                    yield_now().await;
+                    if matches!(self.sqlite_journal_mode().await, Ok(mode) if mode.eq_ignore_ascii_case("wal"))
+                    {
+                        return Ok(());
+                    }
+                    // Wait for active locks to clear using BEGIN EXCLUSIVE (which
+                    // honors sqlite3_busy_timeout) instead of busy-spinning.
+                    if let Ok(tx) = self.pool.begin_with("BEGIN EXCLUSIVE").await {
+                        let _ = tx.rollback().await;
+                    }
+                }
+                Err(error) => return Err(unavailable(&error)),
+            }
+        }
+    }
+
+    async fn sqlite_journal_mode(&self) -> Result<String, sqlx::Error> {
+        sqlx::query("PRAGMA journal_mode")
+            .fetch_one(&self.pool)
+            .await?
+            .try_get(0)
+    }
+
+    async fn try_enable_sqlite_wal(&self) -> Result<(), sqlx::Error> {
+        if self
+            .sqlite_journal_mode()
+            .await?
+            .eq_ignore_ascii_case("wal")
+        {
+            return Ok(());
+        }
+        let _ = sqlx::query("PRAGMA journal_mode = WAL")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Bring the schema up to date. Safe to call on every start and from
     /// several processes at once.
     pub async fn migrate(&self) -> Result<(), StoreError> {
+        if self.sqlite_file {
+            self.enable_sqlite_wal().await?;
+        }
         // One transaction under one lock: concurrent migrators (several
         // processes starting at once) wait instead of racing on DDL, which
         // Postgres can fail even with IF NOT EXISTS.
@@ -296,7 +392,8 @@ impl SqlStore {
             .await
             .map_err(|e| unavailable(&e))?;
         for (index, migration) in MIGRATIONS.iter().enumerate() {
-            let version = i64::try_from(index + 1).unwrap_or(i64::MAX);
+            let version_u32 = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            let version = i64::from(version_u32);
             let applied = sqlx::query("SELECT version FROM mailtide_schema WHERE version = $1")
                 .bind(version)
                 .fetch_optional(&mut *tx)
@@ -312,8 +409,8 @@ impl SqlStore {
                     .await
                     .map_err(|e| unavailable(&e))?;
             }
-            if self.dialect == Dialect::Postgres && version == 15 {
-                for statement in POSTGRES_MIGRATION_15 {
+            if self.dialect == Dialect::Postgres {
+                for statement in postgres_only_statements(version_u32) {
                     sqlx::query(*statement)
                         .execute(&mut *tx)
                         .await
@@ -328,4 +425,40 @@ impl SqlStore {
         }
         tx.commit().await.map_err(|e| unavailable(&e))
     }
+}
+
+fn is_sqlite_busy(error: &sqlx::Error) -> bool {
+    let Some(db) = error.as_database_error() else {
+        return false;
+    };
+    if let Some(code) = db.code()
+        && let Ok(num) = code.parse::<u32>()
+    {
+        return matches!(num & 0xff, 5 | 6);
+    }
+    let message = db.message().to_ascii_lowercase();
+    message.contains("database is locked") || message.contains("database is busy")
+}
+
+async fn yield_now() {
+    struct YieldNow(bool);
+
+    impl std::future::Future for YieldNow {
+        type Output = ();
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            if self.0 {
+                std::task::Poll::Ready(())
+            } else {
+                self.0 = true;
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        }
+    }
+
+    YieldNow(false).await;
 }

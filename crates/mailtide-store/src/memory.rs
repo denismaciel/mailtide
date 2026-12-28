@@ -193,7 +193,7 @@ impl Store for MemoryStore {
     ) -> Result<ChangeFeed, StoreError> {
         let untracked = ChangeFeed::Page(mailtide::revision::ChangePage {
             generation: 0,
-            head: since.seq,
+            head: StateSeq(0),
             changes: Vec::new(),
             next: since,
             has_more: false,

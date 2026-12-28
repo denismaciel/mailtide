@@ -164,13 +164,15 @@ impl SqlStore {
             .fetch_all(&mut *tx)
             .await
         } else {
-            sqlx::query(
+            let c = self.c_collate();
+            let sql = format!(
                 "SELECT data FROM mailtide_submissions WHERE account = $1 AND due_at IS NOT NULL
-                         ORDER BY due_at, key LIMIT 1",
-            )
-            .bind(account.as_str())
-            .fetch_all(&mut *tx)
-            .await
+                 ORDER BY due_at, key{c} LIMIT 1"
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(account.as_str())
+                .fetch_all(&mut *tx)
+                .await
         }
         .map_err(|e| unavailable(&e))?;
         for row in &rows {
@@ -213,20 +215,28 @@ impl SqlStore {
         limit: u32,
     ) -> Result<Vec<SubmissionRow>, StoreError> {
         self.ensure_schema().await?;
-        let mut sql =
-            "SELECT data FROM mailtide_submissions WHERE account = $1 AND key > $2".to_owned();
+        let c = self.c_collate();
+        let mut sql = "SELECT data FROM mailtide_submissions WHERE account = $1".to_owned();
+        let limit_slot = if after.is_some() {
+            write!(sql, " AND key{c} > $2").expect("writing to a string");
+            3
+        } else {
+            2
+        };
         if !states.is_empty() {
-            let slots = (4..4 + states.len())
+            let first_state = limit_slot + 1;
+            let slots = (first_state..first_state + states.len())
                 .map(|n| format!("${n}"))
                 .collect::<Vec<_>>()
                 .join(", ");
             write!(sql, " AND state IN ({slots})").expect("writing to a string");
         }
-        sql.push_str(" ORDER BY key LIMIT $3");
-        let mut query = sqlx::query(AssertSqlSafe(sql))
-            .bind(account.as_str())
-            .bind(after.map_or("", |key| key.0.as_str()))
-            .bind(i64::from(limit));
+        write!(sql, " ORDER BY key{c} LIMIT ${limit_slot}").expect("writing to a string");
+        let mut query = sqlx::query(AssertSqlSafe(sql)).bind(account.as_str());
+        if let Some(key) = after {
+            query = query.bind(key.0.as_str());
+        }
+        query = query.bind(i64::from(limit));
         for state in states {
             query = query.bind(state.as_str());
         }

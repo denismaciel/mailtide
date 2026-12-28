@@ -24,14 +24,29 @@ impl SqlStore {
         limit: u32,
     ) -> Result<Vec<MessageId>, StoreError> {
         self.ensure_schema().await?;
-        let rows = sqlx::query(
-            "SELECT id FROM mailtide_messages WHERE account = $1 AND id > $2 ORDER BY id LIMIT $3",
-        )
-        .bind(account.as_str())
-        .bind(after.map_or("", |id| id.0.as_str()))
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await
+        let c = self.c_collate();
+        let rows = if let Some(after) = after {
+            let sql = format!(
+                "SELECT id FROM mailtide_messages
+                 WHERE account = $1 AND id{c} > $2 ORDER BY id{c} LIMIT $3"
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(account.as_str())
+                .bind(after.0.as_str())
+                .bind(i64::from(limit))
+                .fetch_all(&self.pool)
+                .await
+        } else {
+            let sql = format!(
+                "SELECT id FROM mailtide_messages
+                 WHERE account = $1 ORDER BY id{c} LIMIT $2"
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(account.as_str())
+                .bind(i64::from(limit))
+                .fetch_all(&self.pool)
+                .await
+        }
         .map_err(|e| unavailable(&e))?;
         rows.iter()
             .map(|row| Ok(MessageId(row.try_get("id").map_err(|e| corrupt("id", e))?)))
@@ -159,16 +174,19 @@ impl SqlStore {
 
     pub(super) async fn accounts_op(&self) -> Result<Vec<AccountId>, StoreError> {
         self.ensure_schema().await?;
-        let rows = sqlx::query("SELECT account FROM mailtide_accounts ORDER BY account")
+        let rows = sqlx::query("SELECT account FROM mailtide_accounts")
             .fetch_all(&self.pool)
             .await
             .map_err(|e| unavailable(&e))?;
-        rows.iter()
+        let mut accounts = rows
+            .iter()
             .map(|row| {
                 let text: String = row.try_get("account").map_err(|e| corrupt("account", e))?;
                 AccountId::parse(&text).map_err(|e| corrupt("account", format!("{e:?}")))
             })
-            .collect()
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        accounts.sort();
+        Ok(accounts)
     }
 
     pub(super) async fn message_ids_labelled_op(
@@ -182,22 +200,38 @@ impl SqlStore {
         // `labels` holds a JSON array of ids: match the label's JSON string
         // as text, then confirm on the parsed set, reading on until `limit`
         // rows hold it exactly (a text match is only a filter).
+        let c = self.c_collate();
         let pattern = label_pattern(label)?;
         let wanted = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut found = Vec::new();
-        let mut from = after.map_or_else(String::new, |id| id.0.clone());
+        let mut from = after.map(|id| id.0.clone());
         while found.len() < wanted {
-            let rows = sqlx::query(
-                "SELECT id, labels FROM mailtide_messages
-                 WHERE account = $1 AND id > $2 AND labels LIKE $3 ESCAPE '!'
-                 ORDER BY id LIMIT $4",
-            )
-            .bind(account.as_str())
-            .bind(from.as_str())
-            .bind(pattern.as_str())
-            .bind(i64::from(limit))
-            .fetch_all(&self.pool)
-            .await
+            let rows = if let Some(after) = from.as_deref() {
+                let sql = format!(
+                    "SELECT id, labels FROM mailtide_messages
+                     WHERE account = $1 AND id{c} > $2 AND labels LIKE $3 ESCAPE '!'
+                     ORDER BY id{c} LIMIT $4"
+                );
+                sqlx::query(AssertSqlSafe(sql))
+                    .bind(account.as_str())
+                    .bind(after)
+                    .bind(pattern.as_str())
+                    .bind(i64::from(limit))
+                    .fetch_all(&self.pool)
+                    .await
+            } else {
+                let sql = format!(
+                    "SELECT id, labels FROM mailtide_messages
+                     WHERE account = $1 AND labels LIKE $2 ESCAPE '!'
+                     ORDER BY id{c} LIMIT $3"
+                );
+                sqlx::query(AssertSqlSafe(sql))
+                    .bind(account.as_str())
+                    .bind(pattern.as_str())
+                    .bind(i64::from(limit))
+                    .fetch_all(&self.pool)
+                    .await
+            }
             .map_err(|e| unavailable(&e))?;
             let read = rows.len();
             for row in rows {
@@ -206,7 +240,7 @@ impl SqlStore {
                 if parse::<LabelSet>("labels", &labels)?.contains(label) && found.len() < wanted {
                     found.push(MessageId(id.clone()));
                 }
-                from = id;
+                from = Some(id);
             }
             if read < wanted {
                 break;

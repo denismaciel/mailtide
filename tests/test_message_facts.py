@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import mailtide
@@ -144,7 +145,7 @@ def test_content_from_before_shows_version_zero_and_no_list(
     runner = synced(mailbox, origin, config)
     del runner
     # The row as a build from before message facts wrote it.
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("UPDATE mailtide_messages SET content = json_remove(content, '$.facts')")
     runner = mailtide.BlockingRunner(config, tokens)
     [view] = runner.messages(ACCOUNT, ["m1"])

@@ -139,7 +139,7 @@ where
     cases.extend(search_cases());
     cases.extend(message_facts_cases().into_iter().chain(draft_cases()));
     cases.extend(label_edit_cases().into_iter().chain(purge_cases()));
-    cases.extend(audit_cases());
+    cases.extend(audit_cases().into_iter().chain(parity_cases()));
     let mut results = Vec::new();
     for (name, case) in cases {
         let failure = match make().await {
@@ -4815,4 +4815,1403 @@ async fn claim_raw_submission<S: Store>(
         return Err(format!("claim lost its cancellation fence: {canceled:?}"));
     }
     Ok(attempt)
+}
+
+/// Store parity cases: untracked feed, submission requeue/lifecycle/paging,
+/// empty-string keys, reverse token conflict, draft `EndSend`/`Stale`, and
+/// byte-wise UTF-8 ordering across mixed-case/punctuated keys.
+fn parity_cases<S: Store>() -> Vec<(&'static str, CaseFn<S>)> {
+    vec![
+        ("untracked changes return canonical empty page", |s| {
+            Box::pin(untracked_changes_are_canonical(s))
+        }),
+        (
+            "confirming a submission while finishing SendSubmissions requeues remaining work",
+            |s| Box::pin(confirm_and_finish_send_submissions_requeues_queued(s)),
+        ),
+        (
+            "submissions paginate, filter by state, and include empty-string keys",
+            |s| Box::pin(submission_pagination_and_empty_keys(s)),
+        ),
+        (
+            "submission Complete, Expire, Prune, and Release transitions hold",
+            |s| Box::pin(submission_complete_expire_prune_release(s)),
+        ),
+        (
+            "draft send reserves token against raw submission; EndSend and Stale apply",
+            |s| Box::pin(reverse_token_conflict_and_draft_end_send_stale(s)),
+        ),
+        (
+            "paged message, draft, and submission reads include empty-string keys",
+            |s| Box::pin(empty_string_keys_in_paged_reads(s)),
+        ),
+        (
+            "byte-wise UTF-8 ordering holds for mixed-case and punctuated keys",
+            |s| Box::pin(byte_wise_utf8_ordering_keys(s)),
+        ),
+        (
+            "byte-wise UTF-8 ordering holds for messages, drafts, jobs, and audit",
+            |s| Box::pin(byte_wise_utf8_ordering_messages_jobs_audit(s)),
+        ),
+        (
+            "multi-page audit sweep and cleanup preserve byte-wise UTF-8 ordering",
+            |s| Box::pin(multi_page_audit_byte_wise_ordering(s)),
+        ),
+    ]
+}
+
+async fn untracked_changes_are_canonical<S: Store>(store: &S) -> Result<(), String> {
+    use mailtide::revision::ChangePage;
+    let unknown = AccountId("untracked@example.com".into());
+    for since in [
+        FeedCursor::from(StateSeq(0)),
+        FeedCursor {
+            seq: StateSeq(0),
+            entry: Some(0),
+        },
+        FeedCursor::from(StateSeq(5)),
+        FeedCursor {
+            seq: StateSeq(5),
+            entry: Some(3),
+        },
+    ] {
+        let actual = store
+            .changes(&unknown, since, 10)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let expected = ChangeFeed::Page(ChangePage {
+            generation: 0,
+            head: StateSeq(0),
+            changes: Vec::new(),
+            next: since,
+            has_more: false,
+        });
+        expect(
+            actual == expected,
+            &format!("since {since:?}: expected {expected:?}, got {actual:?}"),
+        )?;
+    }
+    Ok(())
+}
+
+async fn write_sub<S: Store>(
+    store: &S,
+    account: &AccountId,
+    generation: u64,
+    write: &mailtide::submission::SubmissionWrite,
+    now: Timestamp,
+) -> Result<mailtide::submission::SubmissionWritten, String> {
+    store
+        .write_submission(account, generation, write, now)
+        .await
+        .map_err(|e| format!("{e:?}"))
+}
+
+async fn claim_send_submissions<S: Store>(
+    store: &S,
+    snapshot: &StoreSnapshot,
+    attempt: AttemptId,
+    now: Timestamp,
+) -> Result<mailtide::jobs::ClaimedJob, String> {
+    let claimed = store
+        .claim_jobs(
+            &snapshot.account,
+            (snapshot.epoch, snapshot.account_generation),
+            1,
+            now,
+            attempt,
+            Priority::Foreground,
+        )
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let mailtide::jobs::ClaimOutcome::Claimed { mut jobs, .. } = claimed else {
+        return Err(format!("expected claimed SendSubmissions, got {claimed:?}"));
+    };
+    if jobs.len() == 1 && jobs[0].kind() == JobKind::SendSubmissions {
+        Ok(jobs.remove(0))
+    } else {
+        Err(format!("expected SendSubmissions, got {jobs:?}"))
+    }
+}
+
+async fn confirm_and_finish_send_submissions_requeues_queued<S: Store>(
+    store: &S,
+) -> Result<(), String> {
+    let snapshot = claim(store).await?;
+    // Case 1: s1.blob = None -> confirming clears s1.due_at to None.
+    check_confirm_and_finish_requeues(store, &snapshot, false, 1).await?;
+    // Case 2: s1.blob = Some(...) -> confirming pushes s1.due_at to now + 168h (past s2).
+    check_confirm_and_finish_requeues(store, &snapshot, true, 2).await
+}
+
+async fn check_confirm_and_finish_requeues<S: Store>(
+    store: &S,
+    snapshot: &StoreSnapshot,
+    keep_blob: bool,
+    round: u64,
+) -> Result<(), String> {
+    use mailtide::submission::{
+        SubmissionKey, SubmissionState, SubmissionWrite, SubmissionWritten,
+    };
+    let (account, generation) = (snapshot.account.clone(), snapshot.account_generation);
+    let base = i64::try_from(round).unwrap_or(1) * 1_000;
+    let k1 = SubmissionKey(format!("s1-r{round}"));
+    let k2 = SubmissionKey(format!("s2-r{round}"));
+    let tok1 = format!("tok-requeue-{round}-1");
+    let tok2 = format!("tok-requeue-{round}-2");
+
+    let mut s1 = submission_candidate(&k1, &tok1, Timestamp(base + 100));
+    if !keep_blob {
+        s1.blob = None;
+    }
+    let s2 = submission_candidate(&k2, &tok2, Timestamp(base + 200));
+    for row in [s1, s2] {
+        write_sub(
+            store,
+            &account,
+            generation,
+            &SubmissionWrite::Admit(Box::new(row)),
+            Timestamp(base + 100),
+        )
+        .await?;
+    }
+
+    let attempt1 = AttemptId(round * 10 + 1);
+    let job = claim_send_submissions(store, snapshot, attempt1, Timestamp(base + 100)).await?;
+    write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Take(attempt1),
+        Timestamp(base + 100),
+    )
+    .await?;
+    write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Begin(attempt1, k1.clone()),
+        Timestamp(base + 100),
+    )
+    .await?;
+
+    // Single commit confirms s1 AND finishes the SendSubmissions job.
+    let mut imported = import(&format!("gmail-s1-r{round}"), &["SENT"], round);
+    if let MessageOp::MarkImported {
+        facts: Some(facts), ..
+    } = &mut imported
+    {
+        facts.tracking_id = Some(tok1);
+    }
+    let mut c = commit(snapshot, round);
+    c.claim = Some(job.claim());
+    c.jobs = vec![JobOp::Finish {
+        claim: job.claim(),
+        outcome: JobOutcome::Done,
+    }];
+    c.messages = vec![imported];
+    apply(store, &c).await?;
+
+    let row1 = store
+        .submission(&account, &k1)
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("s1 missing")?;
+    let due_ok = if keep_blob {
+        row1.due_at.is_some_and(|at| at.0 > base + 200)
+    } else {
+        row1.due_at.is_none()
+    };
+    expect(
+        row1.view.state == SubmissionState::Sent && due_ok,
+        &format!("round {round} s1 state/due_at unexpected: {row1:?}"),
+    )?;
+
+    // s2 must still be scheduled at Timestamp(base + 200).
+    let attempt2 = AttemptId(round * 10 + 2);
+    let _ = claim_send_submissions(store, snapshot, attempt2, Timestamp(base + 200)).await?;
+    let taken = write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Take(attempt2),
+        Timestamp(base + 200),
+    )
+    .await?;
+    expect(
+        matches!(taken, SubmissionWritten::Row(ref row) if row.view.key == k2),
+        &format!("round {round} expected Take to return s2, got {taken:?}"),
+    )?;
+    finish_requeued_submission(
+        store,
+        &account,
+        generation,
+        attempt2,
+        k2,
+        Timestamp(base + 200),
+    )
+    .await
+}
+
+async fn finish_requeued_submission<S: Store>(
+    store: &S,
+    account: &AccountId,
+    generation: u64,
+    attempt: AttemptId,
+    key: mailtide::submission::SubmissionKey,
+    now: Timestamp,
+) -> Result<(), String> {
+    use mailtide::submission::{Disposition, SubmissionWrite};
+    write_sub(
+        store,
+        account,
+        generation,
+        &SubmissionWrite::Complete(
+            attempt,
+            key,
+            Disposition::Refused {
+                reason: "done".into(),
+                retry_at: None,
+            },
+        ),
+        now,
+    )
+    .await?;
+    write_sub(
+        store,
+        account,
+        generation,
+        &SubmissionWrite::Release(attempt),
+        now,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn submission_pagination_and_empty_keys<S: Store>(store: &S) -> Result<(), String> {
+    use mailtide::submission::{Disposition, SubmissionKey, SubmissionWrite};
+    let debug = |e| format!("{e:?}");
+    let snapshot = claim(store).await?;
+    let (account, generation) = (snapshot.account.clone(), snapshot.account_generation);
+    let now = Timestamp(100);
+
+    for (key, tok, at) in [
+        ("", "tok-empty", 100),
+        ("a", "tok-a", 110),
+        ("b", "tok-b", 120),
+        ("c", "tok-c", 130),
+    ] {
+        let row = submission_candidate(&SubmissionKey(key.into()), tok, Timestamp(at));
+        write_sub(
+            store,
+            &account,
+            generation,
+            &SubmissionWrite::Admit(Box::new(row)),
+            now,
+        )
+        .await?;
+    }
+
+    // Cancel "c" and refuse "".
+    write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Cancel(SubmissionKey("c".into())),
+        now,
+    )
+    .await?;
+    let attempt = AttemptId(20);
+    let _ = claim_send_submissions(store, &snapshot, attempt, now).await?;
+    write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Take(attempt),
+        now,
+    )
+    .await?;
+    write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Complete(
+            attempt,
+            SubmissionKey(String::new()),
+            Disposition::Refused {
+                reason: "rejected".into(),
+                retry_at: None,
+            },
+        ),
+        now,
+    )
+    .await?;
+
+    let keys = |rows: Vec<mailtide::submission::SubmissionRow>| -> Vec<String> {
+        rows.into_iter().map(|r| r.view.key.0).collect()
+    };
+    let p1 = store
+        .submissions(&account, None, &[], 2)
+        .await
+        .map_err(debug)?;
+    expect(keys(p1) == ["", "a"], "page 1 includes empty-string key")?;
+    let p2 = store
+        .submissions(&account, Some(&SubmissionKey("a".into())), &[], 2)
+        .await
+        .map_err(debug)?;
+    expect(keys(p2) == ["b", "c"], "page 2 returns remaining keys")?;
+    let p3 = store
+        .submissions(&account, Some(&SubmissionKey("c".into())), &[], 2)
+        .await
+        .map_err(debug)?;
+    expect(p3.is_empty(), "page 3 is empty")?;
+    check_submission_state_filters(store, &account).await
+}
+
+async fn check_submission_state_filters<S: Store>(
+    store: &S,
+    account: &AccountId,
+) -> Result<(), String> {
+    use mailtide::submission::{SubmissionKey, SubmissionState};
+    let debug = |e| format!("{e:?}");
+    let keys = |rows: Vec<mailtide::submission::SubmissionRow>| -> Vec<String> {
+        rows.into_iter().map(|r| r.view.key.0).collect()
+    };
+    let after_empty = store
+        .submissions(account, Some(&SubmissionKey(String::new())), &[], 10)
+        .await
+        .map_err(debug)?;
+    expect(
+        keys(after_empty) == ["a", "b", "c"],
+        "after Some(\"\") skips empty key",
+    )?;
+    let pending = store
+        .submissions(account, None, &[SubmissionState::Pending], 10)
+        .await
+        .map_err(debug)?;
+    expect(keys(pending) == ["a", "b"], "pending filter")?;
+    let terminal = store
+        .submissions(
+            account,
+            None,
+            &[SubmissionState::Refused, SubmissionState::Canceled],
+            10,
+        )
+        .await
+        .map_err(debug)?;
+    expect(
+        keys(terminal) == ["", "c"],
+        "multi-state filter includes empty key",
+    )?;
+    // Combined after = Some(...) + non-empty states (exercises SQL $2/$3/$4.. branch).
+    let pending_after_a = store
+        .submissions(
+            account,
+            Some(&SubmissionKey("a".into())),
+            &[SubmissionState::Pending],
+            10,
+        )
+        .await
+        .map_err(debug)?;
+    expect(
+        keys(pending_after_a) == ["b"],
+        "combined after + single state filter",
+    )?;
+    let terminal_after_empty = store
+        .submissions(
+            account,
+            Some(&SubmissionKey(String::new())),
+            &[SubmissionState::Refused, SubmissionState::Canceled],
+            10,
+        )
+        .await
+        .map_err(debug)?;
+    expect(
+        keys(terminal_after_empty) == ["c"],
+        "combined after Some(\"\") + multi-state filter",
+    )
+}
+
+async fn submission_complete_expire_prune_release<S: Store>(store: &S) -> Result<(), String> {
+    use mailtide::submission::{
+        Disposition, SubmissionKey, SubmissionState, SubmissionWrite, SubmissionWritten,
+    };
+    let snapshot = claim(store).await?;
+    let (account, generation) = (snapshot.account.clone(), snapshot.account_generation);
+    let t0 = Timestamp(1_000);
+    let (k1, k2) = (SubmissionKey("k1".into()), SubmissionKey("k2".into()));
+    for (k, tok, at) in [(&k1, "tok-life-1", 1_000), (&k2, "tok-life-2", 2_000)] {
+        let row = submission_candidate(k, tok, Timestamp(at));
+        write_sub(
+            store,
+            &account,
+            generation,
+            &SubmissionWrite::Admit(Box::new(row)),
+            t0,
+        )
+        .await?;
+    }
+
+    let a1 = AttemptId(30);
+    let _ = claim_send_submissions(store, &snapshot, a1, t0).await?;
+    write_sub(store, &account, generation, &SubmissionWrite::Take(a1), t0).await?;
+    write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Begin(a1, k1.clone()),
+        t0,
+    )
+    .await?;
+    let completed = write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Complete(
+            a1,
+            k1.clone(),
+            Disposition::Accepted(MessageId("m-acc".into()), ThreadId("t-acc".into())),
+        ),
+        t0,
+    )
+    .await?;
+    let SubmissionWritten::Row(row) = completed else {
+        return Err(format!("expected Row after Complete, got {completed:?}"));
+    };
+    expect(
+        row.view.state == SubmissionState::Confirming
+            && row.view.message_id == Some(MessageId("m-acc".into())),
+        &format!("expected Confirming: {row:?}"),
+    )?;
+    let deadline = row
+        .view
+        .confirmation_deadline
+        .ok_or("missing confirmation_deadline")?;
+
+    // Release schedules the next due submission (k2 at 2_000).
+    let released = write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Release(a1),
+        t0,
+    )
+    .await?;
+    expect(released == SubmissionWritten::Done, "Release returns Done")?;
+    let _ = claim_send_submissions(store, &snapshot, AttemptId(31), Timestamp(2_000)).await?;
+
+    // Expire transitions k1 Confirming -> Unknown.
+    let expired = write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Expire,
+        deadline,
+    )
+    .await?;
+    expect(expired == SubmissionWritten::Done, "Expire returns Done")?;
+    let row = store
+        .submission(&account, &k1)
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("k1 missing")?;
+    expect(
+        row.view.state == SubmissionState::Unknown,
+        "Expire marks Unknown",
+    )?;
+    let prune_at = row.due_at.ok_or("missing prune due_at")?;
+
+    // Prune drops blob and due_at once retention expires.
+    let pruned = write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Prune(AttemptId(31), k1),
+        prune_at,
+    )
+    .await?;
+    expect(
+        matches!(pruned, SubmissionWritten::Row(ref r) if r.blob.is_none() && r.due_at.is_none()),
+        &format!("Prune must clear blob and due_at: {pruned:?}"),
+    )
+}
+
+async fn reverse_token_conflict_and_draft_end_send_stale<S: Store>(
+    store: &S,
+) -> Result<(), String> {
+    use mailtide::drafts::{DraftRecorded, DraftWrite};
+    use mailtide::ids::DraftId;
+    use mailtide::submission::{SubmissionKey, SubmissionWrite, SubmissionWritten};
+    let snapshot = claim(store).await?;
+    let (account, generation) = (snapshot.account.clone(), snapshot.account_generation);
+
+    // Draft reserves tracking token first -> raw submission gets DuplicateTrackingId.
+    let token = "tracking-reverse-001";
+    let draft_id = DraftId("d-rev".into());
+    record(
+        store,
+        &DraftWrite::Saved {
+            draft: listed("d-rev", "m-rev"),
+            tracking_id: token.into(),
+            created: true,
+        },
+        1,
+    )
+    .await?;
+    let started = record(
+        store,
+        &DraftWrite::BeginSend {
+            draft: draft_id.clone(),
+            retry_at: Timestamp(500),
+        },
+        10,
+    )
+    .await?;
+    expect(
+        matches!(started, DraftRecorded::Started { .. }),
+        "draft send starts",
+    )?;
+    let raw = submission_candidate(&SubmissionKey("raw-rev".into()), token, Timestamp(10));
+    let conflict = write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Admit(Box::new(raw)),
+        Timestamp(10),
+    )
+    .await?;
+    expect(
+        conflict == SubmissionWritten::DuplicateTrackingId,
+        "reverse token conflict",
+    )?;
+    check_draft_end_send(store, &snapshot, &draft_id).await?;
+    check_draft_stale_schedules_refresh(store, &snapshot).await
+}
+
+async fn check_draft_end_send<S: Store>(
+    store: &S,
+    snapshot: &StoreSnapshot,
+    draft_id: &mailtide::ids::DraftId,
+) -> Result<(), String> {
+    use mailtide::drafts::{DraftRecorded, DraftStatus, DraftWrite, SendEnd};
+    let debug = |e| format!("{e:?}");
+    let account = &snapshot.account;
+
+    // EndSend(Unsent) restores Saved; BeginSend + EndSend(Sent) removes draft & enqueues Verify.
+    let unsent = record(
+        store,
+        &DraftWrite::EndSend {
+            draft: draft_id.clone(),
+            started: Timestamp(10),
+            end: SendEnd::Unsent,
+        },
+        11,
+    )
+    .await?;
+    expect(unsent == DraftRecorded::Done, "EndSend(Unsent) done")?;
+    let view = store
+        .draft(account, draft_id)
+        .await
+        .map_err(debug)?
+        .ok_or("d-rev missing")?;
+    expect(view.state == DraftStatus::Saved, "Unsent restores Saved")?;
+
+    record(
+        store,
+        &DraftWrite::BeginSend {
+            draft: draft_id.clone(),
+            retry_at: Timestamp(600),
+        },
+        20,
+    )
+    .await?;
+    record(
+        store,
+        &DraftWrite::EndSend {
+            draft: draft_id.clone(),
+            started: Timestamp(20),
+            end: SendEnd::Sent {
+                message: MessageId("sent-by-draft".into()),
+                thread_id: ThreadId("t-sent".into()),
+            },
+        },
+        21,
+    )
+    .await?;
+    expect(
+        store
+            .draft(account, draft_id)
+            .await
+            .map_err(debug)?
+            .is_none(),
+        "EndSend(Sent) removes draft row",
+    )?;
+    let claimed = store
+        .claim_jobs(
+            account,
+            (snapshot.epoch, snapshot.account_generation),
+            5,
+            Timestamp(21),
+            AttemptId(50),
+            Priority::Live,
+        )
+        .await
+        .map_err(debug)?;
+    expect(
+        matches!(claimed, mailtide::jobs::ClaimOutcome::Claimed { ref jobs, .. }
+            if jobs.iter().any(|j| j.kind() == JobKind::Verify(MessageId("sent-by-draft".into())))),
+        &format!("EndSend(Sent) must enqueue Verify job: {claimed:?}"),
+    )
+}
+
+async fn check_draft_stale_schedules_refresh<S: Store>(
+    store: &S,
+    snapshot: &StoreSnapshot,
+) -> Result<(), String> {
+    use mailtide::drafts::{DraftStatus, DraftWrite};
+    use mailtide::ids::DraftId;
+    let stale_id = DraftId("d-stale".into());
+    record(
+        store,
+        &DraftWrite::Saved {
+            draft: listed("d-stale", "m-stale"),
+            tracking_id: "tracking-stale-001".into(),
+            created: true,
+        },
+        30,
+    )
+    .await?;
+    record(
+        store,
+        &DraftWrite::Stale {
+            draft: stale_id.clone(),
+            refresh_at: Timestamp(300),
+        },
+        31,
+    )
+    .await?;
+    let view = store
+        .draft(&snapshot.account, &stale_id)
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("d-stale missing")?;
+    expect(view.state == DraftStatus::Stale, "Stale marks draft Stale")?;
+    expect(
+        claimed_generation(store, snapshot, 51, 299)
+            .await?
+            .is_none(),
+        "RefreshDrafts not due before refresh_at",
+    )?;
+    expect(
+        claimed_generation(store, snapshot, 52, 300)
+            .await?
+            .is_some(),
+        "RefreshDrafts due at refresh_at",
+    )
+}
+
+async fn empty_string_keys_in_paged_reads<S: Store>(store: &S) -> Result<(), String> {
+    let debug = |e| format!("{e:?}");
+    let snapshot = claim(store).await?;
+    let account = snapshot.account.clone();
+
+    let mut c = commit(&snapshot, 1);
+    c.cursor = Some(CursorMove {
+        expected: None,
+        to: HistoryId(1),
+    });
+    c.sync = Some(mailtide::state::SyncState::Live);
+    c.messages = vec![
+        observe("", &["INBOX"], 1),
+        observe("a", &["INBOX"], 1),
+        observe("b", &["INBOX"], 1),
+    ];
+    apply(store, &c).await?;
+
+    let all_ids = store.message_ids(&account, None, 10).await.map_err(debug)?;
+    expect(
+        all_ids
+            == [
+                MessageId(String::new()),
+                MessageId("a".into()),
+                MessageId("b".into()),
+            ],
+        &format!("message_ids(None) must include empty id: {all_ids:?}"),
+    )?;
+    let after_empty = store
+        .message_ids(&account, Some(&MessageId(String::new())), 10)
+        .await
+        .map_err(debug)?;
+    expect(
+        after_empty == [MessageId("a".into()), MessageId("b".into())],
+        &format!("message_ids(Some(\"\")) skips empty id: {after_empty:?}"),
+    )?;
+
+    let inbox = LabelId("INBOX".into());
+    let labelled = store
+        .message_ids_labelled(&account, &inbox, None, 10)
+        .await
+        .map_err(debug)?;
+    expect(
+        labelled
+            == [
+                MessageId(String::new()),
+                MessageId("a".into()),
+                MessageId("b".into()),
+            ],
+        &format!("message_ids_labelled(None) must include empty id: {labelled:?}"),
+    )?;
+    let labelled_after = store
+        .message_ids_labelled(&account, &inbox, Some(&MessageId(String::new())), 10)
+        .await
+        .map_err(debug)?;
+    expect(
+        labelled_after == [MessageId("a".into()), MessageId("b".into())],
+        &format!("message_ids_labelled(Some(\"\")) skips empty id: {labelled_after:?}"),
+    )?;
+    check_empty_string_drafts_and_audit(store, &snapshot).await
+}
+
+async fn check_empty_string_drafts_and_audit<S: Store>(
+    store: &S,
+    snapshot: &StoreSnapshot,
+) -> Result<(), String> {
+    use mailtide::drafts::DraftWrite;
+    use mailtide::ids::DraftId;
+    let debug = |e| format!("{e:?}");
+    let account = snapshot.account.clone();
+
+    for (id, msg, tok) in [("", "dm0", "tok-d0"), ("d1", "dm1", "tok-d1")] {
+        record(
+            store,
+            &DraftWrite::Saved {
+                draft: listed(id, msg),
+                tracking_id: tok.into(),
+                created: true,
+            },
+            1,
+        )
+        .await?;
+    }
+    let all_drafts: Vec<String> = store
+        .drafts(&account, None, 10)
+        .await
+        .map_err(debug)?
+        .into_iter()
+        .map(|d| d.draft_id.0)
+        .collect();
+    expect(
+        all_drafts == ["", "d1"],
+        &format!("drafts(None) must include empty id: {all_drafts:?}"),
+    )?;
+    let after_empty_draft: Vec<String> = store
+        .drafts(&account, Some(&DraftId(String::new())), 10)
+        .await
+        .map_err(debug)?
+        .into_iter()
+        .map(|d| d.draft_id.0)
+        .collect();
+    expect(
+        after_empty_draft == ["d1"],
+        &format!("drafts(Some(\"\")) skips empty id: {after_empty_draft:?}"),
+    )?;
+
+    // audit::sweep(None) must include MessageId("") when it is unlisted.
+    let interval = std::time::Duration::from_hours(24);
+    store
+        .advance_audit(&AuditRequest {
+            account: account.clone(),
+            epoch: snapshot.epoch,
+            account_generation: snapshot.account_generation,
+            expected: None,
+            step: AuditStep::Page {
+                ids: vec![MessageId("a".into()), MessageId("b".into())],
+                next: None,
+            },
+            now: Timestamp(10),
+            interval,
+        })
+        .await
+        .map_err(debug)?;
+    let sweep_out = store
+        .advance_audit(&AuditRequest {
+            account,
+            epoch: snapshot.epoch,
+            account_generation: snapshot.account_generation,
+            expected: Some(AuditProgress::Sweep(None)),
+            step: AuditStep::Continue,
+            now: Timestamp(11),
+            interval,
+        })
+        .await
+        .map_err(debug)?;
+    expect(
+        matches!(
+            sweep_out,
+            AuditOutcome::Applied {
+                report: AuditReport {
+                    found_unlisted: 1,
+                    ..
+                },
+                ..
+            }
+        ),
+        &format!("audit sweep(None) must catch unlisted empty-string message id: {sweep_out:?}"),
+    )
+}
+
+async fn byte_wise_utf8_ordering_keys<S: Store>(store: &S) -> Result<(), String> {
+    use mailtide::submission::{SubmissionKey, SubmissionWrite, SubmissionWritten};
+    let debug = |e| format!("{e:?}");
+
+    // Accounts: '-' (0x2D) < 'a' (0x61), whereas en_US.UTF8 sorts "aa" before "a-b".
+    let plain_acc = AccountId("aa@example.com".into());
+    let dashed_acc = AccountId("a-b@example.com".into());
+    store.track(&plain_acc, 1).await.map_err(debug)?;
+    store.track(&dashed_acc, 2).await.map_err(debug)?;
+    let accounts = store.accounts().await.map_err(debug)?;
+    expect(
+        accounts == [dashed_acc.clone(), plain_acc.clone()],
+        &format!("accounts byte order: {accounts:?}"),
+    )?;
+
+    // Consumers: 'S' (0x53) < 'i' (0x69), whereas en_US.UTF8 sorts "indexer" before "Search.v2".
+    let pos = FeedPosition {
+        generation: 1,
+        at: StateSeq(0).into(),
+    };
+    let c_idx = ConsumerName::parse("indexer").map_err(|e| format!("{e:?}"))?;
+    let c_search = ConsumerName::parse("Search.v2").map_err(|e| format!("{e:?}"))?;
+    store
+        .ack(&plain_acc, &c_idx, pos, Timestamp(1))
+        .await
+        .map_err(debug)?;
+    store
+        .ack(&plain_acc, &c_search, pos, Timestamp(2))
+        .await
+        .map_err(debug)?;
+    let names: Vec<String> = store
+        .consumers(&plain_acc)
+        .await
+        .map_err(debug)?
+        .cursors
+        .into_iter()
+        .map(|c| c.name.as_str().to_owned())
+        .collect();
+    expect(
+        names == ["Search.v2", "indexer"],
+        &format!("consumers byte order: {names:?}"),
+    )?;
+
+    // Submissions: ["Sub2", "sub-b", "sub1", "suba"] in C byte order vs
+    // ["sub1", "Sub2", "suba", "sub-b"] in en_US.UTF-8; Take tie-breaks by key.
+    let snap = store
+        .claim(&plain_acc, ENGINE_VERSION)
+        .await
+        .map_err(debug)?;
+    let due = Timestamp(50);
+    for (key, tok) in [
+        ("suba", "tok-ord-4"),
+        ("sub1", "tok-ord-3"),
+        ("sub-b", "tok-ord-2"),
+        ("Sub2", "tok-ord-1"),
+    ] {
+        let row = submission_candidate(&SubmissionKey(key.into()), tok, due);
+        write_sub(
+            store,
+            &plain_acc,
+            1,
+            &SubmissionWrite::Admit(Box::new(row)),
+            due,
+        )
+        .await?;
+    }
+    let sub_keys = |rows: Vec<mailtide::submission::SubmissionRow>| -> Vec<String> {
+        rows.into_iter().map(|r| r.view.key.0).collect()
+    };
+    let all_subs = store
+        .submissions(&plain_acc, None, &[], 10)
+        .await
+        .map_err(debug)?;
+    expect(
+        sub_keys(all_subs) == ["Sub2", "sub-b", "sub1", "suba"],
+        "submissions byte order",
+    )?;
+    let after_sub_b = store
+        .submissions(&plain_acc, Some(&SubmissionKey("sub-b".into())), &[], 10)
+        .await
+        .map_err(debug)?;
+    expect(
+        sub_keys(after_sub_b) == ["sub1", "suba"],
+        "submissions keyset after sub-b",
+    )?;
+    let attempt = AttemptId(60);
+    let _ = claim_send_submissions(store, &snap, attempt, due).await?;
+    let taken = write_sub(store, &plain_acc, 1, &SubmissionWrite::Take(attempt), due).await?;
+    expect(
+        matches!(taken, SubmissionWritten::Row(ref row) if row.view.key.0 == "Sub2"),
+        &format!("Take tie-break must pick Sub2 first: {taken:?}"),
+    )
+}
+
+async fn byte_wise_utf8_ordering_messages_jobs_audit<S: Store>(store: &S) -> Result<(), String> {
+    let debug = |e| format!("{e:?}");
+    let snapshot = claim(store).await?;
+    let account = snapshot.account.clone();
+
+    // ["M2", "m-b", "m1", "ma"] in C byte order vs ["m1", "M2", "ma", "m-b"] in en_US.UTF-8.
+    let mut c = commit(&snapshot, 1);
+    c.cursor = Some(CursorMove {
+        expected: None,
+        to: HistoryId(1),
+    });
+    c.sync = Some(mailtide::state::SyncState::Live);
+    c.messages = vec![
+        observe("ma", &["INBOX"], 1),
+        observe("m1", &["INBOX"], 1),
+        observe("m-b", &["INBOX"], 1),
+        observe("M2", &["INBOX"], 1),
+    ];
+    let applied = apply(store, &c).await?;
+    expect(
+        matches!(applied, CommitOutcome::Applied { .. }),
+        &format!("setup commit failed: {applied:?}"),
+    )?;
+
+    let expected_ids = [
+        MessageId("M2".into()),
+        MessageId("m-b".into()),
+        MessageId("m1".into()),
+        MessageId("ma".into()),
+    ];
+    let ids = store.message_ids(&account, None, 10).await.map_err(debug)?;
+    expect(
+        ids == expected_ids,
+        &format!("message_ids byte order: {ids:?}"),
+    )?;
+    let after_mb = store
+        .message_ids(&account, Some(&MessageId("m-b".into())), 10)
+        .await
+        .map_err(debug)?;
+    expect(
+        after_mb == expected_ids[2..],
+        &format!("message_ids keyset after m-b: {after_mb:?}"),
+    )?;
+
+    let inbox = LabelId("INBOX".into());
+    expect(
+        store
+            .message_ids_labelled(&account, &inbox, None, 10)
+            .await
+            .map_err(debug)?
+            == expected_ids,
+        "message_ids_labelled byte order",
+    )?;
+    expect(
+        store
+            .message_ids_labelled(&account, &inbox, Some(&MessageId("m-b".into())), 10)
+            .await
+            .map_err(debug)?
+            == expected_ids[2..],
+        "message_ids_labelled keyset after m-b",
+    )?;
+
+    // claim_jobs tie-breaks equal priority/due_at/kind by byte-wise message id.
+    let claimed = store
+        .claim_jobs(
+            &account,
+            (snapshot.epoch, snapshot.account_generation),
+            4,
+            Timestamp(0),
+            AttemptId(70),
+            Priority::Backfill,
+        )
+        .await
+        .map_err(debug)?;
+    let mailtide::jobs::ClaimOutcome::Claimed { jobs, .. } = claimed else {
+        return Err(format!("expected claimed imports, got {claimed:?}"));
+    };
+    let job_kinds: Vec<JobKind> = jobs.iter().map(mailtide::jobs::ClaimedJob::kind).collect();
+    expect(
+        job_kinds
+            == expected_ids
+                .iter()
+                .cloned()
+                .map(JobKind::Import)
+                .collect::<Vec<_>>(),
+        &format!("claim_jobs byte-wise tie-break: {job_kinds:?}"),
+    )?;
+
+    check_byte_wise_drafts_and_audit(store, &snapshot).await
+}
+
+async fn check_byte_wise_drafts_and_audit<S: Store>(
+    store: &S,
+    snapshot: &StoreSnapshot,
+) -> Result<(), String> {
+    use mailtide::drafts::DraftWrite;
+    use mailtide::ids::DraftId;
+    let debug = |e| format!("{e:?}");
+    let account = snapshot.account.clone();
+
+    // ["Draft2", "draft-b", "draft1", "drafta"] in C vs ["draft1", "Draft2", "drafta", "draft-b"] in en_US.UTF-8.
+    for (id, msg, tok) in [
+        ("drafta", "dm-a", "tok-da"),
+        ("draft1", "dm-1", "tok-d1"),
+        ("draft-b", "dm-b", "tok-db"),
+        ("Draft2", "dm-2", "tok-d2"),
+    ] {
+        record(
+            store,
+            &DraftWrite::Saved {
+                draft: listed(id, msg),
+                tracking_id: tok.into(),
+                created: true,
+            },
+            1,
+        )
+        .await?;
+    }
+    let draft_ids: Vec<String> = store
+        .drafts(&account, None, 10)
+        .await
+        .map_err(debug)?
+        .into_iter()
+        .map(|d| d.draft_id.0)
+        .collect();
+    expect(
+        draft_ids == ["Draft2", "draft-b", "draft1", "drafta"],
+        "drafts byte order",
+    )?;
+    let drafts_after: Vec<String> = store
+        .drafts(&account, Some(&DraftId("draft-b".into())), 10)
+        .await
+        .map_err(debug)?
+        .into_iter()
+        .map(|d| d.draft_id.0)
+        .collect();
+    expect(
+        drafts_after == ["draft1", "drafta"],
+        "drafts keyset after draft-b",
+    )?;
+    check_byte_wise_audit(store, snapshot).await
+}
+
+async fn check_byte_wise_audit<S: Store>(
+    store: &S,
+    snapshot: &StoreSnapshot,
+) -> Result<(), String> {
+    let debug = |e| format!("{e:?}");
+    let account = snapshot.account.clone();
+    let interval = std::time::Duration::from_hours(24);
+    let page_out = store
+        .advance_audit(&AuditRequest {
+            account: account.clone(),
+            epoch: snapshot.epoch,
+            account_generation: snapshot.account_generation,
+            expected: None,
+            step: AuditStep::Page {
+                ids: vec![MessageId("M2".into())],
+                next: None,
+            },
+            now: Timestamp(100),
+            interval,
+        })
+        .await
+        .map_err(debug)?;
+    expect(
+        matches!(page_out, AuditOutcome::Applied { .. }),
+        "audit page",
+    )?;
+    let sweep_out = store
+        .advance_audit(&AuditRequest {
+            account: account.clone(),
+            epoch: snapshot.epoch,
+            account_generation: snapshot.account_generation,
+            expected: Some(AuditProgress::Sweep(None)),
+            step: AuditStep::Continue,
+            now: Timestamp(101),
+            interval,
+        })
+        .await
+        .map_err(debug)?;
+    expect(
+        matches!(
+            sweep_out,
+            AuditOutcome::Applied {
+                report: AuditReport {
+                    found_unlisted: 3,
+                    ..
+                },
+                ..
+            }
+        ),
+        &format!("audit sweep must find m-b, m1, ma unlisted: {sweep_out:?}"),
+    )?;
+    let clean_out = store
+        .advance_audit(&AuditRequest {
+            account,
+            epoch: snapshot.epoch,
+            account_generation: snapshot.account_generation,
+            expected: Some(AuditProgress::Cleanup {
+                after: None,
+                complete: true,
+            }),
+            step: AuditStep::Continue,
+            now: Timestamp(102),
+            interval,
+        })
+        .await
+        .map_err(debug)?;
+    expect(
+        matches!(
+            clean_out,
+            AuditOutcome::Applied {
+                completed_at: Some(Timestamp(102)),
+                ..
+            }
+        ),
+        &format!("audit cleanup must complete: {clean_out:?}"),
+    )
+}
+
+/// Multi-page (`> AUDIT_PAGE_SIZE = 500`) audit sweep and cleanup with
+/// mixed-case and hyphenated IDs that invert across the 500-row page boundary
+/// between `en_US.UTF-8` and `C` byte order.
+async fn multi_page_audit_byte_wise_ordering<S: Store>(store: &S) -> Result<(), String> {
+    let debug = |e| format!("{e:?}");
+    let snapshot = claim(store).await?;
+    let account = snapshot.account.clone();
+
+    // 520 messages: in C byte order -> M000..M299 (300), m-000..m-099 (100),
+    // m000..m119 (120). The 500th row in C order is "m099"; in en_US.UTF-8,
+    // "M...", "m-...", and "m..." interleave completely across the boundary.
+    let mut all_ids = Vec::with_capacity(520);
+    for i in 0..300_u32 {
+        all_ids.push(format!("M{i:03}"));
+    }
+    for i in 0..100_u32 {
+        all_ids.push(format!("m-{i:03}"));
+    }
+    for i in 0..120_u32 {
+        all_ids.push(format!("m{i:03}"));
+    }
+    let mut c = commit(&snapshot, 1);
+    c.cursor = Some(CursorMove {
+        expected: None,
+        to: HistoryId(1),
+    });
+    c.sync = Some(mailtide::state::SyncState::Live);
+    c.messages = all_ids
+        .iter()
+        .map(|id| observe(id, &["INBOX"], 1))
+        .collect();
+    let applied = apply(store, &c).await?;
+    expect(
+        matches!(applied, CommitOutcome::Applied { .. }),
+        &format!("seed 520 messages: {applied:?}"),
+    )?;
+
+    // Omit 5 messages on C page 1 (M290..M294, which fall on page 2 in en_US.UTF-8)
+    // and 3 messages on C page 2 (m105..m107, which fall on page 1 in en_US.UTF-8).
+    let unlisted = [
+        "M290", "M291", "M292", "M293", "M294", "m105", "m106", "m107",
+    ];
+    let listed_ids: Vec<MessageId> = all_ids
+        .iter()
+        .filter(|id| !unlisted.contains(&id.as_str()))
+        .map(|id| MessageId(id.clone()))
+        .collect();
+    let interval = std::time::Duration::from_hours(24);
+    let token = PageToken("p2".into());
+    let (first_half, second_half) = listed_ids.split_at(260);
+    for (expected, ids, next, now) in [
+        (
+            None,
+            first_half.to_vec(),
+            Some(token.clone()),
+            Timestamp(10),
+        ),
+        (
+            Some(AuditProgress::Listing(token.clone())),
+            second_half.to_vec(),
+            None,
+            Timestamp(11),
+        ),
+    ] {
+        let out = store
+            .advance_audit(&AuditRequest {
+                account: account.clone(),
+                epoch: snapshot.epoch,
+                account_generation: snapshot.account_generation,
+                expected,
+                step: AuditStep::Page { ids, next },
+                now,
+                interval,
+            })
+            .await
+            .map_err(debug)?;
+        expect(matches!(out, AuditOutcome::Applied { .. }), "listing page")?;
+    }
+    check_multi_page_sweep_and_cleanup(store, &snapshot, &token).await
+}
+
+async fn check_multi_page_sweep_and_cleanup<S: Store>(
+    store: &S,
+    snapshot: &StoreSnapshot,
+    reused_token: &PageToken,
+) -> Result<(), String> {
+    let debug = |e| format!("{e:?}");
+    let account = snapshot.account.clone();
+    let interval = std::time::Duration::from_hours(24);
+
+    // Sweep page 1 (500 rows in C order: M000..M299, m-000..m-099, m000..m099).
+    let sweep1 = store
+        .advance_audit(&AuditRequest {
+            account: account.clone(),
+            epoch: snapshot.epoch,
+            account_generation: snapshot.account_generation,
+            expected: Some(AuditProgress::Sweep(None)),
+            step: AuditStep::Continue,
+            now: Timestamp(12),
+            interval,
+        })
+        .await
+        .map_err(debug)?;
+    expect(
+        matches!(
+            sweep1,
+            AuditOutcome::Applied {
+                report: AuditReport {
+                    found_unlisted: 5,
+                    ..
+                },
+                ..
+            }
+        ),
+        &format!("sweep page 1 must find 5 unlisted (M290..M294): {sweep1:?}"),
+    )?;
+
+    // Sweep page 2 starts at exact C-order 500th key "m099" and finds m105..m107 (3 unlisted).
+    let sweep2 = store
+        .advance_audit(&AuditRequest {
+            account: account.clone(),
+            epoch: snapshot.epoch,
+            account_generation: snapshot.account_generation,
+            expected: Some(AuditProgress::Sweep(Some(MessageId("m099".into())))),
+            step: AuditStep::Continue,
+            now: Timestamp(13),
+            interval,
+        })
+        .await
+        .map_err(debug)?;
+    expect(
+        matches!(
+            sweep2,
+            AuditOutcome::Applied {
+                report: AuditReport {
+                    found_unlisted: 3,
+                    ..
+                },
+                ..
+            }
+        ),
+        &format!("sweep page 2 after m099 must find 3 unlisted: {sweep2:?}"),
+    )?;
+    check_multi_page_cleanup(store, snapshot, reused_token).await
+}
+
+async fn check_multi_page_cleanup<S: Store>(
+    store: &S,
+    snapshot: &StoreSnapshot,
+    reused_token: &PageToken,
+) -> Result<(), String> {
+    let debug = |e| format!("{e:?}");
+    let account = snapshot.account.clone();
+    let interval = std::time::Duration::from_hours(24);
+
+    // Cleanup page 1 deletes 500 of 513 mailtide_audit_seen rows in C order:
+    // 295 "m:M..." + 100 "m:m-..." + 105 "m:m000..m:m104" -> cursor "m:m104".
+    let clean1 = store
+        .advance_audit(&AuditRequest {
+            account: account.clone(),
+            epoch: snapshot.epoch,
+            account_generation: snapshot.account_generation,
+            expected: Some(AuditProgress::Cleanup {
+                after: None,
+                complete: true,
+            }),
+            step: AuditStep::Continue,
+            now: Timestamp(14),
+            interval,
+        })
+        .await
+        .map_err(debug)?;
+    expect(
+        matches!(
+            clean1,
+            AuditOutcome::Applied {
+                completed_at: None,
+                ..
+            }
+        ),
+        &format!("cleanup page 1 should continue: {clean1:?}"),
+    )?;
+
+    // Cleanup page 2 deletes remaining 13 rows ("m:m108".."m:m119" + "t:p2").
+    let clean2 = store
+        .advance_audit(&AuditRequest {
+            account: account.clone(),
+            epoch: snapshot.epoch,
+            account_generation: snapshot.account_generation,
+            expected: Some(AuditProgress::Cleanup {
+                after: Some("m:m104".into()),
+                complete: true,
+            }),
+            step: AuditStep::Continue,
+            now: Timestamp(15),
+            interval,
+        })
+        .await
+        .map_err(debug)?;
+    expect(
+        matches!(
+            clean2,
+            AuditOutcome::Applied {
+                completed_at: Some(Timestamp(15)),
+                ..
+            }
+        ),
+        &format!("cleanup page 2 after m:m104 must complete: {clean2:?}"),
+    )?;
+
+    // A fresh audit reusing token "p2" succeeds (proving "t:p2" was cleaned up).
+    let fresh = store
+        .advance_audit(&AuditRequest {
+            account,
+            epoch: snapshot.epoch,
+            account_generation: snapshot.account_generation,
+            expected: None,
+            step: AuditStep::Page {
+                ids: vec![MessageId("M000".into())],
+                next: Some(reused_token.clone()),
+            },
+            now: Timestamp(16),
+            interval,
+        })
+        .await
+        .map_err(debug)?;
+    expect(
+        matches!(
+            fresh,
+            AuditOutcome::Applied {
+                report: AuditReport {
+                    abandoned: None,
+                    ..
+                },
+                ..
+            }
+        ),
+        &format!("reused token after cleanup must not abandon: {fresh:?}"),
+    )
 }

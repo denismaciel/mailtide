@@ -3,6 +3,7 @@
 import asyncio
 import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 
 import mailtide
@@ -17,11 +18,11 @@ ACCOUNT = "alice@example.com"
 def test_host_applied_migrations_are_current(tmp_path: Path) -> None:
     path = tmp_path / "mail.db"
     # What an Alembic revision would do: execute each statement in order.
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         for migration in mailtide.migrations():
             for statement in migration.statements:
                 db.execute(statement)
-    assert mailtide.SCHEMA_VERSION == 16  # thread-scoped draft index on mailtide_drafts
+    assert mailtide.SCHEMA_VERSION == 17  # Postgres COLLATE "C" indexes
     assert [m.version for m in mailtide.migrations()] == list(range(1, mailtide.SCHEMA_VERSION + 1))
     config = Config(Database(f"sqlite:{path}"), Blobs("memory:///"))
     runner = mailtide.BlockingRunner(config, tokens)
@@ -30,6 +31,18 @@ def test_host_applied_migrations_are_current(tmp_path: Path) -> None:
     runner.migrate()  # a no-op now
     runner.track("alice@example.com")
     assert runner.schema().state == "current"
+
+
+def test_postgres_dialect_migrations_include_pg_only_statements() -> None:
+    sqlite_by_v = {m.version: m.statements for m in mailtide.migrations("sqlite")}
+    pg_by_v = {m.version: m.statements for m in mailtide.migrations("postgres")}
+    assert list(pg_by_v) == list(range(1, mailtide.SCHEMA_VERSION + 1))
+    assert any("fillfactor = 70" in s for s in pg_by_v[15])
+    assert not any("fillfactor = 70" in s for s in sqlite_by_v[15])
+    assert any('COLLATE "C"' in s for s in pg_by_v[17])
+    assert not any('COLLATE "C"' in s for s in sqlite_by_v[17])
+    with pytest.raises(ValueError, match="unknown migration dialect"):
+        mailtide.migrations("mysql")  # ty: ignore[invalid-argument-type]
 
 
 def test_an_unmigrated_database_refuses_to_sync() -> None:
@@ -106,7 +119,8 @@ def test_reads_refuse_a_database_a_newer_build_migrated(tmp_path: Path) -> None:
     newer = mailtide.BlockingRunner(config, tokens)
     newer.migrate()
     newer.track(ACCOUNT)
-    with sqlite3.connect(path) as db:
+    del newer
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute(
             "INSERT INTO mailtide_schema (version) VALUES (?)", (mailtide.SCHEMA_VERSION + 1,)
         )

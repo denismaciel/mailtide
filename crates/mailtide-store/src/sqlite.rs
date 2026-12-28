@@ -1052,6 +1052,7 @@ mod tests {
         ];
         // Revert newer migrations before rolling back the audit.
         [
+            "DELETE FROM mailtide_schema WHERE version = 17",
             "DROP INDEX IF EXISTS mailtide_drafts_thread",
             "DELETE FROM mailtide_schema WHERE version = 16",
             "CREATE INDEX IF NOT EXISTS mailtide_messages_checkpoint ON mailtide_messages (account, checkpoint)",
@@ -2299,5 +2300,209 @@ mod tests {
             ),
             (1_401, 101, 0)
         );
+    }
+
+    struct TempSqliteFile {
+        path: std::path::PathBuf,
+    }
+
+    impl TempSqliteFile {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "mailtide-store-{label}-{}-{n}.db",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            Self { path }
+        }
+
+        fn url(&self) -> String {
+            format!("sqlite:{}?mode=rwc", self.path.display())
+        }
+    }
+
+    impl Drop for TempSqliteFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let mut wal = self.path.as_os_str().to_os_string();
+            wal.push("-wal");
+            let _ = std::fs::remove_file(&wal);
+            let mut shm = self.path.as_os_str().to_os_string();
+            shm.push("-shm");
+            let _ = std::fs::remove_file(&shm);
+        }
+    }
+
+    /// Separate file-backed `SqliteStore` connections migrating at once
+    /// enable WAL mode and serialize DDL cleanly with zero `SQLITE_BUSY` errors.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_connection_concurrent_migrate_enables_wal_without_busy() {
+        use crate::sql::{SCHEMA_VERSION, SchemaState};
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let db = TempSqliteFile::new("concurrent-migrate");
+        let url = db.url();
+        let workers = 8;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let url = url.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                let store = SqliteStore::connect(&url).await.expect("connect");
+                barrier.wait().await;
+                store.migrate().await
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("join").expect("migrate without busy");
+        }
+
+        let check = SqliteStore::connect(&url).await.expect("connect check");
+        assert_eq!(
+            check.inner.schema().await.expect("schema"),
+            SchemaState::Current {
+                version: SCHEMA_VERSION
+            }
+        );
+        let mode = check
+            .inner
+            .text_for_tests("PRAGMA journal_mode")
+            .await
+            .expect("journal_mode");
+        assert!(
+            mode.eq_ignore_ascii_case("wal"),
+            "expected WAL journal_mode, got {mode:?}"
+        );
+    }
+
+    /// Separate file-backed `SqliteStore` connections racing on `track_new`
+    /// serialize via `BEGIN IMMEDIATE` + `busy_timeout` with zero `SQLITE_BUSY`
+    /// errors and increment `mailtide_generation` exactly once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_connection_concurrent_track_new_has_no_busy_errors() {
+        use mailtide::status::TrackOutcome;
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let db = TempSqliteFile::new("concurrent-track-new");
+        let url = db.url();
+        let setup = SqliteStore::connect(&url).await.expect("setup connect");
+        setup.migrate().await.expect("migrate");
+
+        let workers = 6;
+        for round in 0..5 {
+            let gen_before: u64 = setup
+                .inner
+                .text_for_tests(
+                    "SELECT CAST(generation AS TEXT) FROM mailtide_generation WHERE singleton = 1",
+                )
+                .await
+                .expect("gen before")
+                .parse()
+                .expect("u64");
+            let account = AccountId(format!("multi-track-{round}@example.com"));
+            let barrier = Arc::new(Barrier::new(workers));
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let url = url.clone();
+                let account = account.clone();
+                let barrier = Arc::clone(&barrier);
+                handles.push(tokio::spawn(async move {
+                    let store = SqliteStore::connect(&url).await.expect("connect");
+                    barrier.wait().await;
+                    store.track_new(&account).await
+                }));
+            }
+            let mut tracked = Vec::new();
+            let mut already = 0usize;
+            for handle in handles {
+                match handle.await.expect("join").expect("track_new without busy") {
+                    TrackOutcome::Tracked { generation } => tracked.push(generation),
+                    TrackOutcome::AlreadyTracked => already += 1,
+                }
+            }
+            assert_eq!(tracked, vec![gen_before + 1], "round {round}");
+            assert_eq!(already, workers - 1, "round {round}");
+            let gen_after: u64 = setup
+                .inner
+                .text_for_tests(
+                    "SELECT CAST(generation AS TEXT) FROM mailtide_generation WHERE singleton = 1",
+                )
+                .await
+                .expect("gen after")
+                .parse()
+                .expect("u64");
+            assert_eq!(gen_after, gen_before + 1, "round {round}");
+        }
+    }
+
+    /// Separate file-backed `SqliteStore` connections racing on
+    /// `record_draft(BeginSend)` serialize via `BEGIN IMMEDIATE` with zero
+    /// `SQLITE_BUSY` errors and exactly one winner per round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_connection_concurrent_begin_send_has_one_winner_and_no_busy() {
+        use mailtide::drafts::{DraftRecorded, DraftWrite, ListedDraft};
+        use mailtide::ids::DraftId;
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let db = TempSqliteFile::new("concurrent-begin-send");
+        let url = db.url();
+        let setup = SqliteStore::connect(&url).await.expect("setup connect");
+        setup.migrate().await.expect("migrate");
+
+        let workers = 6;
+        for round in 0..5 {
+            let account = AccountId(format!("multi-send-{round}@example.com"));
+            setup.track(&account, 1).await.expect("track");
+            let save = DraftWrite::Saved {
+                draft: ListedDraft {
+                    id: DraftId("r1".into()),
+                    message: MessageId(format!("m-{round}")),
+                    thread_id: ThreadId("t1".into()),
+                },
+                tracking_id: format!("tracking-sqlite-race-{round:010}"),
+                created: true,
+            };
+            setup
+                .record_draft(&account, &save, Timestamp(1))
+                .await
+                .expect("save");
+            let barrier = Arc::new(Barrier::new(workers));
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let url = url.clone();
+                let account = account.clone();
+                let barrier = Arc::clone(&barrier);
+                handles.push(tokio::spawn(async move {
+                    let store = SqliteStore::connect(&url).await.expect("connect");
+                    let begin = DraftWrite::BeginSend {
+                        draft: DraftId("r1".into()),
+                        retry_at: Timestamp(60_000),
+                    };
+                    barrier.wait().await;
+                    store.record_draft(&account, &begin, Timestamp(2)).await
+                }));
+            }
+            let mut winners = 0usize;
+            for handle in handles {
+                match handle
+                    .await
+                    .expect("join")
+                    .expect("begin_send without busy")
+                {
+                    DraftRecorded::Started { .. } => winners += 1,
+                    DraftRecorded::InProgress { retry_at } => {
+                        assert_eq!(retry_at, Timestamp(60_000));
+                    }
+                    other => panic!("round {round}: unexpected {other:?}"),
+                }
+            }
+            assert_eq!(winners, 1, "round {round}");
+        }
     }
 }

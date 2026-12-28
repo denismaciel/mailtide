@@ -738,6 +738,23 @@ pub(crate) struct Shared {
     dispatch: tracing::Dispatch,
 }
 
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // Close file-backed SQLite pools synchronously before returning from
+        // Python `del runner` so the background sqlx worker finishes
+        // `sqlite3_close()` (and WAL checkpoint) instead of racing with a
+        // subsequent same-process `sqlite3` connection (two `libsqlite3`
+        // copies sharing a WAL file in one process drop each other's POSIX
+        // `fcntl` SHM locks on close).
+        if self.inner.store().is_sqlite_file()
+            && !crate::logbridge::is_shutting_down()
+            && tokio::runtime::Handle::try_current().is_err()
+        {
+            runtime().block_on(self.inner.store().close());
+        }
+    }
+}
+
 /// Parse and validate the configuration, then build the runner. Nothing
 /// connects unless the database is configured `connect="eager"` (or is
 /// SQLite).

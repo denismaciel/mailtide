@@ -269,11 +269,13 @@ impl SqlStore {
         Self::load_account_jobs(tx, account, &mut mirror).await?;
         Self::load_commit_drafts(tx, account, commit, &ids, &mut mirror).await?;
         load_import_submissions(tx, account, &commit.messages, &mut mirror).await?;
-        Self::load_pending_submission_if_finishing(tx, account, commit, &mut mirror).await?;
+        self.load_pending_submission_if_finishing(tx, account, commit, &mut mirror)
+            .await?;
         Ok(mirror)
     }
 
     async fn load_pending_submission_if_finishing(
+        &self,
         tx: &mut Transaction<'static, Any>,
         account: &AccountId,
         commit: &Commit,
@@ -289,19 +291,30 @@ impl SqlStore {
                     JobOp::Finish { claim, .. } if claim.kind == JobKind::SendSubmissions
                 )
             });
-        if finishes_submissions
-            && let Some(row) = sqlx::query(
+        if finishes_submissions {
+            let limit =
+                i64::try_from(mirror.submissions.len().saturating_add(1)).unwrap_or(i64::MAX);
+            let c = self.c_collate();
+            // Fetch enough earliest due rows to guarantee including at least one
+            // submission not already loaded (which this commit may confirm).
+            let sql = format!(
                 "SELECT data FROM mailtide_submissions
                  WHERE account = $1 AND due_at IS NOT NULL
-                 ORDER BY due_at LIMIT 1",
-            )
-            .bind(account.as_str())
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|e| unavailable(&e))?
-        {
-            let row = submission_from_row(&row)?;
-            mirror.submissions.insert(row.view.key.clone(), row);
+                 ORDER BY due_at, key{c} LIMIT $2"
+            );
+            let rows = sqlx::query(AssertSqlSafe(sql))
+                .bind(account.as_str())
+                .bind(limit)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(|e| unavailable(&e))?;
+            for row in &rows {
+                let row = submission_from_row(row)?;
+                mirror
+                    .submissions
+                    .entry(row.view.key.clone())
+                    .or_insert(row);
+            }
         }
         Ok(())
     }
@@ -623,19 +636,19 @@ pub(super) fn job_from_row(row: &AnyRow) -> Result<Job, StoreError> {
     })
 }
 
-/// An account's consumer cursors, in name order.
+/// An account's consumer cursors, in byte-wise name order.
 pub(super) async fn read_consumers(
     tx: &mut Transaction<'static, Any>,
     account: &AccountId,
 ) -> Result<Vec<ConsumerCursor>, StoreError> {
-    let rows = sqlx::query(
-        "SELECT name, seq, idx, seen_at FROM mailtide_consumers WHERE account = $1 ORDER BY name",
-    )
-    .bind(account.as_str())
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(|e| unavailable(&e))?;
-    rows.iter()
+    let rows =
+        sqlx::query("SELECT name, seq, idx, seen_at FROM mailtide_consumers WHERE account = $1")
+            .bind(account.as_str())
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(|e| unavailable(&e))?;
+    let mut cursors = rows
+        .iter()
         .map(|row| {
             let name: String = row.try_get("name").map_err(|e| corrupt("consumer", e))?;
             let seq: i64 = row.try_get("seq").map_err(|e| corrupt("consumer seq", e))?;
@@ -655,7 +668,9 @@ pub(super) async fn read_consumers(
                 seen_at: Timestamp(seen_at),
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    cursors.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(cursors)
 }
 
 /// An account's label definitions, in id order.

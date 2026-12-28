@@ -33,21 +33,26 @@ impl SqlStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| unavailable(&e))?;
-        let (floor, generation, head) = match row {
-            Some(row) => {
-                let get = |name: &str| {
-                    row.try_get::<i64, _>(name)
-                        .map_err(|e| corrupt(name, e))
-                        .and_then(|v| uint(name, v))
-                };
-                (
-                    StateSeq(get("log_floor")?),
-                    get("generation")?,
-                    StateSeq(get("seq")?),
-                )
-            }
-            None => (StateSeq(0), 0, StateSeq(0)),
+        let Some(row) = row else {
+            tx.rollback().await.map_err(|e| unavailable(&e))?;
+            return Ok(ChangeFeed::Page(ChangePage {
+                generation: 0,
+                head: StateSeq(0),
+                changes: Vec::new(),
+                next: since,
+                has_more: false,
+            }));
         };
+        let get = |name: &str| {
+            row.try_get::<i64, _>(name)
+                .map_err(|e| corrupt(name, e))
+                .and_then(|v| uint(name, v))
+        };
+        let (floor, generation, head) = (
+            StateSeq(get("log_floor")?),
+            get("generation")?,
+            StateSeq(get("seq")?),
+        );
         if since.is_compacted(floor) {
             tx.rollback().await.map_err(|e| unavailable(&e))?;
             return Ok(ChangeFeed::TooOld {

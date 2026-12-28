@@ -50,7 +50,7 @@ impl SqlStore {
             0
         };
         let (progress, completed_at, report) =
-            apply_step(&mut tx, request, &mut schedule, rows).await?;
+            apply_step(&mut tx, request, &mut schedule, rows, self.c_collate()).await?;
         if completed_at.is_some() {
             schedule = audit::AuditSchedule::default();
         }
@@ -83,6 +83,7 @@ async fn apply_step(
     request: &AuditRequest,
     schedule: &mut audit::AuditSchedule,
     rows: u64,
+    c: &'static str,
 ) -> Result<(Option<AuditProgress>, Option<Timestamp>, AuditReport), StoreError> {
     let account = request.account.as_str();
     let mut report = AuditReport::default();
@@ -103,7 +104,7 @@ async fn apply_step(
             Some(audit::after_listing(next.clone()))
         }
         (AuditStep::Continue, Some(AuditProgress::Sweep(after))) => {
-            let (ids, unlisted) = sweep(tx, account, after.as_ref()).await?;
+            let (ids, unlisted) = sweep(tx, account, after.as_ref(), c).await?;
             queue_checks(tx, account, &unlisted, request.now).await?;
             report.found_unlisted = u32::try_from(unlisted.len()).unwrap_or(u32::MAX);
             report.abandoned = schedule
@@ -112,7 +113,7 @@ async fn apply_step(
             Some(audit::after_sweep(&ids))
         }
         (AuditStep::Continue, Some(AuditProgress::Cleanup { after, complete })) => {
-            let ids = clear_seen(tx, account, after.as_deref()).await?;
+            let ids = clear_seen(tx, account, after.as_deref(), c).await?;
             let (next, finished) = audit::after_cleanup(&ids, *complete, request.now);
             completed_at = finished;
             if next.is_none() && !complete {
@@ -205,10 +206,6 @@ async fn found_missing(
     ))
 }
 
-fn after_key(after: Option<&MessageId>) -> &str {
-    after.map_or("", |id| id.0.as_str())
-}
-
 fn id_from_row(row: &AnyRow) -> Result<MessageId, StoreError> {
     row.try_get("id")
         .map(MessageId)
@@ -219,15 +216,36 @@ async fn sweep(
     tx: &mut Transaction<'static, Any>,
     account: &str,
     after: Option<&MessageId>,
+    c: &'static str,
 ) -> Result<(Vec<MessageId>, Vec<MessageId>), StoreError> {
-    let rows = sqlx::query(
-        "SELECT page.id, s.id AS seen
-         FROM (SELECT id FROM mailtide_messages WHERE account = $1 AND id > $2 ORDER BY id LIMIT $3) page
-         LEFT JOIN mailtide_audit_seen s ON s.account = $1 AND s.id = ('m:' || page.id)
-         ORDER BY page.id",
-    )
-    .bind(account).bind(after_key(after)).bind(i64::try_from(AUDIT_PAGE_SIZE).unwrap_or(i64::MAX))
-    .fetch_all(&mut **tx).await.map_err(|e| unavailable(&e))?;
+    let limit = i64::try_from(AUDIT_PAGE_SIZE).unwrap_or(i64::MAX);
+    let rows = if let Some(after) = after {
+        let sql = format!(
+            "SELECT page.id, s.id AS seen
+             FROM (SELECT id FROM mailtide_messages WHERE account = $1 AND id{c} > $2 ORDER BY id{c} LIMIT $3) page
+             LEFT JOIN mailtide_audit_seen s ON s.account = $1 AND s.id = ('m:' || page.id)
+             ORDER BY page.id{c}"
+        );
+        sqlx::query(AssertSqlSafe(sql))
+            .bind(account)
+            .bind(after.0.as_str())
+            .bind(limit)
+            .fetch_all(&mut **tx)
+            .await
+    } else {
+        let sql = format!(
+            "SELECT page.id, s.id AS seen
+             FROM (SELECT id FROM mailtide_messages WHERE account = $1 ORDER BY id{c} LIMIT $2) page
+             LEFT JOIN mailtide_audit_seen s ON s.account = $1 AND s.id = ('m:' || page.id)
+             ORDER BY page.id{c}"
+        );
+        sqlx::query(AssertSqlSafe(sql))
+            .bind(account)
+            .bind(limit)
+            .fetch_all(&mut **tx)
+            .await
+    }
+    .map_err(|e| unavailable(&e))?;
     let mut ids = Vec::with_capacity(rows.len());
     let mut unlisted = Vec::new();
     for row in &rows {
@@ -245,29 +263,55 @@ async fn clear_seen(
     tx: &mut Transaction<'static, Any>,
     account: &str,
     after: Option<&str>,
+    c: &'static str,
 ) -> Result<Vec<String>, StoreError> {
-    let after = after.unwrap_or_default();
-    let rows = sqlx::query(
-        "SELECT id FROM mailtide_audit_seen WHERE account = $1 AND id > $2 ORDER BY id LIMIT $3",
-    )
-    .bind(account)
-    .bind(after)
-    .bind(i64::try_from(AUDIT_PAGE_SIZE).unwrap_or(i64::MAX))
-    .fetch_all(&mut **tx)
-    .await
+    let limit = i64::try_from(AUDIT_PAGE_SIZE).unwrap_or(i64::MAX);
+    let rows = if let Some(after) = after {
+        let sql = format!(
+            "SELECT id FROM mailtide_audit_seen WHERE account = $1 AND id{c} > $2 ORDER BY id{c} LIMIT $3"
+        );
+        sqlx::query(AssertSqlSafe(sql))
+            .bind(account)
+            .bind(after)
+            .bind(limit)
+            .fetch_all(&mut **tx)
+            .await
+    } else {
+        let sql = format!(
+            "SELECT id FROM mailtide_audit_seen WHERE account = $1 ORDER BY id{c} LIMIT $2"
+        );
+        sqlx::query(AssertSqlSafe(sql))
+            .bind(account)
+            .bind(limit)
+            .fetch_all(&mut **tx)
+            .await
+    }
     .map_err(|e| unavailable(&e))?;
     let ids: Vec<_> = rows
         .iter()
         .map(|row| row.try_get::<String, _>("id").map_err(|e| corrupt("id", e)))
         .collect::<Result<_, _>>()?;
     if let Some(last) = ids.last() {
-        sqlx::query("DELETE FROM mailtide_audit_seen WHERE account = $1 AND id > $2 AND id <= $3")
-            .bind(account)
-            .bind(after)
-            .bind(last.as_str())
-            .execute(&mut **tx)
-            .await
-            .map_err(|e| unavailable(&e))?;
+        if let Some(after) = after {
+            let sql = format!(
+                "DELETE FROM mailtide_audit_seen WHERE account = $1 AND id{c} > $2 AND id{c} <= $3"
+            );
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(account)
+                .bind(after)
+                .bind(last.as_str())
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| unavailable(&e))?;
+        } else {
+            let sql = format!("DELETE FROM mailtide_audit_seen WHERE account = $1 AND id{c} <= $2");
+            sqlx::query(AssertSqlSafe(sql))
+                .bind(account)
+                .bind(last.as_str())
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| unavailable(&e))?;
+        }
     }
     Ok(ids)
 }

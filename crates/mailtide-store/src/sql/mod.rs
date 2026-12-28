@@ -1,9 +1,11 @@
 //! Shared SQL backend for Postgres and `SQLite`.
 //!
 //! Both backends run the same SQL through `sqlx::Any`. Differences are kept
-//! to one method ([`SqlStore::lock_suffix`]) and the connection pool setup:
+//! to small dialect helpers ([`SqlStore::lock_suffix`], [`SqlStore::c_collate`],
+//! `BEGIN IMMEDIATE` + WAL mode on `SQLite`) and the connection pool setup:
 //! Postgres uses `FOR UPDATE` on the account row and a connection pool;
-//! `SQLite` uses a single connection, which serializes transactions.
+//! `SQLite` uses a single connection per store and serializes writers with
+//! `BEGIN IMMEDIATE`.
 //!
 //! Every commit loads only the rows it can touch into a partial
 //! [`AccountMirror`], runs [`AccountMirror::apply`] so the rules live in one
@@ -54,7 +56,7 @@ use crate::config::{Connect, DatabaseUrl, PoolConfig};
 
 #[cfg(test)]
 pub(crate) use drafts::drafts_for_threads_sql;
-pub use migrations::{Dialect, Migration, SCHEMA_VERSION, SchemaState, migrations};
+pub use migrations::{Dialect, Migration, SCHEMA_VERSION, SchemaState, migrations, migrations_for};
 #[cfg(test)]
 pub(crate) use queries::{THREAD_MEMBERS, thread_rows};
 
@@ -63,6 +65,9 @@ pub(crate) use queries::{THREAD_MEMBERS, thread_rows};
 pub struct SqlStore {
     pool: AnyPool,
     dialect: Dialect,
+    /// Whether this store points at a file-backed `SQLite` database (eligible
+    /// for WAL mode during `migrate()`).
+    sqlite_file: bool,
     /// Set once the schema was seen current; shared by clones.
     schema_current: Arc<AtomicBool>,
 }
@@ -184,16 +189,38 @@ impl SqlStore {
                 pool.connect(),
             ),
         };
+        let sqlite_file = matches!(url, DatabaseUrl::SqliteFile(_));
         let pool = match connect {
             Connect::Lazy => options.connect_lazy(url.as_str()),
             Connect::Eager => options.connect(url.as_str()).await,
         }
         .map_err(|e| unavailable(&e))?;
+        if dialect == Dialect::Sqlite {
+            // Set busy_timeout explicitly on the single eager SQLite connection
+            // rather than relying on sqlx's internal default.
+            sqlx::query("PRAGMA busy_timeout = 5000")
+                .execute(&pool)
+                .await
+                .map_err(|e| unavailable(&e))?;
+        }
         Ok(Self {
             pool,
             dialect,
+            sqlite_file,
             schema_current: Arc::default(),
         })
+    }
+
+    /// Whether this store connects to a file-backed `SQLite` database.
+    #[must_use]
+    pub fn is_sqlite_file(&self) -> bool {
+        self.sqlite_file
+    }
+
+    /// Close all pooled database connections cleanly (including checkpointing
+    /// and closing file-backed `SQLite` WAL handles).
+    pub async fn close(&self) {
+        self.pool.close().await;
     }
 
     /// Whether the database answers within the pool's acquire timeout.
@@ -235,6 +262,20 @@ impl SqlStore {
             .collect()
     }
 
+    /// Postgres `EXPLAIN (FORMAT TEXT)` output for `statement` (tests only).
+    #[cfg(test)]
+    pub(crate) async fn pg_explain_for_tests(&self, statement: &str) -> Result<String, StoreError> {
+        let rows = sqlx::query(AssertSqlSafe(format!("EXPLAIN (FORMAT TEXT) {statement}")))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| unavailable(&e))?;
+        let lines = rows
+            .iter()
+            .map(|row| row.try_get::<String, _>(0).map_err(|e| corrupt("plan", e)))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(lines.join("\n"))
+    }
+
     /// Run one statement (tests only).
     #[cfg(test)]
     pub(crate) async fn execute_for_tests(&self, statement: &str) -> Result<(), StoreError> {
@@ -251,12 +292,14 @@ impl SqlStore {
         &self,
         account: &AccountId,
     ) -> Result<Vec<(String, Option<String>)>, StoreError> {
-        let rows =
-            sqlx::query("SELECT id, content FROM mailtide_messages WHERE account = $1 ORDER BY id")
-                .bind(account.as_str())
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| unavailable(&e))?;
+        let c = self.c_collate();
+        let sql =
+            format!("SELECT id, content FROM mailtide_messages WHERE account = $1 ORDER BY id{c}");
+        let rows = sqlx::query(AssertSqlSafe(sql))
+            .bind(account.as_str())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| unavailable(&e))?;
         rows.iter()
             .map(|row| {
                 Ok((
@@ -301,14 +344,32 @@ impl SqlStore {
         }
     }
 
+    /// Byte-wise UTF-8 collation clause for keyset and tie-breaking text
+    /// ordering on Postgres (where the database locale may be e.g.
+    /// `en_US.UTF8`). `SQLite` already uses binary (`BINARY`) collation and
+    /// rejects `COLLATE "C"`.
+    pub(super) fn c_collate(&self) -> &'static str {
+        match self.dialect {
+            Dialect::Postgres => r#" COLLATE "C""#,
+            Dialect::Sqlite => "",
+        }
+    }
+
     async fn begin(&self) -> Result<Transaction<'static, Any>, StoreError> {
-        self.pool.begin().await.map_err(|e| unavailable(&e))
+        match self.dialect {
+            Dialect::Postgres => self.pool.begin().await.map_err(|e| unavailable(&e)),
+            Dialect::Sqlite => self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|e| unavailable(&e)),
+        }
     }
 
     /// Begin a read-only transaction with snapshot isolation (`REPEATABLE READ
-    /// READ ONLY` on Postgres; standard read transaction on `SQLite`).
+    /// READ ONLY` on Postgres; deferred read transaction on `SQLite`).
     async fn begin_read_snapshot(&self) -> Result<Transaction<'static, Any>, StoreError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.pool.begin().await.map_err(|e| unavailable(&e))?;
         if self.dialect == Dialect::Postgres {
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 .execute(&mut *tx)

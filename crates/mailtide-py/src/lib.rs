@@ -73,17 +73,29 @@ mod _core {
     /// mailtide's schema migrations as SQL, in order, for hosts that run
     /// migrations with their own tool (e.g. Alembic): execute each
     /// migration's statements in order, skipping versions already in
-    /// `mailtide_schema`. Each records itself there. Postgres and SQLite
-    /// share it. `Runner.migrate()` does the same natively.
+    /// `mailtide_schema`. Each records itself there. Pass `dialect="postgres"`
+    /// to include Postgres-only storage parameters and `COLLATE "C"` indexes;
+    /// omitting `dialect` (or `"sqlite"`) returns portable SQLite-compatible
+    /// statements. `Runner.migrate()` does the same natively.
     #[pyfunction]
-    fn migrations() -> Vec<Migration> {
-        mailtide_store::sql::migrations()
+    #[pyo3(signature = (dialect=None))]
+    fn migrations(dialect: Option<&str>) -> PyResult<Vec<Migration>> {
+        let dialect = match dialect {
+            None | Some("sqlite") => mailtide_store::sql::Dialect::Sqlite,
+            Some("postgres") => mailtide_store::sql::Dialect::Postgres,
+            Some(other) => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown migration dialect {other:?} (expected 'sqlite' or 'postgres')"
+                )));
+            }
+        };
+        Ok(mailtide_store::sql::migrations_for(dialect)
             .into_iter()
             .map(|m| Migration {
                 version: m.version,
                 statements: m.statements,
             })
-            .collect()
+            .collect())
     }
 
     /// Verify a Gmail push request (Pub/Sub OIDC token) and parse it.

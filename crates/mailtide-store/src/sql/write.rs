@@ -445,10 +445,11 @@ impl SqlStore {
             Dialect::Postgres => " FOR UPDATE SKIP LOCKED",
             Dialect::Sqlite => "",
         };
+        let c = self.c_collate();
         let sql = format!(
             "SELECT kind, message, priority, failed_attempts, state, due_at, attempt, failure FROM mailtide_jobs
              WHERE account = $1 AND state IN ('ready', 'deferred') AND due_at <= $2 AND priority >= $4
-             ORDER BY priority DESC, due_at ASC, kind ASC, message ASC LIMIT $3{skip_locked}"
+             ORDER BY priority DESC, due_at ASC, kind ASC, message{c} ASC LIMIT $3{skip_locked}"
         );
         // Only a constant lock clause is appended.
         let rows = sqlx::query(AssertSqlSafe(sql))
