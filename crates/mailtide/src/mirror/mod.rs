@@ -40,8 +40,8 @@ use crate::state::{StoreSnapshot, SyncState};
 
 pub use decisions::{
     Decision, FactsUpdate, MessageEffect, admit, check_guards, enqueue, finish, finish_reconcile,
-    listed, mark_imported, message_op_id, observe, patch_labels, refresh_applies, row_changes,
-    settles, tombstone,
+    listed, mark_imported, message_op_id, observe, patch_labels, refresh_applies, release_running,
+    row_changes, settles, tombstone,
 };
 use decisions::{claim_holds, without_deleted};
 pub use labels::{complete_listing, is_system_label, removed_labels, same_labels, sort_labels};
@@ -975,6 +975,12 @@ impl AccountMirror {
         };
         for kind in &decision.cancel {
             self.jobs.remove(kind);
+        }
+        for (kind, due_at) in &decision.release {
+            if let Some(job) = self.jobs.get(kind) {
+                let released = release_running(job, *due_at);
+                self.jobs.insert(kind.clone(), released);
+            }
         }
         for job in &decision.enqueue {
             self.enqueue(job);

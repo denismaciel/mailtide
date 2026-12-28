@@ -90,6 +90,8 @@ pub struct Decision {
     pub enqueue: Vec<NewJob>,
     /// Jobs to cancel.
     pub cancel: Vec<JobKind>,
+    /// Running jobs to release back to ready (fencing stale in-flight claims).
+    pub release: Vec<(JobKind, Timestamp)>,
 }
 
 impl Decision {
@@ -98,6 +100,7 @@ impl Decision {
             row: MessageEffect::Skip,
             enqueue: Vec::new(),
             cancel: Vec::new(),
+            release: Vec::new(),
         }
     }
 
@@ -106,11 +109,17 @@ impl Decision {
             row,
             enqueue: Vec::new(),
             cancel: Vec::new(),
+            release: Vec::new(),
         }
     }
 
     fn with_job(mut self, job: NewJob) -> Self {
         self.enqueue.push(job);
+        self
+    }
+
+    fn with_release(mut self, kind: JobKind, due_at: Timestamp) -> Self {
+        self.release.push((kind, due_at));
         self
     }
 }
@@ -331,7 +340,10 @@ pub fn listed(
 /// message, and the changes that happened while history was unavailable are
 /// otherwise lost. So every message older than the baseline gets an exact
 /// verification fetch, and a message the listing created gets provisional
-/// labels with no checkpoint (its import's exact fetch wins). A first
+/// labels with no checkpoint (its import's exact fetch wins). Any in-flight
+/// `Import` or `Verify` claim on a row older than the baseline (including one
+/// without a checkpoint) is released back to ready so a pre-reconciliation
+/// fetch cannot settle stale labels after the cursor advances. A first
 /// bootstrap pays nothing extra: every message is new and imported anyway.
 #[must_use]
 pub fn finish_reconcile(
@@ -356,7 +368,9 @@ pub fn finish_reconcile(
                 })
                 .collect(),
             ..record.clone()
-        })),
+        }))
+        .with_release(JobKind::Import(record.id.clone()), plan.import_due_at)
+        .with_release(JobKind::Verify(record.id.clone()), plan.verify_due_at),
         // History was lost: the labels are unverified until a full
         // observation at or after the last one we had.
         (checkpoint, _) => Decision::row(MessageEffect::Put(MessageRecord {
@@ -368,11 +382,27 @@ pub fn finish_reconcile(
             ),
             ..record.clone()
         }))
+        .with_release(JobKind::Import(record.id.clone()), plan.import_due_at)
+        .with_release(JobKind::Verify(record.id.clone()), plan.verify_due_at)
         .with_job(verify),
     }
 }
 
 // ------------------------------------------------------------ job decisions
+
+/// Release a running job back to ready, clearing its claim so an in-flight
+/// fetch from before reconciliation is rejected with [`Rejection::StaleClaim`].
+/// Non-running jobs are left untouched.
+#[must_use]
+pub fn release_running(job: &Job, due_at: Timestamp) -> Job {
+    match job.state {
+        JobState::Running(_) => Job {
+            state: JobState::Ready { due_at },
+            ..job.clone()
+        },
+        JobState::Ready { .. } | JobState::Deferred { .. } | JobState::Blocked(_) => job.clone(),
+    }
+}
 
 /// Enqueue a job: insert if new, otherwise only raise its priority.
 #[must_use]

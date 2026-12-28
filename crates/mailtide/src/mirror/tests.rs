@@ -1937,3 +1937,289 @@ fn reconcile_commits_abandon_active_audit_progress() {
         })
     );
 }
+
+fn finish_reconcile_commit(mirror: &AccountMirror, baseline: u64, due_at: i64) -> Commit {
+    let mut finish = commit(mirror);
+    finish.job_plan.priority = Priority::Backfill;
+    finish.job_plan.import_due_at = Timestamp(due_at);
+    finish.job_plan.verify_due_at = Timestamp(due_at);
+    finish.messages = vec![MessageOp::FinishReconcile {
+        baseline: HistoryId(baseline),
+    }];
+    finish.cursor = Some(CursorMove {
+        expected: mirror.record.cursor,
+        to: HistoryId(baseline),
+    });
+    finish.sync = Some(SyncState::Live);
+    finish
+}
+
+fn mark_imported_commit(
+    mirror: &AccountMirror,
+    claim: JobClaim,
+    id: &str,
+    labels: &[&str],
+    checkpoint: u64,
+    blob: &str,
+) -> Commit {
+    let mut c = commit(mirror);
+    c.claim = Some(claim.clone());
+    c.messages = vec![MessageOp::MarkImported {
+        observation: observation(id, labels, checkpoint),
+        blob: BlobRef(blob.into()),
+        size: 10,
+        internal_date: Timestamp(0),
+        headers: Box::default(),
+        facts: None,
+    }];
+    c.jobs = vec![JobOp::Finish {
+        claim,
+        outcome: JobOutcome::Done,
+    }];
+    c
+}
+
+#[test]
+fn finish_reconcile_fences_running_verify_for_older_message() {
+    let mut mirror = claimed();
+    let m = MessageId("m".into());
+    let mut seed = commit(&mirror);
+    seed.messages = vec![MessageOp::Observe(observation("m", &["INBOX"], 50))];
+    seed.jobs = vec![JobOp::Enqueue(NewJob {
+        kind: JobKind::Verify(m.clone()),
+        priority: Priority::Live,
+        due_at: Timestamp(0),
+    })];
+    assert!(matches!(mirror.apply(&seed), CommitOutcome::Applied { .. }));
+
+    // Claim Verify(m) under attempt_1 before reconciliation finishes.
+    let epoch = mirror.record.epoch;
+    let verify_claim = mirror
+        .claim_jobs(epoch, 10, Timestamp(0), AttemptId(1))
+        .expect("claim")
+        .into_iter()
+        .find(|j| j.kind() == JobKind::Verify(m.clone()))
+        .expect("verify claimed")
+        .claim();
+    assert_eq!(
+        mirror.jobs[&JobKind::Verify(m.clone())].state,
+        JobState::Running(AttemptId(1))
+    );
+
+    // FinishReconcile advances baseline to 100; Verify(m) must be fenced back to Ready.
+    let before = mirror.clone();
+    let finish = finish_reconcile_commit(&mirror, 100, 10);
+    let outcome = mirror.apply(&finish);
+    assert!(matches!(outcome, CommitOutcome::Applied { .. }));
+    assert!(crate::invariants::check_commit(&before, &mirror, &finish, &outcome).is_empty());
+    assert_eq!(
+        mirror.jobs[&JobKind::Verify(m.clone())].state,
+        JobState::Ready {
+            due_at: Timestamp(10)
+        }
+    );
+    assert_eq!(
+        mirror.jobs[&JobKind::Verify(m.clone())].priority,
+        Priority::Live,
+        "resetting a running job must not lower its priority"
+    );
+    assert_eq!(mirror.messages[&m].unverified, Some(HistoryId(50)));
+
+    // Stale pre-reconciliation Verify(m) commit under attempt_1 must be rejected.
+    let mut stale = commit(&mirror);
+    stale.claim = Some(verify_claim.clone());
+    stale.messages = vec![MessageOp::Observe(observation("m", &["INBOX"], 50))];
+    stale.jobs = vec![JobOp::Finish {
+        claim: verify_claim,
+        outcome: JobOutcome::Done,
+    }];
+    assert_eq!(
+        mirror.apply(&stale),
+        CommitOutcome::Rejected(Rejection::StaleClaim)
+    );
+    assert_eq!(
+        mirror.jobs[&JobKind::Verify(m.clone())].state,
+        JobState::Ready {
+            due_at: Timestamp(10)
+        }
+    );
+    assert_eq!(mirror.messages[&m].unverified, Some(HistoryId(50)));
+
+    // Re-claiming Verify(m) under attempt_2 succeeds and settles fresh labels.
+    let fresh_claim = mirror
+        .claim_jobs(epoch, 10, Timestamp(10), AttemptId(2))
+        .expect("re-claim")
+        .into_iter()
+        .find(|j| j.kind() == JobKind::Verify(m.clone()))
+        .expect("verify re-claimed")
+        .claim();
+    let mut fresh = commit(&mirror);
+    fresh.claim = Some(fresh_claim.clone());
+    fresh.messages = vec![MessageOp::Observe(observation("m", &["TRASH"], 105))];
+    fresh.jobs = vec![JobOp::Finish {
+        claim: fresh_claim,
+        outcome: JobOutcome::Done,
+    }];
+    assert!(matches!(
+        mirror.apply(&fresh),
+        CommitOutcome::Applied { .. }
+    ));
+    assert_eq!(mirror.messages[&m].labels, set(["TRASH"]));
+    assert_eq!(mirror.messages[&m].checkpoint, Some(HistoryId(105)));
+    assert_eq!(mirror.messages[&m].unverified, None);
+    assert!(!mirror.jobs.contains_key(&JobKind::Verify(m)));
+}
+
+#[test]
+fn finish_reconcile_fences_running_import_for_listed_message() {
+    let mut mirror = claimed();
+    let m = MessageId("m".into());
+    let mut seed = commit(&mirror);
+    seed.messages = vec![
+        MessageOp::Listed {
+            id: m.clone(),
+            thread_id: ThreadId("t".into()),
+            scope: ListScope::All,
+            baseline: HistoryId(100),
+        },
+        MessageOp::Listed {
+            id: m.clone(),
+            thread_id: ThreadId("t".into()),
+            scope: ListScope::Label(LabelId("TRASH".into())),
+            baseline: HistoryId(100),
+        },
+    ];
+    assert!(matches!(mirror.apply(&seed), CommitOutcome::Applied { .. }));
+    assert_eq!(mirror.messages[&m].checkpoint, None);
+    assert_eq!(mirror.messages[&m].unverified, Some(HistoryId(0)));
+
+    // Raise priority to Foreground and claim Import(m) under attempt_1.
+    let _ = mirror.prioritise(std::slice::from_ref(&m), Timestamp(0));
+    let epoch = mirror.record.epoch;
+    let [claimed_import] = mirror
+        .claim_jobs(epoch, 1, Timestamp(0), AttemptId(1))
+        .expect("claim")
+        .try_into()
+        .expect("one import job");
+    assert_eq!(claimed_import.kind(), JobKind::Import(m.clone()));
+
+    // FinishReconcile writes provisional {TRASH} and must fence the running Import(m).
+    let before = mirror.clone();
+    let finish = finish_reconcile_commit(&mirror, 100, 20);
+    let outcome = mirror.apply(&finish);
+    assert!(matches!(outcome, CommitOutcome::Applied { .. }));
+    assert!(crate::invariants::check_commit(&before, &mirror, &finish, &outcome).is_empty());
+    assert_eq!(mirror.messages[&m].labels, set(["TRASH"]));
+    assert_eq!(mirror.messages[&m].checkpoint, None);
+    assert_eq!(
+        mirror.jobs[&JobKind::Import(m.clone())].state,
+        JobState::Ready {
+            due_at: Timestamp(20)
+        }
+    );
+    assert_eq!(
+        mirror.jobs[&JobKind::Import(m.clone())].priority,
+        Priority::Foreground,
+        "resetting a running Import must preserve its priority"
+    );
+
+    // Delayed pre-reconciliation MarkImported({INBOX}, 50) under attempt_1 must be rejected.
+    let stale = mark_imported_commit(&mirror, claimed_import.claim(), "m", &["INBOX"], 50, "old");
+    assert_eq!(
+        mirror.apply(&stale),
+        CommitOutcome::Rejected(Rejection::StaleClaim)
+    );
+    assert_eq!(mirror.messages[&m].labels, set(["TRASH"]));
+    assert_eq!(mirror.messages[&m].checkpoint, None);
+    assert_eq!(mirror.messages[&m].unverified, Some(HistoryId(0)));
+    assert_eq!(mirror.messages[&m].content, Content::Pending);
+    assert_eq!(
+        mirror.jobs[&JobKind::Import(m.clone())].state,
+        JobState::Ready {
+            due_at: Timestamp(20)
+        }
+    );
+
+    // Re-claiming Import(m) under attempt_2 succeeds and settles fresh labels.
+    let [reclaimed] = mirror
+        .claim_jobs(epoch, 1, Timestamp(20), AttemptId(2))
+        .expect("re-claim")
+        .try_into()
+        .expect("one import job");
+    let fresh = mark_imported_commit(&mirror, reclaimed.claim(), "m", &["TRASH"], 105, "new");
+    assert!(matches!(
+        mirror.apply(&fresh),
+        CommitOutcome::Applied { .. }
+    ));
+    assert_eq!(mirror.messages[&m].labels, set(["TRASH"]));
+    assert_eq!(mirror.messages[&m].checkpoint, Some(HistoryId(105)));
+    assert_eq!(mirror.messages[&m].unverified, None);
+    assert!(matches!(mirror.messages[&m].content, Content::Imported(_)));
+    assert!(!mirror.jobs.contains_key(&JobKind::Import(m)));
+}
+
+#[test]
+fn finish_reconcile_only_fences_fetch_jobs_for_older_rows() {
+    let mut mirror = claimed();
+    let older = MessageId("older".into());
+    let newer = MessageId("newer".into());
+    let mut seed = commit(&mirror);
+    seed.messages = vec![
+        MessageOp::Observe(observation("older", &["INBOX"], 50)),
+        MessageOp::Observe(observation("newer", &["INBOX"], 100)),
+    ];
+    seed.jobs = vec![JobOp::Enqueue(NewJob {
+        kind: JobKind::Verify(newer.clone()),
+        priority: Priority::Live,
+        due_at: Timestamp(0),
+    })];
+    assert!(matches!(mirror.apply(&seed), CommitOutcome::Applied { .. }));
+    // Admit an action on `older` so Deliver(older) is also queued.
+    mirror.admit_action(
+        &ActionRequest::Messages {
+            ids: vec![older.clone()],
+            action: crate::outbox::Action::SetStar(crate::outbox::StarState::Starred),
+        },
+        Timestamp(0),
+    );
+    let epoch = mirror.record.epoch;
+    let claimed_jobs = mirror
+        .claim_jobs(epoch, 10, Timestamp(0), AttemptId(1))
+        .expect("claim");
+    assert_eq!(claimed_jobs.len(), 4);
+
+    let before = mirror.clone();
+    let finish = finish_reconcile_commit(&mirror, 100, 30);
+    let outcome = mirror.apply(&finish);
+    assert!(matches!(outcome, CommitOutcome::Applied { .. }));
+    assert!(crate::invariants::check_commit(&before, &mirror, &finish, &outcome).is_empty());
+
+    // `older` (< baseline): Import is fenced, Verify is enqueued Ready, Deliver stays Running.
+    assert_eq!(
+        mirror.jobs[&JobKind::Import(older.clone())].state,
+        JobState::Ready {
+            due_at: Timestamp(30)
+        }
+    );
+    assert_eq!(
+        mirror.jobs[&JobKind::Verify(older.clone())].state,
+        JobState::Ready {
+            due_at: Timestamp(30)
+        }
+    );
+    assert_eq!(
+        mirror.jobs[&JobKind::Deliver(older)].state,
+        JobState::Running(AttemptId(1)),
+        "Deliver is not a label-settling fetch and must not be reset"
+    );
+
+    // `newer` (>= baseline): running Import and Verify stay Running untouched.
+    assert_eq!(
+        mirror.jobs[&JobKind::Import(newer.clone())].state,
+        JobState::Running(AttemptId(1))
+    );
+    assert_eq!(
+        mirror.jobs[&JobKind::Verify(newer)].state,
+        JobState::Running(AttemptId(1))
+    );
+}
