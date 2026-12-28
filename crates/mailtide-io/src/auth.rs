@@ -119,32 +119,34 @@ impl<A> CachedTokens<A> {
         self
     }
 
-    fn is_fresh(&self, token: &AccessToken) -> bool {
-        token.expires_at > self.clock.now().plus(self.margin)
+    fn is_fresh(&self, token: &AccessToken, now: Timestamp) -> bool {
+        token.expires_at > now.plus(self.margin)
     }
 
     fn lookup_or_flight(
         &self,
         account: &AccountId,
     ) -> Result<AccessToken, Arc<tokio::sync::Mutex<()>>> {
+        let now = self.clock.now();
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = entries.entry(account.clone()).or_default();
-        if let Some(token) = entry.token.as_ref().filter(|t| self.is_fresh(t)) {
+        if let Some(token) = entry.token.as_ref().filter(|t| self.is_fresh(t, now)) {
             return Ok(token.clone());
         }
         Err(Arc::clone(&entry.flight))
     }
 
     fn lookup_or_generation(&self, account: &AccountId) -> Result<AccessToken, u64> {
+        let now = self.clock.now();
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = entries.entry(account.clone()).or_default();
-        if let Some(token) = entry.token.as_ref().filter(|t| self.is_fresh(t)) {
+        if let Some(token) = entry.token.as_ref().filter(|t| self.is_fresh(t, now)) {
             return Ok(token.clone());
         }
         Err(entry.generation)

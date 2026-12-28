@@ -38,6 +38,7 @@ mod _core {
         crate::runner::register(m)?;
         crate::fake::register(m)?;
         m.add("SCHEMA_VERSION", mailtide_store::sql::SCHEMA_VERSION)?;
+        crate::logbridge::register_atexit(m)?;
         Ok(())
     }
 

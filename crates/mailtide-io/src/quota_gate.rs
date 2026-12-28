@@ -148,8 +148,9 @@ impl QuotaGate for LocalGate {
     }
 
     fn abandon(&self, lease: Lease) {
+        let now = self.clock.now();
         if let Ok(mut ledger) = self.ledger() {
-            ledger.release(lease, 0, self.clock.now());
+            ledger.release(lease, 0, now);
         }
     }
 }

@@ -1,5 +1,6 @@
 """Migrations a host's tool can run, the schema check, and the test kit."""
 
+import asyncio
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
@@ -7,7 +8,7 @@ from pathlib import Path
 import mailtide
 import pytest
 from conftest import make_config, tokens
-from mailtide.config import Blobs, Config, Database, Engine, Http
+from mailtide.config import Blobs, Config, Database, Engine, Http, Quota
 from mailtide.testing import FakeGmail, ManualClock
 
 ACCOUNT = "alice@example.com"
@@ -170,3 +171,130 @@ def test_a_fresh_runner_wakes_for_a_pending_confirmation() -> None:
         again = runner.run(ACCOUNT, budget_s=30)  # a new engine, same store
         assert again.next_run_at_ms is not None
         assert again.next_run_at_ms <= start + 5_000, again.next_run_at_ms - start
+
+
+@pytest.mark.parametrize("start_ms", [1_700_000_000_000, 0])
+def test_token_cache_uses_custom_clock(start_ms: int) -> None:
+    """CachedTokens reads expiry time from the custom clock, so tokens minted
+    relative to a ManualClock (including start_ms=0) are reused until the clock
+    advances into the refresh margin."""
+    clock = ManualClock(start_ms=start_ms)
+    mints = 0
+
+    def counting_tokens(_account: str) -> tuple[str, int]:
+        nonlocal mints
+        mints += 1
+        return ("test-token", clock() + 3_600_000)
+
+    with FakeGmail() as gmail:
+        gmail.add("m1", ["INBOX"])
+        gmail.add("m2", ["INBOX"])
+        config = Config(
+            Database("sqlite::memory:"),
+            Blobs("memory:///"),
+            http=Http(gmail_origin=gmail.origin),
+        )  # default token_cache_margin_s: 60, poll_active_s: 60
+        runner = mailtide.BlockingRunner(config, counting_tokens, clock=clock)
+        runner.migrate()
+        runner.track(ACCOUNT)
+
+        runner.run(ACCOUNT, budget_s=30)
+        first_requests = gmail.mailbox.requests
+        assert first_requests >= 2
+        assert mints == 1, "one token reused across all requests in the first run"
+
+        # Advancing slightly keeps the token fresh and reuses the cached copy.
+        clock.advance(61)
+        gmail.add("m3", ["INBOX"])
+        runner.run(ACCOUNT, budget_s=30)
+        second_requests = gmail.mailbox.requests
+        assert second_requests > first_requests
+        assert mints == 1, "cached token reused before expiry margin"
+
+        # Advancing into the 60s expiry margin triggers a single refresh.
+        clock.advance(3_490)
+        gmail.add("m4", ["INBOX"])
+        runner.run(ACCOUNT, budget_s=30)
+        third_requests = gmail.mailbox.requests
+        assert third_requests > second_requests
+        assert mints == 2, "token refreshed once clock enters expiry margin"
+
+        # The refreshed token is cached and reused again.
+        clock.advance(61)
+        gmail.add("m5", ["INBOX"])
+        runner.run(ACCOUNT, budget_s=30)
+        assert gmail.mailbox.requests > third_requests
+        assert mints == 2, "refreshed token reused on subsequent run"
+
+
+def test_quota_gate_abandon_uses_custom_clock() -> None:
+    """LocalGate reads abandonment timestamps from the custom clock, so
+    cancelling an in-flight request does not roll the quota ledger forward to
+    wall-clock time and wipe out spent daily quota."""
+    clock = ManualClock(start_ms=0)
+
+    async def main() -> None:
+        calls = 0
+        in_flight = asyncio.Event()
+
+        async def gated_tokens(_account: str) -> tuple[str, int]:
+            nonlocal calls
+            calls += 1
+            if calls == 6:
+                in_flight.set()
+                await asyncio.Future()
+            return ("test-token", clock())
+
+        with FakeGmail() as gmail:
+            gmail.script_search("q", ["m1"])
+            config = Config(
+                Database("sqlite::memory:"),
+                Blobs("memory:///"),
+                http=Http(gmail_origin=gmail.origin),
+                quota=Quota(
+                    account_per_minute=86,
+                    project_per_minute=86,
+                    project_per_day=70,
+                    account_concurrency=1,
+                    project_concurrency=1,
+                ),
+            )
+            runner = mailtide.Runner(config, gated_tokens, clock=clock)
+            await runner.migrate()
+            await runner.track(ACCOUNT)
+
+            # 5 thread searches spend 50 of 70 daily units at day 0.
+            for _ in range(5):
+                await runner.search_threads(ACCOUNT, "q")
+
+            # 6th search admits the 60th unit and holds the sole concurrency slot;
+            # cancelling it mid-flight triggers LocalGate::abandon.
+            task = asyncio.create_task(runner.search_threads(ACCOUNT, "q"))
+            await asyncio.wait_for(in_flight.wait(), timeout=5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            # Wait until LocalGate::abandon releases the concurrency slot; this
+            # 7th search spends the final 10 units (70 / 70).
+            for _ in range(50):
+                try:
+                    await runner.search_threads(ACCOUNT, "q")
+                    break
+                except mailtide.QuotaDeferred:
+                    await asyncio.sleep(0.01)
+            else:
+                pytest.fail("abandoned lease was not released")
+
+            # Without LocalGate::with_clock, abandon() would have rolled the
+            # ledger to wall-clock day and reset day_units to 0, letting this
+            # 8th search pass instead of deferring until day 1.
+            with pytest.raises(mailtide.QuotaDeferred) as deferred:
+                await runner.search_threads(ACCOUNT, "q")
+            assert deferred.value.until_ms == 86_400_000
+
+            # Advancing ManualClock by one day rolls the ledger cleanly to day 1.
+            clock.advance(86_400)
+            await runner.search_threads(ACCOUNT, "q")
+
+    asyncio.run(main())

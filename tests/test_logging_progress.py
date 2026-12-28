@@ -5,8 +5,12 @@ import asyncio
 import contextvars
 import dataclasses
 import logging
+import subprocess
+import sys
+import textwrap
 import threading
 import time
+from pathlib import Path
 
 import mailtide
 from conftest import make_config, tokens
@@ -142,3 +146,143 @@ def test_failing_clock_logs_warning_and_falls_back(gmail: tuple[Mailbox, str]) -
         )
     finally:
         logger.removeHandler(handler)
+
+
+def test_process_exits_cleanly_while_slow_log_handler_drains() -> None:
+    """Exiting Python while the detached mailtide-log thread still has debug
+    events queued behind a slow handler must not panic or crash."""
+    script = textwrap.dedent(
+        """
+        import logging
+        import threading
+        import time
+
+        import mailtide
+        from mailtide.config import Blobs, Config, Database, Http, Log
+        from mailtide.testing import FakeGmail
+
+        started = threading.Event()
+
+
+        class SlowHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                started.set()
+                time.sleep(0.05)
+
+
+        logger = logging.getLogger("mailtide.shutdown_test")
+        logger.setLevel(logging.DEBUG)
+        logger.propagate = False
+        logger.addHandler(SlowHandler(level=logging.DEBUG))
+
+        with FakeGmail() as gmail:
+            for i in range(25):
+                gmail.add(f"m{i}", ["INBOX"])
+            config = Config(
+                Database("sqlite::memory:"),
+                Blobs("memory:///"),
+                http=Http(gmail_origin=gmail.origin),
+                log=Log(level="debug", logger="mailtide.shutdown_test"),
+            )
+            runner = mailtide.BlockingRunner(
+                config, lambda _account: ("test-token", 2**62)
+            )
+            runner.migrate()
+            runner.track("alice@example.com")
+            runner.run("alice@example.com", budget_s=30)
+            assert started.wait(timeout=3.0), "slow handler never received a log record"
+        """
+    )
+    for _ in range(3):
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stderr: {proc.stderr!r}"
+        assert proc.stderr == "", f"unexpected stderr: {proc.stderr!r}"
+
+
+def test_process_exits_cleanly_when_mailtide_imported_before_logging(tmp_path: Path) -> None:
+    """Importing mailtide before stdlib logging must still drain the log bridge
+    before logging.shutdown closes handlers, even with an unlocked slow
+    FileHandler."""
+    script = textwrap.dedent(
+        """
+        import sys
+
+        import mailtide
+
+        assert "logging" in sys.modules, "mailtide must import logging before atexit.register"
+
+        import logging
+        import threading
+        import time
+
+        from mailtide.config import Blobs, Config, Database, Http, Log
+        from mailtide.testing import FakeGmail
+
+        log_path = sys.argv[1]
+        started = threading.Event()
+
+
+        class SlowUnlockedFileHandler(logging.FileHandler):
+            def handle(self, record: logging.LogRecord) -> bool:
+                # Bypass Handler.lock during emit so logging.shutdown() would
+                # close the stream mid-emit if it ran before shutdown_logbridge().
+                rv = self.filter(record)
+                if rv:
+                    self.emit(record)
+                return bool(rv)
+
+            def emit(self, record: logging.LogRecord) -> None:
+                started.set()
+                stream = self.stream
+                time.sleep(0.05)
+                try:
+                    assert stream is not None
+                    stream.write(self.format(record) + self.terminator)
+                    stream.flush()
+                except Exception:
+                    self.handleError(record)
+
+
+        handler = SlowUnlockedFileHandler(log_path, encoding="utf-8")
+        handler.setLevel(logging.DEBUG)
+        logger = logging.getLogger("mailtide.import_order_test")
+        logger.setLevel(logging.DEBUG)
+        logger.propagate = False
+        logger.addHandler(handler)
+
+        with FakeGmail() as gmail:
+            for i in range(25):
+                gmail.add(f"m{i}", ["INBOX"])
+            config = Config(
+                Database("sqlite::memory:"),
+                Blobs("memory:///"),
+                http=Http(gmail_origin=gmail.origin),
+                log=Log(level="debug", logger="mailtide.import_order_test"),
+            )
+            runner = mailtide.BlockingRunner(
+                config, lambda _account: ("test-token", 2**62)
+            )
+            runner.migrate()
+            runner.track("alice@example.com")
+            runner.run("alice@example.com", budget_s=30)
+            assert started.wait(timeout=3.0), "slow handler never received a log record"
+        """
+    )
+    for i in range(3):
+        log_path = tmp_path / f"import-order-{i}.log"
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(log_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stderr: {proc.stderr!r}"
+        assert proc.stderr == "", f"unexpected stderr: {proc.stderr!r}"
+        assert log_path.read_text(encoding="utf-8").strip() != ""

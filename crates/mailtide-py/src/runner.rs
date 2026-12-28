@@ -760,12 +760,47 @@ fn open(
     };
     let transport =
         ReqwestTransport::with_config(&settings.http).map_err(|e| error("http client", e))?;
+    let clock = clock.map(|clock| {
+        mailtide_io::Clock::from_fn(move || {
+            let Some(result) = crate::logbridge::try_attach(|py| {
+                if crate::logbridge::is_shutting_down() {
+                    return None;
+                }
+                Some(
+                    clock
+                        .call0(py)
+                        .and_then(|v| v.extract::<i64>(py))
+                        .map_err(|err| err.get_type(py).to_string()),
+                )
+            })
+            .flatten() else {
+                return mailtide_io::now();
+            };
+            match result {
+                Ok(ms) => Timestamp(ms),
+                Err(error_type) => {
+                    tracing::warn!(
+                        target: "mailtide::py",
+                        error_type = %error_type,
+                        "clock callback failed; falling back to system clock"
+                    );
+                    mailtide_io::now()
+                }
+            }
+        })
+    });
+    let mut gate = LocalGate::new(settings.budget);
+    let mut tokens = CachedTokens::new(PyTokens(token_source), settings.token_cache_margin);
+    if let Some(clock) = clock.clone() {
+        gate = gate.with_clock(clock.clone());
+        tokens = tokens.with_clock(clock);
+    }
     let inner = runner::Runner::new(
         store,
         blobs,
         transport,
-        LocalGate::new(settings.budget),
-        CachedTokens::new(PyTokens(token_source), settings.token_cache_margin),
+        gate,
+        tokens,
         RunnerConfig {
             access: settings.access,
             engine: settings.engine,
@@ -778,25 +813,7 @@ fn open(
     let dispatch = crate::logbridge::dispatch(settings.log_verbosity, settings.logger);
     let inner = match clock {
         None => inner,
-        Some(clock) => inner.with_clock(mailtide_io::Clock::from_fn(move || {
-            let result = Python::attach(|py| {
-                clock
-                    .call0(py)
-                    .and_then(|v| v.extract::<i64>(py))
-                    .map_err(|err| err.get_type(py).to_string())
-            });
-            match result {
-                Ok(ms) => Timestamp(ms),
-                Err(error_type) => {
-                    tracing::warn!(
-                        target: "mailtide::py",
-                        error_type = %error_type,
-                        "clock callback failed; falling back to system clock"
-                    );
-                    mailtide_io::now()
-                }
-            }
-        })),
+        Some(clock) => inner.with_clock(clock),
     };
     Ok(Arc::new(Shared { inner, dispatch }))
 }
