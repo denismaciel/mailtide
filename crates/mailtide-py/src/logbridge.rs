@@ -10,9 +10,9 @@
 //! not forwarded.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use pyo3::prelude::*;
@@ -32,11 +32,13 @@ const QUEUE: usize = 4096;
 const BATCH_CAP: usize = 64;
 /// Bounded wait in `atexit` for in-flight detached Python attaches to finish.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+/// High bit of `AttachGate::state`: set once interpreter shutdown begins.
+const SHUTTING_DOWN: usize = 1 << (usize::BITS - 1);
+/// Lower bits of `AttachGate::state`: active detached attach count.
+const ACTIVE_MASK: usize = !SHUTTING_DOWN;
 
 struct AttachGate {
-    shutting_down: AtomicBool,
-    state: Mutex<(bool, usize)>,
-    cvar: Condvar,
+    state: AtomicUsize,
 }
 
 struct AttachGuard<'a> {
@@ -45,63 +47,54 @@ struct AttachGuard<'a> {
 
 impl Drop for AttachGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self
-            .gate
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.1 = state.1.saturating_sub(1);
-        if state.1 == 0 && state.0 {
-            self.gate.cvar.notify_all();
-        }
+        self.gate.state.fetch_sub(1, Ordering::Release);
     }
 }
 
 impl AttachGate {
     const fn new() -> Self {
         Self {
-            shutting_down: AtomicBool::new(false),
-            state: Mutex::new((false, 0)),
-            cvar: Condvar::new(),
+            state: AtomicUsize::new(0),
         }
     }
 
     fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::Acquire)
+        (self.state.load(Ordering::Acquire) & SHUTTING_DOWN) != 0
     }
 
     fn enter(&self) -> Option<AttachGuard<'_>> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.0 {
-            return None;
+        let mut current = self.state.load(Ordering::Acquire);
+        loop {
+            if (current & SHUTTING_DOWN) != 0 {
+                return None;
+            }
+            let next = current.checked_add(1)?;
+            if (next & SHUTTING_DOWN) != 0 {
+                return None;
+            }
+            match self.state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(AttachGuard { gate: self }),
+                Err(observed) => current = observed,
+            }
         }
-        state.1 += 1;
-        Some(AttachGuard { gate: self })
     }
 
     fn shutdown(&self, timeout: Duration) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.0 = true;
-        self.shutting_down.store(true, Ordering::Release);
+        let prev = self.state.fetch_or(SHUTTING_DOWN, Ordering::AcqRel);
+        if (prev & ACTIVE_MASK) == 0 {
+            return;
+        }
         let deadline = Instant::now() + timeout;
-        while state.1 > 0 {
+        while (self.state.load(Ordering::Acquire) & ACTIVE_MASK) != 0 {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            let (guard, wait_result) = self
-                .cvar
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state = guard;
-            if wait_result.timed_out() {
-                break;
-            }
+            std::thread::sleep(remaining.min(Duration::from_millis(1)));
         }
     }
 }

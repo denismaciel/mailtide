@@ -153,9 +153,12 @@ def test_process_exits_cleanly_while_slow_log_handler_drains() -> None:
     events queued behind a slow handler must not panic or crash."""
     script = textwrap.dedent(
         """
+        import faulthandler
         import logging
         import threading
         import time
+
+        faulthandler.dump_traceback_later(15)
 
         import mailtide
         from mailtide.config import Blobs, Config, Database, Http, Log
@@ -194,13 +197,18 @@ def test_process_exits_cleanly_while_slow_log_handler_drains() -> None:
         """
     )
     for _ in range(3):
-        proc = subprocess.run(
-            [sys.executable, "-c", script],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AssertionError(
+                f"subprocess hung; stdout={exc.stdout!r} stderr={exc.stderr!r}"
+            ) from exc
         assert proc.returncode == 0, f"stderr: {proc.stderr!r}"
         assert proc.stderr == "", f"unexpected stderr: {proc.stderr!r}"
 
@@ -211,7 +219,10 @@ def test_process_exits_cleanly_when_mailtide_imported_before_logging(tmp_path: P
     FileHandler."""
     script = textwrap.dedent(
         """
+        import faulthandler
         import sys
+
+        faulthandler.dump_traceback_later(15)
 
         import mailtide
 
@@ -276,13 +287,18 @@ def test_process_exits_cleanly_when_mailtide_imported_before_logging(tmp_path: P
     )
     for i in range(3):
         log_path = tmp_path / f"import-order-{i}.log"
-        proc = subprocess.run(
-            [sys.executable, "-c", script, str(log_path)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", script, str(log_path)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AssertionError(
+                f"subprocess hung; stdout={exc.stdout!r} stderr={exc.stderr!r}"
+            ) from exc
         assert proc.returncode == 0, f"stderr: {proc.stderr!r}"
         assert proc.stderr == "", f"unexpected stderr: {proc.stderr!r}"
         assert log_path.read_text(encoding="utf-8").strip() != ""
