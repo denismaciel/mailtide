@@ -136,7 +136,9 @@ const MIGRATIONS: &[&[&str]] = &[&[
     "CREATE INDEX IF NOT EXISTS mailtide_jobs_ready ON mailtide_jobs (account, priority DESC, due_at ASC, kind ASC, message ASC) WHERE state IN ('ready', 'deferred')",
     "CREATE INDEX IF NOT EXISTS mailtide_jobs_due ON mailtide_jobs (account, due_at) WHERE state IN ('ready', 'deferred')",
     "DROP INDEX IF EXISTS mailtide_messages_checkpoint",
-]];
+],
+// 16: thread-scoped draft lookups (`drafts_for_threads`).
+&["CREATE INDEX IF NOT EXISTS mailtide_drafts_thread ON mailtide_drafts (account, thread_id, id)"]];
 
 /// Postgres-only storage parameters applied once migration 15 runs (not part
 /// of the portable `MIGRATIONS` list because `SQLite` rejects `ALTER TABLE ...

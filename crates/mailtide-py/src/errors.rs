@@ -286,7 +286,7 @@ create_exception!(
     _core,
     OriginalUnavailable,
     MailtideError,
-    "The original message or a carried part is unavailable."
+    "The original message or a carried part is unavailable. `reason` is `\"missing_original\"` or `\"unreadable_part\"`."
 );
 create_exception!(
     _core,
@@ -595,6 +595,17 @@ pub(crate) fn draft_error(error: DraftError) -> PyErr {
     }
 }
 
+pub(crate) fn original_unavailable(message: impl Into<String>, reason: &'static str) -> PyErr {
+    Python::attach(|py| {
+        with_attribute(
+            OriginalUnavailable::new_err(message.into()),
+            "reason",
+            reason,
+            py,
+        )
+    })
+}
+
 pub(crate) fn send_error(error: SendError) -> PyErr {
     match error {
         SendError::ReadOnly => ReadOnlyMode::new_err("raw sends are disabled in read-only mode"),
@@ -613,9 +624,14 @@ pub(crate) fn send_error(error: SendError) -> PyErr {
         SendError::InvalidOptions => {
             PyValueError::new_err("use a nonempty key and at most one thread selector")
         }
-        SendError::UnknownOriginal | SendError::OriginalUnavailable => {
-            OriginalUnavailable::new_err("the original message or a part could not be read")
-        }
+        SendError::UnknownOriginal => original_unavailable(
+            "the original message is missing or not imported",
+            "missing_original",
+        ),
+        SendError::OriginalUnavailable => original_unavailable(
+            "the original message or a carried part could not be read",
+            "unreadable_part",
+        ),
         SendError::KeyConflict => {
             SubmissionConflict::new_err("this key already has a different send request")
         }

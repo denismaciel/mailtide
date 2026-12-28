@@ -624,6 +624,19 @@ fn refused(
             command,
             id: id.clone(),
         }),
+        // Gmail returns HTTP 400 `invalidArgument` "Message not a draft" on
+        // draft-by-id calls when the id refers to a message that is no longer
+        // (or never was) a draft: treat it like 404.
+        (
+            Failure::Blocking(_),
+            GmailRequest::GetDraft { id, .. }
+            | GmailRequest::UpdateDraft { id, .. }
+            | GmailRequest::DeleteDraft { id }
+            | GmailRequest::SendDraft { id },
+        ) if classified.is_message_not_a_draft() => Outcome::Event(EventKind::DraftNotFound {
+            command,
+            id: id.clone(),
+        }),
         // `Label name exists or conflicts`: the caller's to resolve, with
         // the label that holds the name.
         (Failure::Blocking(_), GmailRequest::CreateLabel(_) | GmailRequest::PatchLabel { .. })

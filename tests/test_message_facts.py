@@ -23,6 +23,10 @@ REPORT = (
     b"List-Unsubscribe: <mailto:leave@example.org>, <https://example.org/u>\r\n"
     b"List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"
     b"Precedence: Bulk\r\n"
+    b"X-Mailer: Apple Mail\r\n  (2.3774.600.62)\r\n"
+    b"User-Agent: Thunderbird/115.10.1\r\n"
+    b"X-Superhuman-Shared-By: alice@example.org\r\n"
+    b"X-Coverwatch-Body-Format: markdown\r\n"
     b"X-Mailtide-Id:\r\n k3Jd9_x-Q2mZ8pLw\r\n"
     b'Content-Type: multipart/mixed; boundary="m"\r\n'
     b"\r\n"
@@ -65,7 +69,7 @@ def test_content_carries_the_new_facts_and_attachments(gmail: tuple[Mailbox, str
     [view] = runner.messages(ACCOUNT, ["m1"])
     content = view.content
     assert content is not None
-    assert content.facts_version == 1
+    assert content.facts_version == 2
     assert content.sender == "=?utf-8?Q?Ren=C3=A9?= <rene@example.org>", "as written"
     assert (content.sender_name, content.sender_email) == ("René", "rene@example.org")
     assert content.bcc == ["b@example.org"]
@@ -77,6 +81,14 @@ def test_content_carries_the_new_facts_and_attachments(gmail: tuple[Mailbox, str
     assert content.one_click_unsubscribe
     assert (content.auto_submitted, content.precedence) == (None, "bulk")
     assert content.tracking_id == "k3Jd9_x-Q2mZ8pLw"
+    assert content.mailer == "Apple Mail (2.3774.600.62)"
+    assert content.user_agent == "Thunderbird/115.10.1"
+    assert content.custom_header_names == [
+        "x-coverwatch-body-format",
+        "x-mailer",
+        "x-mailtide-id",
+        "x-superhuman-shared-by",
+    ]
     assert (content.attachment_count, content.inline_count, content.protocol_count) == (1, 1, 0)
     assert content.has_attachment is True
     assert content.attachments is not None
@@ -111,6 +123,9 @@ def test_import_entry_carries_the_facts(gmail: tuple[Mailbox, str]) -> None:
         "sent_at_ms",
         "attachment_count",
         "tracking_id",
+        "mailer",
+        "user_agent",
+        "custom_header_names",
     )
     for field in fields:
         assert getattr(entry.content, field) == getattr(view.content, field), field
@@ -140,6 +155,8 @@ def test_content_from_before_shows_version_zero_and_no_list(
     assert content.attachment_count is None and content.inline_count is None
     assert content.has_attachment is None, "unknown, not none"
     assert content.protocol_count is None and content.tracking_id is None
+    assert content.mailer is None and content.user_agent is None
+    assert content.custom_header_names == []
     assert content.subject == "=?utf-8?Q?Caf=C3=A9_report?="
 
 
@@ -302,10 +319,61 @@ def test_refresh_facts_fills_old_rows_and_emits_facts_refreshed(
     ]
     content = refreshed[0].content
     assert content is not None
-    assert content.facts_version == 1 and content.attachment_count == 1
+    assert content.facts_version == 2 and content.attachment_count == 1
     assert content.tracking_id == "k3Jd9_x-Q2mZ8pLw"
+    assert content.mailer == "Apple Mail (2.3774.600.62)"
+    assert content.user_agent == "Thunderbird/115.10.1"
+    assert "x-superhuman-shared-by" in content.custom_header_names
     again = runner.refresh_facts(ACCOUNT)
     assert (again.examined, again.refreshed) == (2, 0)
+
+
+def test_refresh_facts_backfills_v1_rows_with_client_headers(
+    gmail: tuple[Mailbox, str], tmp_path: Path
+) -> None:
+    mailbox, origin = gmail
+    path = tmp_path / "mail.db"
+    config = Config(
+        Database(f"sqlite:{path}?mode=rwc"), Blobs("memory:///"), http=Http(gmail_origin=origin)
+    )
+    runner = synced(mailbox, origin, config)
+    # Simulate rows written by FACTS_VERSION == 1 without the new fields.
+    with sqlite3.connect(path) as db:
+        db.execute(
+            """
+            UPDATE mailtide_messages
+            SET content = json_set(
+                json_remove(
+                    content,
+                    '$.facts.mailer',
+                    '$.facts.user_agent',
+                    '$.facts.custom_header_names'
+                ),
+                '$.facts.version',
+                1
+            )
+            """
+        )
+    [before] = runner.messages(ACCOUNT, ["m1"])
+    assert before.content is not None
+    assert before.content.facts_version == 1
+    assert before.content.mailer is None
+    assert before.content.user_agent is None
+    assert before.content.custom_header_names == []
+
+    done = runner.refresh_facts(ACCOUNT)
+    assert (done.examined, done.refreshed, done.unreadable) == (2, 2, [])
+    [after] = runner.messages(ACCOUNT, ["m1"])
+    assert after.content is not None
+    assert after.content.facts_version == 2
+    assert after.content.mailer == "Apple Mail (2.3774.600.62)"
+    assert after.content.user_agent == "Thunderbird/115.10.1"
+    assert after.content.custom_header_names == [
+        "x-coverwatch-body-format",
+        "x-mailer",
+        "x-mailtide-id",
+        "x-superhuman-shared-by",
+    ]
 
 
 def test_closing_a_part_stream_inside_an_event_loop(gmail: tuple[Mailbox, str]) -> None:

@@ -443,6 +443,16 @@ impl Store for MemoryStore {
     ) -> Result<Option<DraftView>, StoreError> {
         self.on_account(account, None, |mirror| mirror.draft_view(id))
     }
+
+    async fn drafts_for_threads(
+        &self,
+        account: &AccountId,
+        thread_ids: &[ThreadId],
+    ) -> Result<Vec<DraftView>, StoreError> {
+        self.on_account(account, Vec::new(), |mirror| {
+            mirror.draft_views_for_threads(thread_ids)
+        })
+    }
 }
 
 #[cfg(test)]

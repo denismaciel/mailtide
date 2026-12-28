@@ -1462,6 +1462,19 @@ impl Shared {
         Ok(view.map(DraftView::from))
     }
 
+    async fn drafts_for_threads(
+        self: Arc<Self>,
+        account: AccountId,
+        thread_ids: Vec<ThreadId>,
+    ) -> PyResult<Vec<DraftView>> {
+        let views = self
+            .inner
+            .drafts_for_threads(&account, &thread_ids)
+            .await
+            .map_err(run_error)?;
+        Ok(views.into_iter().map(DraftView::from).collect())
+    }
+
     async fn read_draft(
         self: Arc<Self>,
         account: AccountId,
@@ -2211,6 +2224,15 @@ runner_impls! {
         shared
             .clone()
             .draft(account_id(account)?, DraftId(draft_id))
+    }
+
+    /// Drafts of the index belonging to any of `thread_ids`, in draft id
+    /// order (no Gmail call).
+    fn drafts_for_threads(account: &str, thread_ids: Vec<String>) -> Vec<DraftView> {
+        let ids = thread_ids.into_iter().map(ThreadId).collect();
+        shared
+            .clone()
+            .drafts_for_threads(account_id(account)?, ids)
     }
 
     /// A draft's message as Gmail stores it; see

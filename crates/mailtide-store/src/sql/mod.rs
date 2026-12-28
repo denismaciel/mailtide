@@ -52,6 +52,8 @@ type AnyPool = Pool<Any>;
 use crate::StoreError;
 use crate::config::{Connect, DatabaseUrl, PoolConfig};
 
+#[cfg(test)]
+pub(crate) use drafts::drafts_for_threads_sql;
 pub use migrations::{Dialect, Migration, SCHEMA_VERSION, SchemaState, migrations};
 #[cfg(test)]
 pub(crate) use queries::{THREAD_MEMBERS, thread_rows};
@@ -601,5 +603,13 @@ impl crate::Store for SqlStore {
             .await?
             .into_iter()
             .next())
+    }
+
+    async fn drafts_for_threads(
+        &self,
+        account: &AccountId,
+        thread_ids: &[ThreadId],
+    ) -> Result<Vec<DraftView>, StoreError> {
+        self.draft_views_for_threads(account, thread_ids).await
     }
 }

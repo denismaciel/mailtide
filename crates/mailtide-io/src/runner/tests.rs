@@ -972,6 +972,15 @@ impl Store for SinglePermitStore {
         let _guard = self.permit.acquire().await.expect("open");
         self.inner.draft(account, id).await
     }
+
+    async fn drafts_for_threads(
+        &self,
+        account: &AccountId,
+        thread_ids: &[ThreadId],
+    ) -> Result<Vec<DraftView>, StoreError> {
+        let _guard = self.permit.acquire().await.expect("open");
+        self.inner.drafts_for_threads(account, thread_ids).await
+    }
 }
 
 struct ConcurrentHistoryAndLabelsTransport {

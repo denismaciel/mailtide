@@ -4,7 +4,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use crate::errors::{OriginalUnavailable, compose_error, error};
+use crate::errors::{compose_error, error, original_unavailable};
 
 /// An attachment of a parsed message, or a part of one to compose.
 #[pyclass(frozen, get_all, module = "mailtide._core")]
@@ -462,14 +462,14 @@ pub(crate) fn reply_plan(
     let addresses: Vec<_> = own_addresses.iter().map(String::as_str).collect();
     mailtide_mime::reply_plan(raw, &addresses, all)
         .map(ReplyPlan::from)
-        .map_err(|error| OriginalUnavailable::new_err(error.0))
+        .map_err(|error| original_unavailable(error.0, "unreadable_part"))
 }
 
 /// Derive a forward plan directly from the original RFC 5322 bytes.
 #[pyfunction]
 pub(crate) fn forward_plan(py: Python<'_>, raw: &[u8]) -> PyResult<ForwardPlan> {
-    let plan =
-        mailtide_mime::forward_plan(raw).map_err(|error| OriginalUnavailable::new_err(error.0))?;
+    let plan = mailtide_mime::forward_plan(raw)
+        .map_err(|error| original_unavailable(error.0, "unreadable_part"))?;
     forward_view(py, plan)
 }
 

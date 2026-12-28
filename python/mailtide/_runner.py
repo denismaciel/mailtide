@@ -651,6 +651,11 @@ class Runner:
         """One draft of the index, ``None`` if it has none (no Gmail call)."""
         return await self._core.draft(account, draft_id)
 
+    async def drafts_for_threads(self, account: str, thread_ids: list[str]) -> list[DraftView]:
+        """Drafts of the index belonging to any of ``thread_ids``, in draft id
+        order (no Gmail call)."""
+        return await self._core.drafts_for_threads(account, thread_ids)
+
     async def read_draft(
         self,
         account: str,

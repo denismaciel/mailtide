@@ -949,6 +949,19 @@ where
             .map_err(RunError::Store)
     }
 
+    /// Drafts of the index belonging to any of `thread_ids`, in draft id order
+    /// (no Gmail call).
+    pub async fn drafts_for_threads(
+        &self,
+        account: &AccountId,
+        thread_ids: &[ThreadId],
+    ) -> Result<Vec<DraftView>, RunError> {
+        self.store()
+            .drafts_for_threads(account, thread_ids)
+            .await
+            .map_err(RunError::Store)
+    }
+
     /// A draft's message as Gmail stores it. Content never changes for a
     /// message id, so once the index's current message is imported its blob
     /// is read and Gmail is not called; otherwise, or with `fresh`, the

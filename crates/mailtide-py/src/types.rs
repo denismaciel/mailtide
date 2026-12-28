@@ -535,6 +535,12 @@ pub(crate) struct MessageContent {
     pub(crate) precedence: Option<String>,
     /// The `X-Mailtide-Id` token of a message mailtide wrote.
     pub(crate) tracking_id: Option<String>,
+    /// Unfolded `X-Mailer` value, bounded to 256 bytes.
+    pub(crate) mailer: Option<String>,
+    /// Unfolded `User-Agent` value, bounded to 256 bytes.
+    pub(crate) user_agent: Option<String>,
+    /// Sorted, deduplicated lowercase `x-*` header names on the root message.
+    pub(crate) custom_header_names: Vec<String>,
     /// The first 32 listed parts, in document order.
     pub(crate) attachments: Option<Vec<Py<AttachmentInfo>>>,
     /// Attached parts, counted beyond the list.
@@ -899,6 +905,9 @@ pub(crate) fn message_content(
             auto_submitted: facts.auto_submitted,
             precedence: facts.precedence,
             tracking_id: facts.tracking_id,
+            mailer: facts.mailer,
+            user_agent: facts.user_agent,
+            custom_header_names: facts.custom_header_names,
         },
     )
 }

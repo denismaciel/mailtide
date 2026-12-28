@@ -266,7 +266,9 @@ class CannotUnsend(MailtideError):
 class SubmissionConflict(MailtideError): ...
 class DuplicateTrackingId(MailtideError): ...
 class SubmissionNotFound(MailtideError): ...
-class OriginalUnavailable(MailtideError): ...
+
+class OriginalUnavailable(MailtideError):
+    reason: Literal["missing_original", "unreadable_part"]
 
 class SendTooLarge(MailtideError):
     limit: int
@@ -333,6 +335,9 @@ class MessageContent:
     auto_submitted: str | None
     precedence: str | None
     tracking_id: str | None
+    mailer: str | None
+    user_agent: str | None
+    custom_header_names: list[str]
     attachments: list[AttachmentInfo] | None
     attachment_count: int | None
     inline_count: int | None
@@ -934,6 +939,9 @@ class Runner:
         self, account: str, *, after: str | None = None, limit: int = 100
     ) -> Awaitable[list[DraftView]]: ...
     def draft(self, account: str, draft_id: str) -> Awaitable[DraftView | None]: ...
+    def drafts_for_threads(
+        self, account: str, thread_ids: list[str]
+    ) -> Awaitable[list[DraftView]]: ...
     def read_draft(
         self,
         account: str,
@@ -1165,6 +1173,7 @@ class BlockingRunner:
         self, account: str, *, after: str | None = None, limit: int = 100
     ) -> list[DraftView]: ...
     def draft(self, account: str, draft_id: str) -> DraftView | None: ...
+    def drafts_for_threads(self, account: str, thread_ids: list[str]) -> list[DraftView]: ...
     def read_draft(
         self,
         account: str,

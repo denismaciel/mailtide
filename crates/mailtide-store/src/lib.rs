@@ -387,6 +387,14 @@ pub trait Store: Send + Sync {
         account: &AccountId,
         id: &DraftId,
     ) -> impl Future<Output = Result<Option<DraftView>, StoreError>> + Send;
+
+    /// Drafts of the index belonging to any of `thread_ids`, in draft id order
+    /// (empty for an empty list or an unknown account).
+    fn drafts_for_threads(
+        &self,
+        account: &AccountId,
+        thread_ids: &[ThreadId],
+    ) -> impl Future<Output = Result<Vec<DraftView>, StoreError>> + Send;
 }
 
 /// Forward every [`Store`] method of `$ty` to `self.$field`.
@@ -681,6 +689,14 @@ macro_rules! delegate_store {
                 id: &mailtide::ids::DraftId,
             ) -> Result<Option<mailtide::drafts::DraftView>, $crate::StoreError> {
                 $crate::Store::draft(&self.$field, account, id).await
+            }
+
+            async fn drafts_for_threads(
+                &self,
+                account: &mailtide::ids::AccountId,
+                thread_ids: &[mailtide::ids::ThreadId],
+            ) -> Result<Vec<mailtide::drafts::DraftView>, $crate::StoreError> {
+                $crate::Store::drafts_for_threads(&self.$field, account, thread_ids).await
             }
         }
     };

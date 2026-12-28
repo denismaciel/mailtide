@@ -55,6 +55,23 @@ impl ClassifiedError {
     pub fn is_auth_rejected(&self) -> bool {
         self.status == 401
     }
+
+    /// Whether Gmail answered a draft call with HTTP 400 `invalidArgument` and
+    /// a `"Message not a draft"` message (case-insensitive): Gmail's draft and
+    /// message ids share a namespace, so a draft-by-id call on an id that is
+    /// no longer (or never was) a draft answers this instead of 404.
+    #[must_use]
+    pub fn is_message_not_a_draft(&self) -> bool {
+        self.status == 400
+            && self.reason.as_deref().is_some_and(|reason| {
+                reason.eq_ignore_ascii_case("invalidArgument")
+                    || reason.eq_ignore_ascii_case("INVALID_ARGUMENT")
+            })
+            && self
+                .message
+                .as_deref()
+                .is_some_and(|msg| msg.to_ascii_lowercase().contains("message not a draft"))
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -575,5 +592,40 @@ mod tests {
         let server = classify_detailed(&response(503, "backendError", "Try again"));
         assert!(server.may_have_applied());
         assert!(!server.is_auth_rejected());
+    }
+
+    #[test]
+    fn message_not_a_draft_matches_only_400_invalid_argument_with_expected_message() {
+        let exact = classify_detailed(&response(400, "invalidArgument", "Message not a draft"));
+        assert!(exact.is_message_not_a_draft());
+
+        let lower = classify_detailed(&response(
+            400,
+            "invalidArgument",
+            "message not a draft: already sent",
+        ));
+        assert!(lower.is_message_not_a_draft());
+
+        let rpc_status = HttpResponse {
+            status: 400,
+            headers: Vec::new(),
+            body: br#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Message not a draft"}}"#
+                .to_vec(),
+        };
+        assert!(classify_detailed(&rpc_status).is_message_not_a_draft());
+
+        // Different message, reason, or status must not match.
+        assert!(
+            !classify_detailed(&response(400, "invalidArgument", "Invalid id"))
+                .is_message_not_a_draft()
+        );
+        assert!(
+            !classify_detailed(&response(400, "failedPrecondition", "Message not a draft"))
+                .is_message_not_a_draft()
+        );
+        assert!(
+            !classify_detailed(&response(403, "invalidArgument", "Message not a draft"))
+                .is_message_not_a_draft()
+        );
     }
 }

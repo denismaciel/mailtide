@@ -293,6 +293,10 @@ fn draft_cases<S: Store>() -> Vec<(&'static str, CaseFn<S>)> {
             "two sends of one draft begun at once have one winner",
             |s| Box::pin(racing_sends(s)),
         ),
+        (
+            "drafts_for_threads returns matching drafts in id order with Message-ID",
+            |s| Box::pin(drafts_for_threads_lookup(s)),
+        ),
     ]
 }
 
@@ -4163,11 +4167,117 @@ async fn an_incomplete_listing_changes_nothing<S: Store>(store: &S) -> Result<()
 const TRACKING: &str = "conformance-tracking-01";
 
 fn listed(id: &str, message: &str) -> mailtide::drafts::ListedDraft {
+    listed_in_thread(id, message, "t")
+}
+
+fn listed_in_thread(id: &str, message: &str, thread: &str) -> mailtide::drafts::ListedDraft {
     mailtide::drafts::ListedDraft {
         id: mailtide::ids::DraftId(id.into()),
         message: MessageId(message.into()),
-        thread_id: ThreadId("t".into()),
+        thread_id: ThreadId(thread.into()),
     }
+}
+
+async fn drafts_for_threads_lookup<S: Store>(store: &S) -> Result<(), String> {
+    use mailtide::drafts::DraftWrite;
+    use mailtide::ids::DraftId;
+
+    // Untracked account and empty thread_ids return empty.
+    let empty_untracked = store
+        .drafts_for_threads(&account(), &[ThreadId("t1".into())])
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    expect(empty_untracked.is_empty(), "untracked account is empty")?;
+
+    let snapshot = claim(store).await?;
+    let empty = store
+        .drafts_for_threads(&account(), &[])
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    expect(empty.is_empty(), "empty thread_ids returns empty")?;
+
+    // Save drafts across three threads (two in t1, one in t2, one in t3).
+    for (draft, msg, thread, token) in [
+        ("r2", "m2", "t1", "conformance-draft-0002"),
+        ("r1", "m1", "t2", "conformance-draft-0001"),
+        ("r3", "m3", "t1", "conformance-draft-0003"),
+        ("r4", "m4", "t3", "conformance-draft-0004"),
+    ] {
+        record(
+            store,
+            &DraftWrite::Saved {
+                draft: listed_in_thread(draft, msg, thread),
+                tracking_id: token.into(),
+                created: true,
+            },
+            1,
+        )
+        .await?;
+    }
+
+    // Import m2 so its rfc822_message_id is populated in DraftView.
+    let mut import = commit(&snapshot, 0);
+    import.messages.push(MessageOp::MarkImported {
+        observation: MessageObservation {
+            id: MessageId("m2".into()),
+            thread_id: ThreadId("t1".into()),
+            labels: set(["DRAFT"]),
+            checkpoint: HistoryId(1),
+        },
+        blob: BlobRef("m2.eml".into()),
+        size: 10,
+        internal_date: Timestamp(100),
+        headers: Box::new(HeaderFacts {
+            rfc822_message_id: Some("<draft-m2@example.com>".into()),
+            ..HeaderFacts::default()
+        }),
+        facts: None,
+    });
+    apply(store, &import).await?;
+
+    // Duplicate thread_ids and unknown thread_ids are handled; order is draft_id.
+    let found = store
+        .drafts_for_threads(
+            &account(),
+            &[
+                ThreadId("t2".into()),
+                ThreadId("t1".into()),
+                ThreadId("t1".into()),
+                ThreadId("t-missing".into()),
+            ],
+        )
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let ids: Vec<&str> = found.iter().map(|d| d.draft_id.0.as_str()).collect();
+    expect(
+        ids == ["r1", "r2", "r3"],
+        &format!("expected [r1, r2, r3], got {ids:?}"),
+    )?;
+    expect(
+        found[1].rfc822_message_id.as_deref() == Some("<draft-m2@example.com>"),
+        &format!("expected rfc822_message_id on r2: {:?}", found[1]),
+    )?;
+    expect(
+        found[0].rfc822_message_id.is_none(),
+        "unimported draft message has no rfc822_message_id",
+    )?;
+
+    // More than VIEW_CHUNK (500) thread_ids exercises chunking and global id sort.
+    let mut many: Vec<ThreadId> = (0..505)
+        .map(|i| ThreadId(format!("t-pad-{i:04}")))
+        .collect();
+    many.push(ThreadId("t3".into()));
+    many.push(ThreadId("t2".into()));
+    let chunked = store
+        .drafts_for_threads(&account(), &many)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let chunked_ids: Vec<&DraftId> = chunked.iter().map(|d| &d.draft_id).collect();
+    expect(
+        chunked_ids == [&DraftId("r1".into()), &DraftId("r4".into())],
+        &format!("chunked lookup order mismatch: {chunked_ids:?}"),
+    )?;
+    Ok(())
 }
 
 async fn record<S: Store>(

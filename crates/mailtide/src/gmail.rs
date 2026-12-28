@@ -165,7 +165,7 @@ pub fn split_addresses(value: &str) -> Vec<String> {
 
 /// The version of the extractor that wrote a message's [`MessageFacts`].
 /// Raising it makes a facts refresh extract every older row again.
-pub const FACTS_VERSION: u32 = 1;
+pub const FACTS_VERSION: u32 = 2;
 
 /// At most this many parts are kept in [`MessageFacts::parts`].
 pub const MAX_LISTED_PARTS: usize = 32;
@@ -175,6 +175,14 @@ pub const MAX_FILENAME_BYTES: usize = 255;
 pub const MAX_UNSUBSCRIBE_URIS: usize = 4;
 /// A `List-Unsubscribe` URI longer than this is left out, never cut.
 pub const MAX_UNSUBSCRIBE_URI_BYTES: usize = 2_048;
+/// `X-Mailer` and `User-Agent` values are kept up to this many bytes, cut at a
+/// character boundary.
+pub const MAX_CLIENT_HEADER_BYTES: usize = 256;
+/// At most this many distinct lowercase `x-*` header names are kept in
+/// [`MessageFacts::custom_header_names`].
+pub const MAX_CUSTOM_HEADER_NAMES: usize = 32;
+/// A custom header name longer than this is left out, never cut.
+pub const MAX_CUSTOM_HEADER_NAME_BYTES: usize = 64;
 
 /// What a message's raw content says beyond the [`HeaderFacts`]: more
 /// envelope fields and a bounded attachment summary (SPEC §4), extracted
@@ -212,6 +220,14 @@ pub struct MessageFacts {
     /// or a saved draft carries the token it was written with). `None` when
     /// absent or not 16 to 64 characters of `A-Za-z0-9_-`.
     pub tracking_id: Option<String>,
+    /// Unfolded `X-Mailer` value, bounded to [`MAX_CLIENT_HEADER_BYTES`].
+    pub mailer: Option<String>,
+    /// Unfolded `User-Agent` value, bounded to [`MAX_CLIENT_HEADER_BYTES`].
+    pub user_agent: Option<String>,
+    /// Sorted, deduplicated lowercase `x-*` header names present on the root
+    /// message, at most [`MAX_CUSTOM_HEADER_NAMES`] of at most
+    /// [`MAX_CUSTOM_HEADER_NAME_BYTES`].
+    pub custom_header_names: Vec<String>,
     /// How many listed parts are attached, beyond the list too.
     pub attached: u32,
     /// How many listed parts are inline, beyond the list too.

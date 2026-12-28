@@ -217,7 +217,7 @@ def test_draft_changed_elsewhere_reaches_the_feed() -> None:
 
 def test_blocking_runner_has_the_draft_methods() -> None:
     names = ("create_draft", "update_draft", "delete_draft", "send_draft")
-    for name in (*names, "drafts", "draft", "read_draft"):
+    for name in (*names, "drafts", "draft", "drafts_for_threads", "read_draft"):
         assert callable(getattr(mailtide.Runner, name)), name
         assert callable(getattr(mailtide.BlockingRunner, name)), name
 
@@ -266,3 +266,38 @@ def test_draft_bytes_need_a_tracking_id() -> None:
         assert view is not None and view.tracking_id == token
         with pytest.raises(ValueError, match="X-Mailtide-Id"):
             runner.update_draft(ACCOUNT, saved.draft_id, draft_bytes(mailtide.new_tracking_id()))
+
+
+def test_drafts_for_threads_filters_in_blocking_and_async_runners() -> None:
+    with FakeGmail() as gmail:
+        gmail.add("m1", ["INBOX"], thread="t1")
+        gmail.add("m2", ["INBOX"], thread="t2")
+        gmail.add("m3", ["INBOX"], thread="t3")
+        runner = blocking(gmail)
+        d1 = runner.create_draft(ACCOUNT, draft_bytes(mailtide.new_tracking_id()), thread_id="t1")
+        d2 = runner.create_draft(ACCOUNT, draft_bytes(mailtide.new_tracking_id()), thread_id="t2")
+        d3 = runner.create_draft(ACCOUNT, draft_bytes(mailtide.new_tracking_id()), thread_id="t1")
+        _d4 = runner.create_draft(ACCOUNT, draft_bytes(mailtide.new_tracking_id()), thread_id="t3")
+
+        assert runner.drafts_for_threads(ACCOUNT, []) == []
+        assert runner.drafts_for_threads(ACCOUNT, ["t-missing"]) == []
+        matched = runner.drafts_for_threads(ACCOUNT, ["t2", "t1", "t1", "t-missing"])
+        assert [d.draft_id for d in matched] == sorted([d1.draft_id, d2.draft_id, d3.draft_id])
+        assert {d.thread_id for d in matched} == {"t1", "t2"}
+
+        async def check_async() -> None:
+            ar = mailtide.Runner(make_config(gmail.origin), tokens, clock=ManualClock())
+            await ar.migrate()
+            await ar.track(ACCOUNT)
+            assert (await ar.run(ACCOUNT, budget_s=30)).stop == "idle"
+            ad1 = await ar.create_draft(
+                ACCOUNT, draft_bytes(mailtide.new_tracking_id()), thread_id="t1"
+            )
+            ad2 = await ar.create_draft(
+                ACCOUNT, draft_bytes(mailtide.new_tracking_id()), thread_id="t2"
+            )
+            views = await ar.drafts_for_threads(ACCOUNT, ["t2"])
+            assert [v.draft_id for v in views] == sorted([d2.draft_id, ad2.draft_id])
+            assert ad1.draft_id not in [v.draft_id for v in views]
+
+        asyncio.run(check_async())

@@ -151,7 +151,7 @@ fn a_forward_plan_whose_original_cannot_be_read_is_refused() {
             .unwrap();
         assert_eq!(
             r.forward_plan(&account(), &id).await,
-            Err(SendError::OriginalUnavailable)
+            Err(SendError::UnknownOriginal)
         );
     });
 }

@@ -96,20 +96,71 @@ impl SqlStore {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| unavailable(&e))?;
-        rows.iter()
-            .map(|row| {
-                let record = draft_from_row(row)?;
-                let content: Option<String> =
-                    row.try_get("content").map_err(|e| corrupt("content", e))?;
-                let message_id = content
-                    .as_deref()
-                    .map(|text| parse::<StoredContent>("content", text))
-                    .transpose()?
-                    .and_then(|stored| stored.headers.rfc822_message_id);
-                Ok(record.view(message_id))
-            })
-            .collect()
+        rows.iter().map(draft_view_from_row).collect()
     }
+
+    /// Drafts belonging to any of `thread_ids`, in draft id order, with the
+    /// Message-ID of their imported messages.
+    pub(super) async fn draft_views_for_threads(
+        &self,
+        account: &AccountId,
+        thread_ids: &[ThreadId],
+    ) -> Result<Vec<DraftView>, StoreError> {
+        self.ensure_schema().await?;
+        let wanted: Vec<&ThreadId> = thread_ids
+            .iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut views = Vec::new();
+        for chunk in wanted.chunks(VIEW_CHUNK) {
+            let sql = drafts_for_threads_sql(chunk.len());
+            let mut query = sqlx::query(AssertSqlSafe(sql)).bind(account.as_str());
+            for id in chunk {
+                query = query.bind(id.0.as_str());
+            }
+            let rows = query
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| unavailable(&e))?;
+            for row in &rows {
+                views.push(draft_view_from_row(row)?);
+            }
+        }
+        views.sort_by(|a, b| a.draft_id.cmp(&b.draft_id));
+        Ok(views)
+    }
+}
+
+/// The drafts of `count` threads with their imported message content. Served
+/// by the `mailtide_drafts_thread` index (migration 15); sorted by draft id
+/// in Rust so SQLite never prefers a full-account PK scan to avoid a sort.
+pub(crate) fn drafts_for_threads_sql(count: usize) -> String {
+    let placeholders = (2..count + 2)
+        .map(|n| format!("${n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // Only numbered placeholders are interpolated; values are bound.
+    format!(
+        "SELECT d.id, d.message, d.thread_id, d.tracking_id, d.state, d.since, m.content
+         FROM mailtide_drafts d LEFT JOIN mailtide_messages m
+           ON m.account = d.account AND m.id = d.message
+         WHERE d.account = $1 AND d.thread_id IN ({placeholders})"
+    )
+}
+
+fn draft_view_from_row(row: &AnyRow) -> Result<DraftView, StoreError> {
+    let record = draft_from_row(row)?;
+    let content: Option<String> = row.try_get("content").map_err(|e| corrupt("content", e))?;
+    let message_id = content
+        .as_deref()
+        .map(|text| parse::<StoredContent>("content", text))
+        .transpose()?
+        .and_then(|stored| stored.headers.rfc822_message_id);
+    Ok(record.view(message_id))
 }
 
 /// Every draft row of `account`.

@@ -51,6 +51,15 @@ pub enum Fault {
     },
     /// Answer with this status, acting on nothing.
     Status(u16),
+    /// Answer with this status, reason and message, acting on nothing.
+    JsonError {
+        /// HTTP status code.
+        status: u16,
+        /// Gmail error reason.
+        reason: &'static str,
+        /// Gmail error message.
+        message: &'static str,
+    },
     /// Act, but answer a write with the draft id only.
     NoIds,
     /// Act, but answer a draft read without its raw content.
@@ -548,6 +557,17 @@ impl FakeGmail {
                 Ok(answer(
                     status,
                     &json!({"error": {"code": status, "message": "refused", "errors": [{"reason": if status == 403 { "insufficientPermissions" } else { "badRequest" }}]}}),
+                )),
+                None,
+            ),
+            Some(Fault::JsonError {
+                status,
+                reason,
+                message,
+            }) => (
+                Ok(answer(
+                    status,
+                    &json!({"error": {"code": status, "message": message, "errors": [{"reason": reason}]}}),
                 )),
                 None,
             ),

@@ -252,6 +252,13 @@ mod tests {
         );
         assert_eq!(store.drafts(account, None, 10).await.err(), refusal);
         assert_eq!(store.draft(account, &draft).await.err(), refusal);
+        assert_eq!(
+            store
+                .drafts_for_threads(account, &[ThreadId("t1".into())])
+                .await
+                .err(),
+            refusal
+        );
     }
 
     /// The purge's store calls, each refused like every other call.
@@ -1045,6 +1052,8 @@ mod tests {
         ];
         // Revert newer migrations before rolling back the audit.
         [
+            "DROP INDEX IF EXISTS mailtide_drafts_thread",
+            "DELETE FROM mailtide_schema WHERE version = 16",
             "CREATE INDEX IF NOT EXISTS mailtide_messages_checkpoint ON mailtide_messages (account, checkpoint)",
             "DROP INDEX IF EXISTS mailtide_jobs_due",
             "DROP INDEX IF EXISTS mailtide_jobs_ready",
@@ -1502,6 +1511,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migration_16_adds_drafts_thread_index_used_by_lookups() {
+        use crate::sql::SCHEMA_VERSION;
+        const { assert!(SCHEMA_VERSION >= 16) };
+        let store = SqliteStore::connect("sqlite::memory:")
+            .await
+            .expect("store");
+        store.migrate().await.expect("migrate");
+        assert_eq!(
+            store
+                .inner
+                .text_for_tests(
+                    "SELECT CAST(COUNT(*) AS TEXT) FROM sqlite_master
+                     WHERE type = 'index' AND name = 'mailtide_drafts_thread'",
+                )
+                .await
+                .expect("index count"),
+            "1"
+        );
+        let statement = crate::sql::drafts_for_threads_sql(2);
+        let plan = store
+            .inner
+            .plan_for_tests(&statement, &["a@example.com", "t1", "t2"])
+            .await
+            .expect("plan");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("mailtide_drafts_thread")),
+            "{statement}: {plan:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn noop_track_does_not_bump_global_generation_and_status_counts_match() {
         let store = SqliteStore::connect("sqlite::memory:")
             .await
@@ -1633,7 +1674,7 @@ mod tests {
     #[tokio::test]
     async fn migration_15_updates_job_indexes_and_drops_checkpoint_index() {
         use crate::sql::{SCHEMA_VERSION, SchemaState, migrations};
-        assert_eq!(SCHEMA_VERSION, 15);
+        const { assert!(SCHEMA_VERSION >= 15) };
         let store = SqliteStore::connect("sqlite::memory:")
             .await
             .expect("store");

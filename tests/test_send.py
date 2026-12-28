@@ -186,3 +186,37 @@ def test_blocking_runner_has_the_send_methods() -> None:
         assert runner.submissions(ACCOUNT, after="host-key") == []
         assert runner.submission_content(ACCOUNT, "host-key") is not None
         assert runner.cancel_submission(ACCOUNT, "host-key").state == "canceled"
+
+
+def test_original_unavailable_carries_structured_reason() -> None:
+    corrupt_part = (
+        b"From: alice@example.com\r\nSubject: Broken\r\n"
+        b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+        b"--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n"
+        b"--b\r\nContent-Type: application/pdf\r\n"
+        b'Content-Disposition: attachment; filename="bad.pdf"\r\n'
+        b"Content-Transfer-Encoding: base64\r\n\r\n!!!not-base64!!!\r\n--b--\r\n"
+    )
+    with FakeGmail() as gmail:
+        gmail.add("broken", ["INBOX"], raw=corrupt_part)
+        runner = blocking(gmail)
+
+        with pytest.raises(mailtide.OriginalUnavailable) as missing_reply:
+            runner.reply_plan(ACCOUNT, "missing")
+        assert missing_reply.value.reason == "missing_original"
+
+        with pytest.raises(mailtide.OriginalUnavailable) as missing_fwd:
+            runner.forward_plan(ACCOUNT, "missing")
+        assert missing_fwd.value.reason == "missing_original"
+
+        with pytest.raises(mailtide.OriginalUnavailable) as missing_thread:
+            runner.submit(ACCOUNT, outgoing(), thread_of="missing")
+        assert missing_thread.value.reason == "missing_original"
+
+        with pytest.raises(mailtide.OriginalUnavailable) as bad_part:
+            runner.forward_plan(ACCOUNT, "broken")
+        assert bad_part.value.reason == "unreadable_part"
+
+        with pytest.raises(mailtide.OriginalUnavailable) as direct_bad_part:
+            mailtide.forward_plan(corrupt_part)
+        assert direct_bad_part.value.reason == "unreadable_part"

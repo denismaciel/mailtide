@@ -525,6 +525,270 @@ fn deleting_a_missing_draft_reports_already_gone() {
 }
 
 #[test]
+fn deleting_a_draft_with_400_message_not_a_draft_reports_already_gone_and_clears_index() {
+    block_on(async {
+        let (runner, setup) = runner();
+        synced(&runner).await;
+        let draft = create(&runner, 1, "a").await;
+        setup.gmail.fail_next(
+            "DELETE drafts",
+            Fault::JsonError {
+                status: 400,
+                reason: "invalidArgument",
+                message: "Message not a draft",
+            },
+        );
+        let result = runner
+            .delete_draft(&account(), &draft.id, BUDGET)
+            .await
+            .expect("400 message not a draft maps to already gone");
+        assert_eq!(result, Deleted::AlreadyGone);
+        assert!(view(&runner, &draft.id).await.is_none());
+        assert_eq!(
+            draft_feed(&runner).await,
+            vec![
+                entry("saved:local", &draft.id, &draft.message),
+                entry("removed:gone", &draft.id, &draft.message),
+            ]
+        );
+
+        // Case-insensitive match also clears the index.
+        let draft2 = create(&runner, 2, "b").await;
+        setup.gmail.fail_next(
+            "DELETE drafts",
+            Fault::JsonError {
+                status: 400,
+                reason: "invalidArgument",
+                message: "message not a draft (already sent)",
+            },
+        );
+        assert_eq!(
+            runner
+                .delete_draft(&account(), &draft2.id, BUDGET)
+                .await
+                .expect("case-insensitive"),
+            Deleted::AlreadyGone
+        );
+        assert!(view(&runner, &draft2.id).await.is_none());
+
+        // An unrelated 400 invalidArgument is still refused and leaves the index alone.
+        let draft3 = create(&runner, 3, "c").await;
+        setup.gmail.fail_next(
+            "DELETE drafts",
+            Fault::JsonError {
+                status: 400,
+                reason: "invalidArgument",
+                message: "Invalid draft id",
+            },
+        );
+        let refused = runner
+            .delete_draft(&account(), &draft3.id, BUDGET)
+            .await
+            .expect_err("unrelated 400 stays refused");
+        assert!(matches!(refused, DraftError::Refused(_)), "{refused:?}");
+        assert!(view(&runner, &draft3.id).await.is_some());
+    });
+}
+
+#[test]
+fn updating_a_draft_with_400_message_not_a_draft_reports_not_found_and_clears_index() {
+    block_on(async {
+        let (runner, setup) = runner();
+        synced(&runner).await;
+        let draft = create(&runner, 1, "a").await;
+        setup.gmail.fail_next(
+            "PUT drafts",
+            Fault::JsonError {
+                status: 400,
+                reason: "invalidArgument",
+                message: "Message not a draft",
+            },
+        );
+        let error = runner
+            .update_draft(
+                &account(),
+                &draft.id,
+                raw(&token(1), "b"),
+                None,
+                None,
+                BUDGET,
+            )
+            .await
+            .expect_err("400 message not a draft maps to not found");
+        assert_eq!(error, DraftError::NotFound);
+        assert!(view(&runner, &draft.id).await.is_none());
+        assert_eq!(
+            draft_feed(&runner).await,
+            vec![
+                entry("saved:local", &draft.id, &draft.message),
+                entry("removed:gone", &draft.id, &draft.message),
+            ]
+        );
+
+        // Same when the pre-read `GET drafts/{id}` (triggered by `if_message_id`) returns it.
+        let draft2 = create(&runner, 2, "c").await;
+        let puts_before = setup.gmail.sent("PUT drafts").len();
+        setup.gmail.fail_next(
+            "GET drafts/",
+            Fault::JsonError {
+                status: 400,
+                reason: "invalidArgument",
+                message: "Message not a draft",
+            },
+        );
+        let error = runner
+            .update_draft(
+                &account(),
+                &draft2.id,
+                raw(&token(2), "d"),
+                None,
+                Some(draft2.message.clone()),
+                BUDGET,
+            )
+            .await
+            .expect_err("400 message not a draft on pre-read maps to not found");
+        assert_eq!(error, DraftError::NotFound);
+        assert!(view(&runner, &draft2.id).await.is_none());
+        assert_eq!(setup.gmail.sent("PUT drafts").len(), puts_before);
+        assert_eq!(
+            draft_feed(&runner).await.last(),
+            Some(&entry("removed:gone", &draft2.id, &draft2.message))
+        );
+    });
+}
+
+#[test]
+fn reading_a_draft_with_400_message_not_a_draft_reports_not_found() {
+    block_on(async {
+        let (runner, setup) = runner();
+        synced(&runner).await;
+        let draft = create(&runner, 1, "a").await;
+        setup.gmail.fail_next(
+            "GET drafts/",
+            Fault::JsonError {
+                status: 400,
+                reason: "invalidArgument",
+                message: "Message not a draft",
+            },
+        );
+        let error = runner
+            .read_draft(&account(), &draft.id, true, BUDGET)
+            .await
+            .expect_err("400 message not a draft maps to not found");
+        assert_eq!(error, DraftError::NotFound);
+
+        // An unrelated 400 invalidArgument is still refused.
+        setup.gmail.fail_next(
+            "GET drafts/",
+            Fault::JsonError {
+                status: 400,
+                reason: "invalidArgument",
+                message: "Invalid draft id",
+            },
+        );
+        let refused = runner
+            .read_draft(&account(), &draft.id, true, BUDGET)
+            .await
+            .expect_err("unrelated 400 stays refused");
+        assert!(matches!(refused, DraftError::Refused(_)), "{refused:?}");
+    });
+}
+
+#[test]
+fn sending_a_draft_with_400_message_not_a_draft_marks_gone_or_unconfirmed() {
+    block_on(async {
+        let (runner, setup) = runner();
+        synced(&runner).await;
+
+        // First send: maps to NotFound and removes the ghost draft from the index.
+        let draft1 = create(&runner, 1, "a").await;
+        setup.gmail.fail_next(
+            "POST drafts/send",
+            Fault::JsonError {
+                status: 400,
+                reason: "invalidArgument",
+                message: "Message not a draft",
+            },
+        );
+        let error = runner
+            .send_draft(&account(), &draft1.id, None, BUDGET)
+            .await
+            .expect_err("initial send 400 message not a draft maps to not found");
+        assert_eq!(error, DraftError::NotFound);
+        assert!(view(&runner, &draft1.id).await.is_none());
+        assert_eq!(
+            draft_feed(&runner).await,
+            vec![
+                entry("saved:local", &draft1.id, &draft1.message),
+                entry("removed:gone", &draft1.id, &draft1.message),
+            ]
+        );
+
+        // Retry after a lost send where pre-read `GET drafts/{id}` returns 400 "Message not a draft":
+        // must become SendUnconfirmed without issuing another send.
+        let draft2 = create(&runner, 2, "b").await;
+        setup
+            .gmail
+            .fail_next("POST drafts/send", Fault::Lost { applied: true });
+        let error = runner
+            .send_draft(&account(), &draft2.id, None, BUDGET)
+            .await
+            .expect_err("lost");
+        assert!(matches!(error, DraftError::OutcomeUnknown(_)), "{error:?}");
+        setup.clock.advance(send_window());
+        let sends_before = setup.gmail.sent("POST drafts/send").len();
+        setup.gmail.fail_next(
+            "GET drafts/",
+            Fault::JsonError {
+                status: 400,
+                reason: "invalidArgument",
+                message: "Message not a draft",
+            },
+        );
+        let error = runner
+            .send_draft(&account(), &draft2.id, None, BUDGET)
+            .await
+            .expect_err("retry pre-read 400 message not a draft is unconfirmed");
+        assert_eq!(error, DraftError::SendUnconfirmed);
+        assert_eq!(setup.gmail.sent("POST drafts/send").len(), sends_before);
+        assert_eq!(
+            view(&runner, &draft2.id).await.expect("row").state,
+            DraftStatus::SendUnconfirmed
+        );
+
+        // Retry after a lost send where `POST drafts/send` itself returns 400 "Message not a draft":
+        // must become SendUnconfirmed (not reset back to Saved).
+        let draft3 = create(&runner, 3, "c").await;
+        setup
+            .gmail
+            .fail_next("POST drafts/send", Fault::Lost { applied: false });
+        let error = runner
+            .send_draft(&account(), &draft3.id, None, BUDGET)
+            .await
+            .expect_err("lost");
+        assert!(matches!(error, DraftError::OutcomeUnknown(_)), "{error:?}");
+        setup.clock.advance(send_window());
+        setup.gmail.fail_next(
+            "POST drafts/send",
+            Fault::JsonError {
+                status: 400,
+                reason: "invalidArgument",
+                message: "Message not a draft",
+            },
+        );
+        let error = runner
+            .send_draft(&account(), &draft3.id, None, BUDGET)
+            .await
+            .expect_err("retry send 400 message not a draft is unconfirmed");
+        assert_eq!(error, DraftError::SendUnconfirmed);
+        assert_eq!(
+            view(&runner, &draft3.id).await.expect("row").state,
+            DraftStatus::SendUnconfirmed
+        );
+    });
+}
+
+#[test]
 fn sending_returns_the_new_message_and_drops_the_draft() {
     block_on(async {
         let (runner, setup) = runner();

@@ -2,10 +2,13 @@
 //! the header facts don't cover, and a bounded attachment summary whose
 //! entries carry a byte range into the stored blob.
 
+use std::collections::BTreeSet;
+
 use mail_parser::{DateTime, HeaderName, Headers};
 use mailtide::gmail::{
-    AttachmentFact, MAX_FILENAME_BYTES, MAX_LISTED_PARTS, MAX_UNSUBSCRIBE_URI_BYTES,
-    MAX_UNSUBSCRIBE_URIS, MessageFacts, SentAt, split_addresses,
+    AttachmentFact, MAX_CLIENT_HEADER_BYTES, MAX_CUSTOM_HEADER_NAME_BYTES, MAX_CUSTOM_HEADER_NAMES,
+    MAX_FILENAME_BYTES, MAX_LISTED_PARTS, MAX_UNSUBSCRIBE_URI_BYTES, MAX_UNSUBSCRIBE_URIS,
+    MessageFacts, SentAt, split_addresses,
 };
 use mailtide::ids::Timestamp;
 
@@ -50,6 +53,9 @@ pub fn facts(raw: &[u8]) -> MessageFacts {
             .and_then(|value| keyword(&value)),
         precedence: first_value(&headers, HeaderName::Precedence).and_then(|value| keyword(&value)),
         tracking_id: crate::tracking_id(raw),
+        mailer: bounded_header(&headers, "x-mailer", MAX_CLIENT_HEADER_BYTES),
+        user_agent: bounded_header(&headers, "user-agent", MAX_CLIENT_HEADER_BYTES),
+        custom_header_names: custom_header_names(&headers),
         ..MessageFacts::empty()
     };
     for leaf in leaves(&message, root) {
@@ -156,6 +162,36 @@ fn unsubscribe_uris(value: &str) -> Vec<String> {
 fn keyword(value: &str) -> Option<String> {
     let word = value.split([';', '(']).next().unwrap_or_default().trim();
     (!word.is_empty()).then(|| word.to_ascii_lowercase())
+}
+
+/// First non-empty field matching `target` (ASCII case-insensitive), unfolded
+/// and cut to at most `max` bytes on a UTF-8 character boundary.
+fn bounded_header(headers: &Headers<'_>, target: &str, max: usize) -> Option<String> {
+    headers
+        .iter()
+        .filter(|header| header.raw_name().eq_ignore_ascii_case(target))
+        .map(|header| crate::unfold(header.raw_value()))
+        .find(|value| !value.is_empty())
+        .map(|value| cut(&value, max).to_owned())
+}
+
+/// Sorted, deduplicated lowercase `x-*` header names on the root message,
+/// bounded to at most [`MAX_CUSTOM_HEADER_NAMES`] entries of at most
+/// [`MAX_CUSTOM_HEADER_NAME_BYTES`] bytes.
+fn custom_header_names(headers: &Headers<'_>) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for header in headers {
+        let name = header.raw_name();
+        if name.len() > 2
+            && name.len() <= MAX_CUSTOM_HEADER_NAME_BYTES
+            && name
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-"))
+        {
+            names.insert(name.to_ascii_lowercase());
+        }
+    }
+    names.into_iter().take(MAX_CUSTOM_HEADER_NAMES).collect()
 }
 
 /// `text` cut to at most `max` bytes, never inside a character.
@@ -604,6 +640,25 @@ mod tests {
             let facts = facts(&raw);
             assert!(facts.parts.len() <= MAX_LISTED_PARTS);
             assert!(facts.list_unsubscribe.len() <= MAX_UNSUBSCRIBE_URIS);
+            assert!(
+                facts
+                    .mailer
+                    .as_ref()
+                    .is_none_or(|v| v.len() <= MAX_CLIENT_HEADER_BYTES)
+            );
+            assert!(
+                facts
+                    .user_agent
+                    .as_ref()
+                    .is_none_or(|v| v.len() <= MAX_CLIENT_HEADER_BYTES)
+            );
+            assert!(facts.custom_header_names.len() <= MAX_CUSTOM_HEADER_NAMES);
+            assert!(
+                facts
+                    .custom_header_names
+                    .iter()
+                    .all(|n| n.starts_with("x-") && n.len() <= MAX_CUSTOM_HEADER_NAME_BYTES)
+            );
             assert!(facts.parts.iter().all(|part| {
                 part.filename
                     .as_ref()
@@ -615,5 +670,77 @@ mod tests {
             let json = serde_json::to_string(&facts).unwrap_or_default();
             assert!(json.len() <= 16 * 1024 + 6 * raw.len(), "{}", json.len());
         }
+    }
+
+    #[test]
+    fn client_identifying_headers_are_extracted_and_bounded() {
+        let raw = message(
+            "X-Mailer: Apple Mail\r\n  (2.3774.600.62)\r\n\
+             User-Agent: Thunderbird/115.10.1\r\n\
+             X-Superhuman-Shared-By: alice@example.com\r\n\
+             x-ms-has-attach: yes\r\n\
+             X-MS-Has-Attach: duplicate\r\n\
+             X-Coverwatch-Body-Format: markdown\r\n\
+             Subject: hi\r\n",
+        );
+        let facts = facts(&raw);
+        assert_eq!(facts.mailer.as_deref(), Some("Apple Mail (2.3774.600.62)"));
+        assert_eq!(facts.user_agent.as_deref(), Some("Thunderbird/115.10.1"));
+        assert_eq!(
+            facts.custom_header_names,
+            vec![
+                "x-coverwatch-body-format",
+                "x-mailer",
+                "x-ms-has-attach",
+                "x-superhuman-shared-by",
+            ]
+        );
+
+        // Long X-Mailer and User-Agent are cut at a UTF-8 character boundary.
+        let long_mailer = "é".repeat(200);
+        let long_ua = "a".repeat(300);
+        let bounded = facts_from_headers(&format!(
+            "X-Mailer: {long_mailer}\r\nUser-Agent: {long_ua}\r\n"
+        ));
+        assert_eq!(bounded.mailer.as_deref(), Some("é".repeat(128).as_str()));
+        assert_eq!(
+            bounded.user_agent.as_deref(),
+            Some("a".repeat(MAX_CLIENT_HEADER_BYTES).as_str())
+        );
+
+        // Blank values yield None; overlong custom header names are dropped; >32 names capped.
+        let overlong_name = format!("X-{}", "z".repeat(MAX_CUSTOM_HEADER_NAME_BYTES));
+        let mut many = format!("X-Mailer:   \r\nUser-Agent:\r\n{overlong_name}: v\r\n");
+        for i in 0..40 {
+            let _ = write!(many, "X-Custom-{i:02}: val\r\n");
+        }
+        let capped = facts_from_headers(&many);
+        assert_eq!(capped.mailer, None);
+        assert_eq!(capped.user_agent, None);
+        assert_eq!(capped.custom_header_names.len(), MAX_CUSTOM_HEADER_NAMES);
+        assert!(
+            !capped
+                .custom_header_names
+                .contains(&overlong_name.to_ascii_lowercase())
+        );
+        assert_eq!(
+            capped.custom_header_names.first().map(String::as_str),
+            Some("x-custom-00")
+        );
+        assert_eq!(
+            capped.custom_header_names.last().map(String::as_str),
+            Some("x-custom-31")
+        );
+
+        // Nested part X-* headers do not leak into root custom_header_names.
+        let nested = b"Content-Type: multipart/mixed; boundary=\"b\"\r\n\
+            X-Root-Only: 1\r\n\r\n\
+            --b\r\nContent-Type: text/plain\r\nX-Nested-Only: 2\r\n\r\nhi\r\n--b--\r\n";
+        let nested_facts = super::facts(nested);
+        assert_eq!(nested_facts.custom_header_names, vec!["x-root-only"]);
+    }
+
+    fn facts_from_headers(headers: &str) -> MessageFacts {
+        facts(&message(headers))
     }
 }

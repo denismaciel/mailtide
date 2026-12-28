@@ -90,7 +90,7 @@ pub enum SendError {
         /// Maximum size in RFC 5322 bytes.
         limit: usize,
     },
-    /// The original is absent or a draft.
+    /// The original is absent, a draft, not yet imported, or has no stored blob.
     UnknownOriginal,
     /// Supply just one thread selector and a nonempty key.
     InvalidOptions,
@@ -102,7 +102,7 @@ pub enum SendError {
     UnknownSubmission,
     /// The first claim closed the cancel window.
     CannotUnsend(SubmissionState),
-    /// The original has no readable stored content.
+    /// The original's stored bytes or a carried part could not be parsed or decoded.
     OriginalUnavailable,
     /// An error from the existing draft path.
     Draft(DraftError),
@@ -440,10 +440,10 @@ where
             .into_iter()
             .next()
             .and_then(|message| message.content)
-            .ok_or(SendError::OriginalUnavailable)?;
+            .ok_or(SendError::UnknownOriginal)?;
         match self.blobs().get(&content.blob).await {
             Ok(raw) => Ok(raw),
-            Err(BlobError::NotFound) => Err(SendError::OriginalUnavailable),
+            Err(BlobError::NotFound) => Err(SendError::UnknownOriginal),
             Err(error) => Err(SendError::Run(RunError::Blobs(format!("{error:?}")))),
         }
     }

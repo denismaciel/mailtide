@@ -1,11 +1,13 @@
 //! Draft index rules and queries on [`AccountMirror`] (SPEC §7a).
 
+use std::collections::BTreeSet;
+
 use crate::commit::{Commit, JobPlan, MessageOp};
 use crate::drafts::{
     self, DraftEffects, DraftOp, DraftRecorded, DraftView, DraftWrite, Reconciled, SendEnd,
 };
 use crate::gmail::MessageObservation;
-use crate::ids::{DraftId, MessageId, Timestamp};
+use crate::ids::{DraftId, MessageId, ThreadId, Timestamp};
 use crate::jobs::{Job, JobKind, JobState, NewJob};
 use crate::quota::Priority;
 use crate::revision::StateSeq;
@@ -281,6 +283,20 @@ impl AccountMirror {
             .values()
             .filter(|record| after.is_none_or(|after| &record.id > after))
             .take(limit)
+            .map(|record| record.view(self.rfc822_message_id(&record.message)))
+            .collect()
+    }
+
+    /// Drafts belonging to any of `thread_ids`, in draft id order.
+    #[must_use]
+    pub fn draft_views_for_threads(&self, thread_ids: &[ThreadId]) -> Vec<DraftView> {
+        if thread_ids.is_empty() {
+            return Vec::new();
+        }
+        let wanted: BTreeSet<&ThreadId> = thread_ids.iter().collect();
+        self.drafts
+            .values()
+            .filter(|record| wanted.contains(&record.thread_id))
             .map(|record| record.view(self.rfc822_message_id(&record.message)))
             .collect()
     }

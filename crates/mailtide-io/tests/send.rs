@@ -801,15 +801,31 @@ fn a_changed_or_gone_draft_uses_drafts_own_error() {
 #[test]
 fn a_reply_plan_for_an_original_not_imported_is_refused() {
     block_on(async {
-        let (r, _) = runner();
+        let (r, setup) = runner();
         r.track(&account()).await.unwrap();
         let id = MessageId("not-imported".into());
         assert_eq!(
             r.reply_plan(&account(), &id, &[], false).await,
-            Err(SendError::OriginalUnavailable)
+            Err(SendError::UnknownOriginal)
         );
         assert_eq!(
             r.forward_plan(&account(), &id).await,
+            Err(SendError::UnknownOriginal)
+        );
+
+        // An imported original with an unreadable carried part distinguishes
+        // OriginalUnavailable from UnknownOriginal.
+        let corrupt = b"From: alice@example.com\r\nSubject: Broken\r\n\
+            Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+            --b\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+            --b\r\nContent-Type: application/pdf\r\n\
+            Content-Disposition: attachment; filename=\"bad.pdf\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\n!!!not-base64!!!\r\n--b--\r\n"
+            .to_vec();
+        let corrupt_id = MessageId(setup.gmail.lock().add_message(None, &["INBOX"], corrupt));
+        synced(&r).await;
+        assert_eq!(
+            r.forward_plan(&account(), &corrupt_id).await,
             Err(SendError::OriginalUnavailable)
         );
     });
