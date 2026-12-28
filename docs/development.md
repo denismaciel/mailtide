@@ -2,7 +2,7 @@
 
 ## Environment
 
-The Rust toolchain (`1.100.0`) is pinned in `rust-toolchain.toml`. Enter the Nix development shell (Linux and Apple Silicon macOS) for Rust, `uv`, `cargo-deny`, and `git`:
+The Rust toolchain (`1.101.0`) is pinned in `rust-toolchain.toml`. Enter the Nix development shell (Linux and Apple Silicon macOS) for Rust, `uv`, `cargo-deny`, and `git`:
 
 ```sh
 nix develop

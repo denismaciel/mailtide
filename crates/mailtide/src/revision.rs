@@ -366,6 +366,196 @@ pub fn compaction_target<'a>(
     }
 }
 
+/// A state string that isn't one of ours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidState;
+
+/// What changed in the mirror, recorded in the same commit that changed it,
+/// with what that commit knew. Consumers replay these in order; each entry is
+/// identified by its state and its position within it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Change {
+    /// A message row appeared (from history, a listing or a fetch), with the
+    /// labels Gmail showed then.
+    MessageDiscovered {
+        /// The message.
+        id: MessageId,
+        /// Its thread.
+        thread_id: ThreadId,
+        /// Labels when discovered.
+        labels: LabelSet,
+    },
+    /// The message's raw content was stored for the first time. Emitted once
+    /// per message: drive "new mail" processing from this.
+    MessageImported {
+        /// The message.
+        id: MessageId,
+        /// Its thread.
+        thread_id: ThreadId,
+        /// Labels as of the import (e.g. `SENT` for outgoing mail).
+        labels: LabelSet,
+        /// Gmail's `internalDate`.
+        internal_date: Timestamp,
+        /// Where the raw content is.
+        blob: BlobRef,
+        /// Raw size in bytes.
+        size: u64,
+    },
+    /// Gmail's labels for the message changed.
+    LabelsChanged {
+        /// The message.
+        id: MessageId,
+        /// Its thread.
+        thread_id: ThreadId,
+        /// Labels it gained.
+        added: LabelSet,
+        /// Labels it lost.
+        removed: LabelSet,
+    },
+    /// Pending user actions changed how the message should look (an action
+    /// was admitted, settled or refused).
+    OverlayChanged {
+        /// The message.
+        id: MessageId,
+        /// Its thread.
+        thread_id: ThreadId,
+        /// The labels users should see now.
+        labels: LabelSet,
+    },
+    /// The message was deleted in Gmail.
+    MessageDeleted {
+        /// The message.
+        id: MessageId,
+        /// Its thread, if the mirror held the message.
+        thread_id: Option<ThreadId>,
+        /// Its last labels, if the mirror held the message.
+        labels: Option<LabelSet>,
+    },
+    /// The account's label definitions were replaced.
+    LabelDefinitionsChanged,
+    /// The facts extracted from the message's raw content were brought up
+    /// to date (a facts refresh, SPEC §10.3): read them again from the
+    /// entry's content.
+    FactsRefreshed {
+        /// The message.
+        id: MessageId,
+        /// Its thread.
+        thread_id: ThreadId,
+    },
+    /// A draft was created or now holds another message (`origin` says
+    /// whether mailtide saved it). Precedes its message's entries.
+    DraftSaved {
+        /// The draft.
+        draft_id: DraftId,
+        /// Its current message.
+        message_id: MessageId,
+        /// That message's thread.
+        thread_id: ThreadId,
+        /// Who saved it.
+        origin: DraftOrigin,
+    },
+    /// A draft left the index.
+    DraftRemoved {
+        /// The draft.
+        draft_id: DraftId,
+        /// The message it last held.
+        last_message_id: MessageId,
+        /// Why.
+        reason: RemovedReason,
+    },
+    /// The public state of a raw submission changed.
+    SubmissionChanged {
+        /// The submission as of this transition.
+        submission: crate::submission::Submission,
+    },
+    /// A draft was sent: this is the message that left (a new id, in
+    /// whatever thread Gmail put it).
+    DraftSent {
+        /// The draft.
+        draft_id: DraftId,
+        /// The sent message.
+        message_id: MessageId,
+        /// Its thread.
+        thread_id: ThreadId,
+    },
+}
+
+impl Change {
+    /// The message it is about, if any.
+    #[must_use]
+    pub fn message(&self) -> Option<&MessageId> {
+        match self {
+            Self::MessageDiscovered { id, .. }
+            | Self::MessageImported { id, .. }
+            | Self::LabelsChanged { id, .. }
+            | Self::OverlayChanged { id, .. }
+            | Self::MessageDeleted { id, .. }
+            | Self::FactsRefreshed { id, .. } => Some(id),
+            Self::LabelDefinitionsChanged
+            | Self::DraftSaved { .. }
+            | Self::DraftRemoved { .. }
+            | Self::DraftSent { .. }
+            | Self::SubmissionChanged { .. } => None,
+        }
+    }
+}
+
+/// One change in the feed, with its stable identity: the state (commit) it
+/// was recorded in and its position there. Replays repeat identities, so a
+/// consumer that records the identities it processed can deduplicate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeEntry {
+    /// The commit that recorded it.
+    pub state: StateSeq,
+    /// Its position within that commit.
+    pub index: u32,
+    /// What changed.
+    pub change: Change,
+    /// For a [`Change::MessageImported`] or [`Change::FactsRefreshed`]
+    /// entry, the content the mirror stores for its message now (where the
+    /// raw content is, its header facts and its message facts), so a
+    /// consumer needs no second read. Read with the feed, not kept in the
+    /// log: entries recorded before it existed carry it too, and an import
+    /// entry shows facts refreshed since. `None` once the message is
+    /// deleted, and for every other kind.
+    pub content: Option<StoredContent>,
+}
+
+/// What reading the change feed produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeFeed {
+    /// The changes after the requested state.
+    Page(ChangePage),
+    /// The requested state was compacted away: changes from `oldest` on are
+    /// kept. Rebuild from the mirror (`message_ids` + `messages`), then
+    /// follow the feed from the account's current state.
+    TooOld {
+        /// The account's generation.
+        generation: u64,
+        /// The oldest state the feed can still continue from.
+        oldest: StateSeq,
+    },
+}
+
+/// One page of changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangePage {
+    /// The account's generation (see [`FeedPosition`]).
+    pub generation: u64,
+    /// The log's newest position.
+    pub head: StateSeq,
+    /// Changes after the requested position, oldest first: at most the
+    /// page's limit, whole commits unless one commit alone is larger (see
+    /// [`cut_page`]).
+    pub changes: Vec<ChangeEntry>,
+    /// The position to ask from next: the last entry returned (the whole
+    /// commit when it was the commit's last), or the requested position
+    /// when the page is empty.
+    pub next: FeedCursor,
+    /// Whether more changes are waiting.
+    pub has_more: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,194 +877,4 @@ mod tests {
             Some(StateSeq(40))
         );
     }
-}
-
-/// A state string that isn't one of ours.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidState;
-
-/// What changed in the mirror, recorded in the same commit that changed it,
-/// with what that commit knew. Consumers replay these in order; each entry is
-/// identified by its state and its position within it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Change {
-    /// A message row appeared (from history, a listing or a fetch), with the
-    /// labels Gmail showed then.
-    MessageDiscovered {
-        /// The message.
-        id: MessageId,
-        /// Its thread.
-        thread_id: ThreadId,
-        /// Labels when discovered.
-        labels: LabelSet,
-    },
-    /// The message's raw content was stored for the first time. Emitted once
-    /// per message: drive "new mail" processing from this.
-    MessageImported {
-        /// The message.
-        id: MessageId,
-        /// Its thread.
-        thread_id: ThreadId,
-        /// Labels as of the import (e.g. `SENT` for outgoing mail).
-        labels: LabelSet,
-        /// Gmail's `internalDate`.
-        internal_date: Timestamp,
-        /// Where the raw content is.
-        blob: BlobRef,
-        /// Raw size in bytes.
-        size: u64,
-    },
-    /// Gmail's labels for the message changed.
-    LabelsChanged {
-        /// The message.
-        id: MessageId,
-        /// Its thread.
-        thread_id: ThreadId,
-        /// Labels it gained.
-        added: LabelSet,
-        /// Labels it lost.
-        removed: LabelSet,
-    },
-    /// Pending user actions changed how the message should look (an action
-    /// was admitted, settled or refused).
-    OverlayChanged {
-        /// The message.
-        id: MessageId,
-        /// Its thread.
-        thread_id: ThreadId,
-        /// The labels users should see now.
-        labels: LabelSet,
-    },
-    /// The message was deleted in Gmail.
-    MessageDeleted {
-        /// The message.
-        id: MessageId,
-        /// Its thread, if the mirror held the message.
-        thread_id: Option<ThreadId>,
-        /// Its last labels, if the mirror held the message.
-        labels: Option<LabelSet>,
-    },
-    /// The account's label definitions were replaced.
-    LabelDefinitionsChanged,
-    /// The facts extracted from the message's raw content were brought up
-    /// to date (a facts refresh, SPEC §10.3): read them again from the
-    /// entry's content.
-    FactsRefreshed {
-        /// The message.
-        id: MessageId,
-        /// Its thread.
-        thread_id: ThreadId,
-    },
-    /// A draft was created or now holds another message (`origin` says
-    /// whether mailtide saved it). Precedes its message's entries.
-    DraftSaved {
-        /// The draft.
-        draft_id: DraftId,
-        /// Its current message.
-        message_id: MessageId,
-        /// That message's thread.
-        thread_id: ThreadId,
-        /// Who saved it.
-        origin: DraftOrigin,
-    },
-    /// A draft left the index.
-    DraftRemoved {
-        /// The draft.
-        draft_id: DraftId,
-        /// The message it last held.
-        last_message_id: MessageId,
-        /// Why.
-        reason: RemovedReason,
-    },
-    /// The public state of a raw submission changed.
-    SubmissionChanged {
-        /// The submission as of this transition.
-        submission: crate::submission::Submission,
-    },
-    /// A draft was sent: this is the message that left (a new id, in
-    /// whatever thread Gmail put it).
-    DraftSent {
-        /// The draft.
-        draft_id: DraftId,
-        /// The sent message.
-        message_id: MessageId,
-        /// Its thread.
-        thread_id: ThreadId,
-    },
-}
-
-impl Change {
-    /// The message it is about, if any.
-    #[must_use]
-    pub fn message(&self) -> Option<&MessageId> {
-        match self {
-            Self::MessageDiscovered { id, .. }
-            | Self::MessageImported { id, .. }
-            | Self::LabelsChanged { id, .. }
-            | Self::OverlayChanged { id, .. }
-            | Self::MessageDeleted { id, .. }
-            | Self::FactsRefreshed { id, .. } => Some(id),
-            Self::LabelDefinitionsChanged
-            | Self::DraftSaved { .. }
-            | Self::DraftRemoved { .. }
-            | Self::DraftSent { .. }
-            | Self::SubmissionChanged { .. } => None,
-        }
-    }
-}
-
-/// One change in the feed, with its stable identity: the state (commit) it
-/// was recorded in and its position there. Replays repeat identities, so a
-/// consumer that records the identities it processed can deduplicate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangeEntry {
-    /// The commit that recorded it.
-    pub state: StateSeq,
-    /// Its position within that commit.
-    pub index: u32,
-    /// What changed.
-    pub change: Change,
-    /// For a [`Change::MessageImported`] or [`Change::FactsRefreshed`]
-    /// entry, the content the mirror stores for its message now (where the
-    /// raw content is, its header facts and its message facts), so a
-    /// consumer needs no second read. Read with the feed, not kept in the
-    /// log: entries recorded before it existed carry it too, and an import
-    /// entry shows facts refreshed since. `None` once the message is
-    /// deleted, and for every other kind.
-    pub content: Option<StoredContent>,
-}
-
-/// What reading the change feed produced.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChangeFeed {
-    /// The changes after the requested state.
-    Page(ChangePage),
-    /// The requested state was compacted away: changes from `oldest` on are
-    /// kept. Rebuild from the mirror (`message_ids` + `messages`), then
-    /// follow the feed from the account's current state.
-    TooOld {
-        /// The account's generation.
-        generation: u64,
-        /// The oldest state the feed can still continue from.
-        oldest: StateSeq,
-    },
-}
-
-/// One page of changes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangePage {
-    /// The account's generation (see [`FeedPosition`]).
-    pub generation: u64,
-    /// The log's newest position.
-    pub head: StateSeq,
-    /// Changes after the requested position, oldest first: at most the
-    /// page's limit, whole commits unless one commit alone is larger (see
-    /// [`cut_page`]).
-    pub changes: Vec<ChangeEntry>,
-    /// The position to ask from next: the last entry returned (the whole
-    /// commit when it was the commit's last), or the requested position
-    /// when the page is empty.
-    pub next: FeedCursor,
-    /// Whether more changes are waiting.
-    pub has_more: bool,
 }

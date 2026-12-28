@@ -6,7 +6,7 @@ members = ["crates/*"]
 license = "MIT OR Apache-2.0"
 version = "0.5.1"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 repository = "https://github.com/denismaciel/mailtide"
 authors = ["Denis Maciel <denispmaciel@gmail.com>"]
 
@@ -42,3 +42,4 @@ assert_is_empty = "allow"
 [profile.release]
 lto = "thin"
 strip = "symbols"
+trim-paths = "object"

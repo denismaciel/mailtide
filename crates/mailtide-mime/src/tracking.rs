@@ -66,15 +66,13 @@ fn tracking_fields(raw: &[u8]) -> impl Iterator<Item = Vec<u8>> {
             continue;
         }
         active = false;
-        if let Some(colon) = line.iter().position(|&byte| byte == b':') {
-            let (name, rest) = line.split_at(colon);
-            if name
+        if let Some((name, value)) = line.split_once(|&byte| byte == b':')
+            && name
                 .trim_ascii()
                 .eq_ignore_ascii_case(TRACKING_HEADER.as_bytes())
-            {
-                values.push(rest.get(1..).unwrap_or_default().to_vec());
-                active = true;
-            }
+        {
+            values.push(value.to_vec());
+            active = true;
         }
     }
     values.into_iter()

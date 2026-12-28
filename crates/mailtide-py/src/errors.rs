@@ -82,7 +82,7 @@ create_exception!(
     _core,
     DraftNotFound,
     MailtideError,
-    "Gmail has no such draft (deleted or sent), or, for send_draft, the draft index does not know it."
+    "Gmail has no such draft (deleted or sent), or, for `send_draft`, the draft index does not know it."
 );
 create_exception!(
     _core,
@@ -118,7 +118,7 @@ create_exception!(
     _core,
     SendUnconfirmed,
     MailtideError,
-    "A send's answer was lost and the draft is gone: it was sent at most once. A DraftSent or DraftRemoved(send_unconfirmed) feed entry settles it."
+    "A send's answer was lost and the draft is gone: it was sent at most once. A `DraftSent` or `DraftRemoved(send_unconfirmed)` feed entry settles it."
 );
 create_exception!(
     _core,
@@ -154,7 +154,7 @@ create_exception!(
     _core,
     PartTooLarge,
     MailtideError,
-    "The part is larger than max_bytes; refused before any read. Stream it with open_part."
+    "The part is larger than `max_bytes`; refused before any read. Stream it with `open_part`."
 );
 create_exception!(
     _core,
@@ -166,7 +166,7 @@ create_exception!(
     _core,
     ComposeError,
     PyValueError,
-    "compose_message refused its input: `field`, `index` (the entry of a list field, or None) and `reason` say where and why. The message never holds the offending value."
+    "`compose_message` refused its input: `field`, `index` (the entry of a list field, or None) and `reason` say where and why. The message never holds the offending value."
 );
 create_exception!(
     _core,
@@ -184,7 +184,7 @@ create_exception!(
     _core,
     InvalidPageToken,
     MailtideError,
-    "The page token was not issued by mailtide for this very search (account, scope, query, label ids, include_spam_trash and limit); nothing was sent."
+    "The page token was not issued by mailtide for this very search (account, scope, query, label ids, `include_spam_trash` and limit); nothing was sent."
 );
 create_exception!(
     _core,
@@ -244,7 +244,7 @@ create_exception!(
     _core,
     PurgeScopeRequired,
     MailtideError,
-    "The token lacks https://mail.google.com/, the only scope Gmail's deletes accept. Nothing was deleted, nothing was trashed instead, and the account keeps syncing."
+    "The token lacks <https://mail.google.com/>, the only scope Gmail's deletes accept. Nothing was deleted, nothing was trashed instead, and the account keeps syncing."
 );
 create_exception!(
     _core,

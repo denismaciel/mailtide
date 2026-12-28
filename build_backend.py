@@ -63,7 +63,10 @@ def _native():
     rust_cfg = ["rustc", "--print", "cfg"]
     if env.get("CARGO_BUILD_TARGET"):
         rust_cfg += ["--target", env["CARGO_BUILD_TARGET"]]
-    if 'target_env="musl"' in subprocess.check_output(rust_cfg, env=env, text=True).splitlines():
+    if (
+        'target_env="musl"'
+        in subprocess.check_output(rust_cfg, cwd=ROOT, env=env, text=True).splitlines()
+    ):
         _append_rustflags(env, "-Ctarget-feature=-crt-static")
     if sys.platform == "darwin":
         # Python C-API symbols are resolved dynamically by the host interpreter.
