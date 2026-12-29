@@ -297,6 +297,10 @@ fn draft_cases<S: Store>() -> Vec<(&'static str, CaseFn<S>)> {
             "drafts_for_threads returns matching drafts in id order with Message-ID",
             |s| Box::pin(drafts_for_threads_lookup(s)),
         ),
+        (
+            "send end changed clears or refreshes stale tracking_id across stores",
+            |s| Box::pin(draft_send_end_changed_tracking_id(s)),
+        ),
     ]
 }
 
@@ -4420,6 +4424,7 @@ async fn draft_rows<S: Store>(store: &S) -> Result<(), String> {
         claimed_at: Timestamp(3),
         grace: std::time::Duration::from_hours(1),
         every: std::time::Duration::from_mins(15),
+        history_synced_at: None,
     })];
     apply(store, &stale).await?;
     let views = draft_views(store).await?;
@@ -4587,6 +4592,7 @@ async fn draft_refresh_job<S: Store>(store: &S) -> Result<(), String> {
         claimed_at: Timestamp(5),
         grace: std::time::Duration::from_hours(1),
         every: std::time::Duration::from_mins(15),
+        history_synced_at: None,
     })];
     done.account_ops = vec![mailtide::commit::AccountOp::SetDraftsRefreshedAt(
         Timestamp(25_000),
@@ -4614,6 +4620,7 @@ async fn draft_refresh_job<S: Store>(store: &S) -> Result<(), String> {
         claimed_at: Timestamp(20_000),
         grace: std::time::Duration::from_hours(1),
         every: std::time::Duration::from_mins(15),
+        history_synced_at: None,
     })];
     done.account_ops = vec![mailtide::commit::AccountOp::SetDraftsRefreshedAt(
         Timestamp(20_000),
@@ -4626,6 +4633,83 @@ async fn draft_refresh_job<S: Store>(store: &S) -> Result<(), String> {
         snapshot.drafts_refreshed_at == Some(Timestamp(20_000)),
         "the applied listing time survives, and the stale one did not advance it",
     )
+}
+
+async fn draft_send_end_changed_tracking_id<S: Store>(store: &S) -> Result<(), String> {
+    use mailtide::drafts::{DraftRecorded, DraftWrite, SendEnd};
+    use mailtide::ids::DraftId;
+    let snapshot = claim(store).await?;
+    let mut c = commit(&snapshot, 0);
+    let mut m2 = import("m2", &["DRAFT"], 5);
+    if let MessageOp::MarkImported {
+        facts: Some(facts), ..
+    } = &mut m2
+    {
+        facts.tracking_id = None;
+    }
+    let mut m3 = import("m3", &["DRAFT"], 6);
+    if let MessageOp::MarkImported {
+        facts: Some(facts), ..
+    } = &mut m3
+    {
+        facts.tracking_id = Some("tok-new-0123456789".into());
+    }
+    c.messages = vec![m2, m3];
+    apply(store, &c).await?;
+
+    record(
+        store,
+        &DraftWrite::Saved {
+            draft: listed("r1", "m1"),
+            tracking_id: TRACKING.into(),
+            created: true,
+        },
+        10,
+    )
+    .await?;
+
+    for (msg, expected, at, retry_at) in [
+        ("m2", None, 100, 60_000),
+        ("m3", Some("tok-new-0123456789"), 200, 120_000),
+        ("m4", None, 300, 180_000),
+    ] {
+        let DraftRecorded::Started { draft: row, .. } = record(
+            store,
+            &DraftWrite::BeginSend {
+                draft: DraftId("r1".into()),
+                retry_at: Timestamp(retry_at),
+            },
+            at,
+        )
+        .await?
+        else {
+            return Err(format!("expected begin_send to start for {msg}"));
+        };
+        let started = row.state.attempt().expect("attempt").started;
+        record(
+            store,
+            &DraftWrite::EndSend {
+                draft: DraftId("r1".into()),
+                started,
+                end: SendEnd::Changed {
+                    message: MessageId(msg.into()),
+                    thread_id: ThreadId("t1".into()),
+                },
+            },
+            at + 10,
+        )
+        .await?;
+        let view = store
+            .draft(&account(), &DraftId("r1".into()))
+            .await
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or_else(|| "missing r1".to_string())?;
+        expect(
+            view.tracking_id.as_deref() == expected,
+            &format!("tracking_id mismatch for {msg}: expected {expected:?}, got {view:?}"),
+        )?;
+    }
+    Ok(())
 }
 
 async fn submissions<S: Store>(store: &S) -> Result<(), String> {

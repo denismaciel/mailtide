@@ -230,6 +230,16 @@ impl AccountMirror {
             return DraftRecorded::TokenConflict;
         }
         let (outcome, effects) = drafts::record(&mut self.drafts, write, now, self.record.cursor);
+        if matches!(
+            write,
+            DraftWrite::EndSend {
+                end: SendEnd::Changed { .. },
+                ..
+            }
+        ) && outcome == DraftRecorded::Done
+        {
+            self.tokens_from_imports();
+        }
         if matches!(outcome, DraftRecorded::Started { .. })
             && let Some((token, owner)) = reservation
         {

@@ -16,7 +16,12 @@ use super::{AfterCommit, Engine, Stopped, Waiting};
 impl Engine {
     // ------------------------------------------------------------ outcomes
 
-    pub(super) fn on_applied(&mut self, commit: CommitId, now: Timestamp) -> Vec<Command> {
+    pub(super) fn on_applied(
+        &mut self,
+        commit: CommitId,
+        skipped: u32,
+        now: Timestamp,
+    ) -> Vec<Command> {
         let Some(after) = self.after.remove(&commit) else {
             return Vec::new();
         };
@@ -38,9 +43,9 @@ impl Engine {
             AfterCommit::ReconcileDone(cursor) => {
                 self.state.sync = SyncState::Live;
                 self.adopt_cursor(cursor, now);
-                self.abandon_active_audit();
+                self.abandon_active_audit(now);
                 let mut out = vec![self.status_command(), self.schedule_jobs(now)];
-                out.extend(self.request_pass());
+                out.extend(self.request_pass(now));
                 // The reconciliation enqueued a listing of its own (the
                 // store's rule); the periodic one follows from it.
                 out.extend(self.pump_drafts(now));
@@ -66,7 +71,18 @@ impl Engine {
             }
             AfterCommit::Action => self.claim_jobs(now),
             AfterCommit::Bookkeeping => Vec::new(),
-            AfterCommit::Listing => self.listing_ended(now),
+            AfterCommit::Listing {
+                listed,
+                listed_at,
+                reconcile_labels,
+                unproved,
+            } => {
+                if skipped > 0 {
+                    self.listing_fenced(reconcile_labels.is_some(), now)
+                } else {
+                    self.listing_applied(listed, listed_at, reconcile_labels, &unproved, now)
+                }
+            }
         }
     }
 
@@ -163,10 +179,10 @@ impl Engine {
                 | Waiting::Listing),
             ) => {
                 self.pass = None;
-                let mut out = vec![self.schedule(TimerKind::Poll, until)];
+                let at = self.delay_sync_until(until);
+                let mut out = vec![self.schedule(TimerKind::Poll, at)];
                 if waiting == Waiting::Labels {
                     self.label_listing_failed();
-                    self.reconcile_not_before = Some(until);
                     out.extend(self.listing_ended(now));
                 }
                 out
@@ -404,9 +420,9 @@ impl Engine {
                 self.pass = None;
                 self.sync_failures += 1;
                 let at = self.backoff.next(self.sync_failures, failure, now, seed);
+                let at = self.delay_sync_until(at);
                 if waiting == Waiting::Labels {
                     self.label_listing_failed();
-                    self.reconcile_not_before = Some(at);
                 }
                 vec![self.schedule(TimerKind::Poll, at)]
             }

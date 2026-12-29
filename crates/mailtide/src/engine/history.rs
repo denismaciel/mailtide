@@ -14,7 +14,7 @@ use super::{AfterCommit, Engine, HistoryPass, Waiting};
 impl Engine {
     // ------------------------------------------------------------ history
 
-    pub(super) fn request_pass(&mut self) -> Vec<Command> {
+    pub(super) fn request_pass(&mut self, now: Timestamp) -> Vec<Command> {
         if self.busy_syncing() {
             self.follow_up = true;
             return Vec::new();
@@ -24,6 +24,7 @@ impl Engine {
         };
         self.pass = Some(HistoryPass {
             start,
+            started_at: now,
             last_token: None,
         });
         self.follow_up = false;
@@ -106,6 +107,9 @@ impl Engine {
             .last_activity
             .is_none_or(|t| now.since(t) >= self.config.idle_after);
         self.state.last_activity = Some(now);
+        if self.sync_not_before.is_some_and(|at| at > now) {
+            return Vec::new();
+        }
         if was_idle {
             let poll = self.next_poll(now);
             vec![self.schedule(TimerKind::Poll, poll)]
@@ -137,11 +141,15 @@ impl Engine {
             )];
         }
         self.pass = None;
+        self.history_synced_at = Some(
+            self.history_synced_at
+                .map_or(pass.started_at, |t| t.max(pass.started_at)),
+        );
         let behind = matches!((self.notified, self.state.cursor), (Some(n), Some(c)) if n > c);
         let mut out = vec![self.schedule_jobs(now)];
         if self.follow_up || behind {
             self.follow_up = false;
-            out.extend(self.request_pass());
+            out.extend(self.request_pass(now));
         }
         out
     }

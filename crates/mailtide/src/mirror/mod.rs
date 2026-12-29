@@ -530,6 +530,34 @@ impl AccountMirror {
         }
     }
 
+    fn apply_labels_and_account_ops(&mut self, commit: &Commit, seq: StateSeq) -> u32 {
+        let mut skipped = 0;
+        let mut labels_applied = false;
+        let mut replace_all_skipped = false;
+        for op in &commit.labels {
+            if self.apply_label(op, seq) {
+                labels_applied = true;
+            } else {
+                skipped += 1;
+                if matches!(op, crate::commit::LabelOp::ReplaceAll { .. }) {
+                    replace_all_skipped = true;
+                }
+            }
+        }
+        for op in &commit.account_ops {
+            if matches!(op, AccountOp::SetDraftsRefreshedAt(_)) && !commit.drafts.is_empty() {
+                continue;
+            }
+            if matches!(op, AccountOp::SetLabelsRefreshedAt(_))
+                && (replace_all_skipped || (!commit.labels.is_empty() && !labels_applied))
+            {
+                continue;
+            }
+            self.apply_account_op(op);
+        }
+        skipped
+    }
+
     fn apply_unguarded(&mut self, commit: &Commit) -> u32 {
         self.seq = StateSeq(self.seq.0 + 1);
         let seq = self.seq;
@@ -545,16 +573,7 @@ impl AccountMirror {
         if let Some(cursor) = &commit.cursor {
             self.record.cursor = Some(cursor.to);
         }
-        for op in &commit.labels {
-            self.apply_label(op, seq);
-        }
-        for op in &commit.account_ops {
-            if matches!(op, AccountOp::SetDraftsRefreshedAt(_)) && !commit.drafts.is_empty() {
-                continue;
-            }
-            self.apply_account_op(op);
-        }
-        let mut skipped = 0;
+        let mut skipped = self.apply_labels_and_account_ops(commit, seq);
         for op in &commit.messages {
             let before = message_op_id(op).and_then(|id| self.messages.get(id));
             let existed = before.is_some();

@@ -27,8 +27,8 @@ impl Engine {
                 detail: "history expired again".into(),
             };
             let seed = self.jitter_seed();
-            self.reconcile_not_before =
-                Some(self.backoff.next(self.expiries_in_row, &failure, now, seed));
+            let at = self.backoff.next(self.expiries_in_row, &failure, now, seed);
+            self.delay_sync_until(at);
         }
         self.begin_reconcile(ReconcileReason::HistoryExpired, now)
     }
@@ -56,7 +56,7 @@ impl Engine {
             sync,
             SyncState::Reconciling(_) | SyncState::Bootstrapping(_)
         ) {
-            self.abandon_active_audit();
+            self.abandon_active_audit(now);
         }
         self.state.sync = sync.clone();
         let mut commit = self.commit(now, Priority::Backfill);
@@ -67,13 +67,24 @@ impl Engine {
     /// Abandon an active audit (`Listing` or `Sweep`) across reconciliation so
     /// stale page tokens and `mailtide_audit_seen` rows are cleaned up instead
     /// of resumed against the rebuilt mirror.
-    pub(super) fn abandon_active_audit(&mut self) {
-        if matches!(
+    pub(super) fn abandon_active_audit(&mut self, now: Timestamp) {
+        let dropped_page = self.waiting.values().any(|w| *w == Waiting::AuditPage);
+        self.waiting.retain(|_, w| *w != Waiting::AuditPage);
+        let abandoned = matches!(
             self.state.audit_progress,
             Some(AuditProgress::Listing(_) | AuditProgress::Sweep(_))
-        ) {
+        );
+        if abandoned {
             self.state.audit_progress = Some(audit::cleanup(false));
             self.state.audit_schedule.pages_left = None;
+        }
+        if dropped_page || abandoned {
+            let store_in_flight = self.waiting.values().any(|w| *w == Waiting::AuditStore);
+            if self.audit.attempted && self.audit.next_run.is_none() && !store_in_flight {
+                self.audit.attempted = false;
+            } else if abandoned && self.audit.attempted {
+                self.audit.next_run = Some(self.audit.next_run.map_or(now, |at| at.min(now)));
+            }
         }
     }
 
@@ -92,11 +103,11 @@ impl Engine {
         progress: &ReconcileProgress,
         now: Timestamp,
     ) -> Vec<Command> {
-        if let Some(not_before) = self.reconcile_not_before {
+        if let Some(not_before) = self.sync_not_before {
             if now < not_before {
                 return vec![self.schedule(TimerKind::Poll, not_before)];
             }
-            self.reconcile_not_before = None;
+            self.sync_not_before = None;
         }
         match &progress.step {
             ReconcileStep::CaptureBaseline => {

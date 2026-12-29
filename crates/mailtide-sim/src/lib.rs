@@ -2490,7 +2490,10 @@ impl Sim {
             return;
         }
         let kind = match outcome {
-            CommitOutcome::Applied { .. } => EventKind::CommitApplied { commit: commit.id },
+            CommitOutcome::Applied { skipped, .. } => EventKind::CommitApplied {
+                commit: commit.id,
+                skipped,
+            },
             CommitOutcome::Rejected(reason) => EventKind::CommitRejected {
                 commit: commit.id,
                 reason,

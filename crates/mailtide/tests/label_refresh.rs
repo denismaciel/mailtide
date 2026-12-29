@@ -222,9 +222,10 @@ impl Host {
                     let outcome = self.mirror.apply(&commit);
                     self.commits.push(*commit.clone());
                     Some(match outcome {
-                        CommitOutcome::Applied { .. } => {
-                            EventKind::CommitApplied { commit: commit.id }
-                        }
+                        CommitOutcome::Applied { skipped, .. } => EventKind::CommitApplied {
+                            commit: commit.id,
+                            skipped,
+                        },
                         CommitOutcome::Rejected(reason) => EventKind::CommitRejected {
                             commit: commit.id,
                             reason,
@@ -833,4 +834,61 @@ fn refresh_checks_at_most_fifty_omissions_in_definition_order() {
             .iter()
             .any(|label| label.id.0 == "Label_1")
     );
+}
+
+#[test]
+fn fenced_or_incomplete_replace_all_does_not_advance_labels_refreshed_at() {
+    let mut mirror = AccountMirror::new(account(), 1);
+    mirror.claim(ENGINE_VERSION).expect("current version");
+    mirror.record_label(&LabelOp::Upsert(label("Label_2", "Work")));
+    assert_eq!(mirror.record.label_generation, 1);
+    assert_eq!(mirror.record.labels_refreshed_at, None);
+
+    // Generation mismatch: fenced out, must skip SetLabelsRefreshedAt and count skipped.
+    let mut fenced = commit(&mirror);
+    fenced.labels = vec![LabelOp::ReplaceAll {
+        labels: stored_labels(),
+        generation: 0,
+        removed: set([]),
+        at: Timestamp(LISTED),
+    }];
+    fenced.account_ops = vec![AccountOp::SetLabelsRefreshedAt(Timestamp(LISTED))];
+    assert!(matches!(
+        mirror.apply(&fenced),
+        CommitOutcome::Applied { skipped: 1, .. }
+    ));
+    assert_eq!(mirror.record.labels_refreshed_at, None);
+
+    // Incomplete listing (missing UNREAD) at matching generation: also fenced out.
+    let mut incomplete = commit(&mirror);
+    incomplete.labels = vec![LabelOp::ReplaceAll {
+        labels: vec![label("INBOX", "INBOX")],
+        generation: 1,
+        removed: set([]),
+        at: Timestamp(LISTED),
+    }];
+    incomplete.account_ops = vec![AccountOp::SetLabelsRefreshedAt(Timestamp(LISTED))];
+    assert!(matches!(
+        mirror.apply(&incomplete),
+        CommitOutcome::Applied { skipped: 1, .. }
+    ));
+    assert_eq!(mirror.record.labels_refreshed_at, None);
+
+    // Mixed commit (Upsert applied + ReplaceAll fenced out): must still skip SetLabelsRefreshedAt.
+    let mut mixed = commit(&mirror);
+    mixed.labels = vec![
+        LabelOp::Upsert(label("Label_3", "Receipts")),
+        LabelOp::ReplaceAll {
+            labels: stored_labels(),
+            generation: 0,
+            removed: set([]),
+            at: Timestamp(LISTED),
+        },
+    ];
+    mixed.account_ops = vec![AccountOp::SetLabelsRefreshedAt(Timestamp(LISTED))];
+    assert!(matches!(
+        mirror.apply(&mixed),
+        CommitOutcome::Applied { skipped: 1, .. }
+    ));
+    assert_eq!(mirror.record.labels_refreshed_at, None);
 }

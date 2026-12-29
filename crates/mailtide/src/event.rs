@@ -129,6 +129,8 @@ pub enum EventKind {
     CommitApplied {
         /// The commit.
         commit: CommitId,
+        /// Conditional operations that were skipped.
+        skipped: u32,
     },
     /// The store claimed due jobs for this engine.
     JobsClaimed {

@@ -155,7 +155,10 @@ fn the_draft_index_is_refreshed_at_most_every_fifteen_minutes_while_live() {
     );
     let applied = engine.handle(Event {
         now: due,
-        kind: EventKind::CommitApplied { commit: commit.id },
+        kind: EventKind::CommitApplied {
+            commit: commit.id,
+            skipped: 0,
+        },
     });
     assert_eq!(drafts_timer(&applied), Some(due.plus(every)));
     assert_eq!(engine.state.drafts_refreshed_at, Some(due));
@@ -406,8 +409,11 @@ impl Driven {
         while let Some(command) = queue.pop_front() {
             let answer = match &command.kind {
                 CommandKind::Commit(commit) => Some(event(match self.mirror.apply(commit) {
-                    crate::commit::CommitOutcome::Applied { .. } => {
-                        EventKind::CommitApplied { commit: commit.id }
+                    crate::commit::CommitOutcome::Applied { skipped, .. } => {
+                        EventKind::CommitApplied {
+                            commit: commit.id,
+                            skipped,
+                        }
                     }
                     crate::commit::CommitOutcome::Rejected(reason) => EventKind::CommitRejected {
                         commit: commit.id,
@@ -1059,7 +1065,10 @@ fn history_page_commits_ops_and_cursor_then_adopts_on_apply() {
         Some(HistoryId(100)),
         "not adopted before apply"
     );
-    let _ = engine.handle(event(EventKind::CommitApplied { commit: commit.id }));
+    let _ = engine.handle(event(EventKind::CommitApplied {
+        commit: commit.id,
+        skipped: 0,
+    }));
     assert_eq!(engine.status().cursor, Some(HistoryId(105)));
 }
 
@@ -1137,7 +1146,10 @@ fn a_reconciliation_listing_supersedes_a_refresh_in_flight() {
         .id;
     let commit = first_commit(engine.handle(event(EventKind::HistoryExpired { command })))
         .expect("lifecycle commit");
-    let reconciling = engine.handle(event(EventKind::CommitApplied { commit: commit.id }));
+    let reconciling = engine.handle(event(EventKind::CommitApplied {
+        commit: commit.id,
+        skipped: 0,
+    }));
     let reconcile = listing(&reconciling).expect("reconciliation lists the labels");
     let defined = |names: &[&str]| -> Vec<Label> {
         names
@@ -1393,7 +1405,7 @@ fn an_oversized_audit_page_is_never_applied() {
 fn an_audit_waits_for_the_live_history_pass() {
     let mut engine = live(100);
     let now = Timestamp(0);
-    let history = engine.request_pass().remove(0);
+    let history = engine.request_pass(now).remove(0);
     assert!(engine.on_timer(TimerKind::Audit, now).is_empty());
     let done = engine.on_history(
         history.id,
@@ -1728,7 +1740,10 @@ fn send_submissions_permanent_or_missing_failure_releases_job_slot() {
 
         let _ = engine.handle(Event {
             now,
-            kind: EventKind::CommitApplied { commit: commit.id },
+            kind: EventKind::CommitApplied {
+                commit: commit.id,
+                skipped: 0,
+            },
         });
         assert_eq!(engine.running_jobs, 0, "job slot must not leak");
     }
@@ -1840,7 +1855,10 @@ fn reconciling_abandons_active_audit_to_cleanup() {
     let commit = first_commit(done).expect("finish reconcile commit");
     let _ = engine.handle(Event {
         now,
-        kind: EventKind::CommitApplied { commit: commit.id },
+        kind: EventKind::CommitApplied {
+            commit: commit.id,
+            skipped: 0,
+        },
     });
     assert_eq!(
         engine.state.audit_progress,
@@ -1870,4 +1888,919 @@ fn attempt_masks_sequence_to_lower_32_bits() {
     engine.state.epoch = Epoch(5);
     engine.next_attempt = 0x1_0000_0007;
     assert_eq!(engine.attempt(), AttemptId((5 << 32) | 7));
+}
+
+#[test]
+fn fenced_label_listing_keeps_delivery_parked_and_schedules_replacement_listing() {
+    use crate::gmail::{Label, LabelKind};
+    let mut driven = Driven::new(
+        &["INBOX", "UNREAD", "Label_1"],
+        vec![add_labels(&["Label_1"])],
+    );
+    driven.refuse();
+    assert!(driven.has(&GmailRequest::ListLabels));
+    assert_eq!(driven.mirror.record.labels_refreshed_at, None);
+    assert_eq!(driven.engine.state.labels_refreshed_at, None);
+
+    // Local label write bumps label_generation while ListLabels(before_gen) is in flight.
+    let before_gen = driven.mirror.record.label_generation;
+    driven.mirror.record_label(&LabelOp::Upsert(Label::plain(
+        LabelId("Label_2".into()),
+        "Label_2",
+        LabelKind::User,
+    )));
+    assert_eq!(driven.mirror.record.label_generation, before_gen + 1);
+
+    // Stale listing (before_gen) omits Label_1 and completes its 404 proof, then gets fenced out.
+    let at = driven
+        .requests
+        .iter()
+        .position(|(_, r)| *r == GmailRequest::ListLabels)
+        .expect("in-flight listing");
+    let (list_cmd, _) = driven.requests.remove(at);
+    let answer = driven.engine.handle(event(EventKind::LabelsListed {
+        command: list_cmd,
+        labels: vec![
+            Label::plain(LabelId("INBOX".into()), "INBOX", LabelKind::System),
+            Label::plain(LabelId("UNREAD".into()), "UNREAD", LabelKind::System),
+        ],
+        generation: before_gen,
+        stored_user_labels: vec![LabelId("Label_1".into())],
+    }));
+    driven.settle(answer);
+    let proof_at = driven
+        .requests
+        .iter()
+        .position(|(_, r)| {
+            *r == GmailRequest::GetLabel {
+                id: LabelId("Label_1".into()),
+            }
+        })
+        .expect("proof lookup");
+    let (proof_cmd, _) = driven.requests.remove(proof_at);
+    let proved = driven.engine.handle(event(EventKind::RequestFailed {
+        command: proof_cmd,
+        failure: Failure::NotFound,
+    }));
+    driven.settle(proved);
+
+    assert_eq!(driven.mirror.record.labels_refreshed_at, None);
+    assert_eq!(driven.engine.state.labels_refreshed_at, None);
+    assert!(
+        driven.has(&GmailRequest::ListLabels),
+        "fenced listing must schedule a prompt replacement ListLabels"
+    );
+    assert!(
+        !driven
+            .requests
+            .iter()
+            .any(|(_, r)| matches!(r, GmailRequest::Modify(_))),
+        "parked delivery must not retry before fresh listing applies"
+    );
+    assert_eq!(driven.intents(), [("Label_1", false)]);
+
+    // Replacement listing at gen=1 drops Label_1 and clears the parked intent cleanly.
+    driven.list(&["INBOX", "Label_2"]);
+    assert!(driven.mirror.intents.is_empty());
+    assert!(driven.mirror.record.labels_refreshed_at.is_some());
+    assert_eq!(
+        driven.engine.state.labels_refreshed_at,
+        driven.mirror.record.labels_refreshed_at
+    );
+}
+
+#[test]
+fn transient_label_proof_failure_does_not_permanently_block_parked_delivery() {
+    let mut driven = Driven::new(
+        &["INBOX", "UNREAD", "Label_1"],
+        vec![add_labels(&["Label_1"])],
+    );
+    driven.refuse();
+    driven.answer_labels(["INBOX", "UNREAD"]);
+    let proof_at = driven
+        .requests
+        .iter()
+        .position(|(_, r)| {
+            *r == GmailRequest::GetLabel {
+                id: LabelId("Label_1".into()),
+            }
+        })
+        .expect("proof lookup");
+    let (proof_cmd, _) = driven.requests.remove(proof_at);
+    let failed = driven.engine.handle(event(EventKind::RequestFailed {
+        command: proof_cmd,
+        failure: Failure::Retryable(RetryableFailure {
+            class: Retryable::Transient,
+            retry_after: None,
+            detail: "503".into(),
+        }),
+    }));
+    driven.settle(failed);
+    assert_eq!(driven.intents(), [("Label_1", false)]);
+
+    // Retrying the delivery gets 400 again: because GetLabel(Label_1) failed
+    // transiently without proving Label_1 exists, it must NOT permanently block.
+    driven.refuse();
+    assert_eq!(
+        driven.intents(),
+        [("Label_1", false)],
+        "unproved transient GetLabel failure must not permanently block parked intent"
+    );
+    assert!(driven.has(&GmailRequest::ListLabels));
+
+    // A fresh listing whose GetLabel(Label_1) returns 404 drops the intent cleanly.
+    driven.list(&["INBOX"]);
+    assert!(driven.mirror.intents.is_empty());
+}
+
+fn find_gmail_cmd(commands: &[Command], matches: impl Fn(&GmailRequest) -> bool) -> CommandId {
+    commands
+        .iter()
+        .find_map(|c| match &c.kind {
+            CommandKind::Gmail(call) if matches(&call.request) => Some(c.id),
+            _ => None,
+        })
+        .expect("matching gmail command")
+}
+
+fn apply_commit_cmd(engine: &mut Engine, commands: Vec<Command>, now: Timestamp) -> Vec<Command> {
+    let commit = first_commit(commands).expect("commit");
+    engine.handle(Event {
+        now,
+        kind: EventKind::CommitApplied {
+            commit: commit.id,
+            skipped: 0,
+        },
+    })
+}
+
+fn handle_and_apply(engine: &mut Engine, now: Timestamp, kind: EventKind) -> Vec<Command> {
+    let commands = engine.handle(Event { now, kind });
+    apply_commit_cmd(engine, commands, now)
+}
+
+fn core_labels() -> Vec<crate::gmail::Label> {
+    use crate::gmail::{Label, LabelKind};
+    vec![
+        Label::plain(LabelId("INBOX".into()), "INBOX", LabelKind::System),
+        Label::plain(LabelId("UNREAD".into()), "UNREAD", LabelKind::System),
+    ]
+}
+
+fn start_reconcile_to_profile(engine: &mut Engine, now: Timestamp) -> CommandId {
+    let hist_cmd = find_gmail_cmd(
+        &engine.handle(Event {
+            now,
+            kind: EventKind::PushReceived {
+                history_id: HistoryId(105),
+            },
+        }),
+        |r| matches!(r, GmailRequest::ListHistory { .. }),
+    );
+    let recon_cmds = handle_and_apply(engine, now, EventKind::HistoryExpired { command: hist_cmd });
+    let list_labels_cmd = find_gmail_cmd(&recon_cmds, |r| *r == GmailRequest::ListLabels);
+    let after_labels = handle_and_apply(
+        engine,
+        now,
+        EventKind::LabelsListed {
+            command: list_labels_cmd,
+            labels: core_labels(),
+            generation: 0,
+            stored_user_labels: Vec::new(),
+        },
+    );
+    find_gmail_cmd(&after_labels, |r| *r == GmailRequest::GetProfile)
+}
+
+fn seed_unconfirmed_draft_mirror() -> crate::mirror::AccountMirror {
+    use crate::drafts::{DraftRecorded, DraftWrite, ListedDraft, SendEnd};
+    use crate::ids::DraftId;
+
+    let mut mirror = crate::mirror::AccountMirror::new(AccountId("alice@example.com".into()), 1);
+    mirror.claim(ENGINE_VERSION).expect("claim");
+    let seed = Commit {
+        id: CommitId {
+            epoch: mirror.record.epoch,
+            seq: 1,
+        },
+        account: mirror.account.clone(),
+        epoch: mirror.record.epoch,
+        account_generation: mirror.record.generation,
+        engine_version: ENGINE_VERSION,
+        cursor: Some(CursorMove {
+            expected: None,
+            to: HistoryId(100),
+        }),
+        claim: None,
+        sync: Some(SyncState::Live),
+        messages: Vec::new(),
+        labels: Vec::new(),
+        account_ops: Vec::new(),
+        job_plan: JobPlan {
+            priority: Priority::Live,
+            import_due_at: Timestamp(0),
+            draft_import_due_at: Timestamp(0),
+            verify_due_at: Timestamp(0),
+            cleanup_due_at: Timestamp(0),
+            deliver_due_at: Timestamp(0),
+            confirm_due_at: Timestamp(0),
+            draft_refresh_due_at: Timestamp(0),
+        },
+        jobs: Vec::new(),
+        intents: Vec::new(),
+        drafts: Vec::new(),
+    };
+    assert!(matches!(
+        mirror.apply(&seed),
+        crate::commit::CommitOutcome::Applied { .. }
+    ));
+    mirror.record_draft(
+        &DraftWrite::Saved {
+            draft: ListedDraft {
+                id: DraftId("r1".into()),
+                message: MessageId("m1".into()),
+                thread_id: crate::ids::ThreadId("t1".into()),
+            },
+            tracking_id: "tok-0123456789ab".into(),
+            created: true,
+        },
+        Timestamp(1),
+    );
+    let DraftRecorded::Started { draft: row, .. } = mirror.record_draft(
+        &DraftWrite::BeginSend {
+            draft: DraftId("r1".into()),
+            retry_at: Timestamp(61_000),
+        },
+        Timestamp(1_000),
+    ) else {
+        panic!("started");
+    };
+    let started = row.state.attempt().expect("attempt").started;
+    assert_eq!(
+        mirror.record_draft(
+            &DraftWrite::EndSend {
+                draft: DraftId("r1".into()),
+                started,
+                end: SendEnd::Unconfirmed,
+            },
+            Timestamp(61_500),
+        ),
+        DraftRecorded::Done
+    );
+    mirror
+}
+
+fn run_empty_drafts_refresh(
+    mirror: &mut crate::mirror::AccountMirror,
+    engine: &mut Engine,
+    at: Timestamp,
+    attempt: u64,
+) {
+    use crate::drafts::DraftWrite;
+
+    mirror.record_draft(&DraftWrite::Refresh { at }, at);
+    let claim_cmds = engine.claim_jobs(at);
+    let claimed_jobs = mirror
+        .claim_jobs(mirror.record.epoch, 4, at, AttemptId(attempt))
+        .expect("claim");
+    let claim_id = claim_cmds
+        .iter()
+        .find(|c| matches!(c.kind, CommandKind::ClaimJobs { .. }))
+        .expect("claim cmd")
+        .id;
+    let draft_cmds = engine.handle(Event {
+        now: at,
+        kind: EventKind::JobsClaimed {
+            command: claim_id,
+            jobs: claimed_jobs,
+            next_due: None,
+        },
+    });
+    let list_drafts_cmd = find_gmail_cmd(&draft_cmds, |r| {
+        matches!(r, GmailRequest::ListDrafts { .. })
+    });
+    let finish_cmds = engine.handle(Event {
+        now: at,
+        kind: EventKind::DraftsListed {
+            command: list_drafts_cmd,
+            page: DraftPage {
+                drafts: Vec::new(),
+                next_page_token: None,
+            },
+        },
+    });
+    let commit = first_commit(finish_cmds).expect("drafts reconcile commit");
+    let outcome = mirror.apply(&commit);
+    let crate::commit::CommitOutcome::Applied { skipped, .. } = outcome else {
+        panic!("expected Applied: {outcome:?}");
+    };
+    let after = engine.handle(Event {
+        now: at,
+        kind: EventKind::CommitApplied {
+            commit: commit.id,
+            skipped,
+        },
+    });
+    if let Some(cmd) = after
+        .iter()
+        .find(|c| matches!(c.kind, CommandKind::ClaimJobs { .. }))
+    {
+        let _ = engine.handle(Event {
+            now: at,
+            kind: EventKind::JobsClaimed {
+                command: cmd.id,
+                jobs: Vec::new(),
+                next_due: None,
+            },
+        });
+    }
+}
+
+#[test]
+fn unconfirmed_send_requires_causal_history_pass_started_after_retry_at() {
+    use crate::drafts::{DraftState, RemovedReason};
+    use crate::ids::DraftId;
+    use crate::revision::Change;
+
+    let after_grace = Timestamp(1_000 + 3_600_000);
+
+    // (a) A ListHistory started BEFORE attempt.retry_at (61_000) whose response arrives
+    //     AFTER retry_at (62_000) must NOT settle SendUnconfirmed.
+    let mut mirror = seed_unconfirmed_draft_mirror();
+    let snapshot = mirror.claim(ENGINE_VERSION).expect("claim");
+    let mut engine = Engine::new(snapshot.validate().expect("valid"), EngineConfig::default());
+    let early_hist = find_gmail_cmd(&engine.start(Timestamp(60_000)), |r| {
+        matches!(r, GmailRequest::ListHistory { .. })
+    });
+    let _ = engine.handle(Event {
+        now: Timestamp(62_000),
+        kind: EventKind::HistoryFetched {
+            command: early_hist,
+            page: HistoryPage {
+                records: Vec::new(),
+                history_id: HistoryId(100),
+                next_page_token: None,
+            },
+        },
+    });
+    run_empty_drafts_refresh(&mut mirror, &mut engine, after_grace, 1);
+    assert!(
+        matches!(
+            mirror.drafts.get(&DraftId("r1".into())).map(|r| r.state),
+            Some(DraftState::SendUnconfirmed(_))
+        ),
+        "history pass started before retry_at must not settle SendUnconfirmed"
+    );
+
+    // (b) ReconcileDone before its follow-up ListHistory finishes must NOT settle SendUnconfirmed.
+    let mut recon_mirror = seed_unconfirmed_draft_mirror();
+    let mut progress = ReconcileProgress::begin(ReconcileReason::HistoryExpired);
+    progress = progress.with_baseline(HistoryId(100), Vec::new());
+    recon_mirror.record.sync = SyncState::Reconciling(progress.clone());
+    let recon_snap = recon_mirror.claim(ENGINE_VERSION).expect("claim");
+    let mut recon_engine = Engine::new(
+        recon_snap.validate().expect("valid"),
+        EngineConfig::default(),
+    );
+    let finish_commit = first_commit(recon_engine.finish_reconcile(&progress, after_grace))
+        .expect("FinishReconcile commit");
+    assert!(matches!(
+        recon_mirror.apply(&finish_commit),
+        crate::commit::CommitOutcome::Applied { .. }
+    ));
+    let post_recon = recon_engine.handle(Event {
+        now: after_grace,
+        kind: EventKind::CommitApplied {
+            commit: finish_commit.id,
+            skipped: 0,
+        },
+    });
+    let follow_up_hist = find_gmail_cmd(&post_recon, |r| {
+        matches!(r, GmailRequest::ListHistory { .. })
+    });
+    run_empty_drafts_refresh(&mut recon_mirror, &mut recon_engine, after_grace, 1);
+    assert!(
+        matches!(
+            recon_mirror
+                .drafts
+                .get(&DraftId("r1".into()))
+                .map(|r| r.state),
+            Some(DraftState::SendUnconfirmed(_))
+        ),
+        "ReconcileDone before follow-up ListHistory completes must not settle SendUnconfirmed"
+    );
+
+    // (c) Once the follow-up ListHistory started at/after retry_at completes, SendUnconfirmed settles.
+    let _ = recon_engine.handle(Event {
+        now: after_grace,
+        kind: EventKind::HistoryFetched {
+            command: follow_up_hist,
+            page: HistoryPage {
+                records: Vec::new(),
+                history_id: HistoryId(100),
+                next_page_token: None,
+            },
+        },
+    });
+    run_empty_drafts_refresh(&mut recon_mirror, &mut recon_engine, after_grace, 2);
+    assert!(recon_mirror.drafts.is_empty());
+    assert!(recon_mirror.log.iter().any(|(_, ch)| matches!(
+        ch,
+        Change::DraftRemoved {
+            draft_id,
+            reason: RemovedReason::SendUnconfirmed,
+            ..
+        } if draft_id == &DraftId("r1".into())
+    )));
+}
+
+#[test]
+fn unconfirmed_send_settles_on_quiet_mailbox_after_live_history_pass() {
+    use crate::drafts::{DraftState, DraftWrite, RemovedReason};
+    use crate::ids::DraftId;
+    use crate::revision::Change;
+
+    let mut mirror = seed_unconfirmed_draft_mirror();
+    assert!(matches!(
+        mirror.drafts.get(&DraftId("r1".into())).map(|r| r.state),
+        Some(DraftState::SendUnconfirmed(_))
+    ));
+    let snapshot = mirror.claim(ENGINE_VERSION).expect("claim");
+    let mut engine = Engine::new(snapshot.validate().expect("valid"), EngineConfig::default());
+    let started_cmds = engine.start(Timestamp(62_000));
+    let hist_cmd = find_gmail_cmd(&started_cmds, |r| {
+        matches!(r, GmailRequest::ListHistory { .. })
+    });
+    let _ = engine.handle(Event {
+        now: Timestamp(62_000),
+        kind: EventKind::HistoryFetched {
+            command: hist_cmd,
+            page: HistoryPage {
+                records: Vec::new(),
+                history_id: HistoryId(100),
+                next_page_token: None,
+            },
+        },
+    });
+    assert_eq!(mirror.record.cursor, Some(HistoryId(100)));
+
+    let after_grace = Timestamp(1_000 + 3_600_000);
+    mirror.record_draft(&DraftWrite::Refresh { at: after_grace }, after_grace);
+    let claim_cmds = engine.claim_jobs(after_grace);
+    let claimed_jobs = mirror
+        .claim_jobs(mirror.record.epoch, 4, after_grace, AttemptId(1))
+        .expect("claim");
+    let claim_id = claim_cmds
+        .iter()
+        .find(|c| matches!(c.kind, CommandKind::ClaimJobs { .. }))
+        .expect("claim cmd")
+        .id;
+    let draft_cmds = engine.handle(Event {
+        now: after_grace,
+        kind: EventKind::JobsClaimed {
+            command: claim_id,
+            jobs: claimed_jobs,
+            next_due: None,
+        },
+    });
+    let list_drafts_cmd = find_gmail_cmd(&draft_cmds, |r| {
+        matches!(r, GmailRequest::ListDrafts { .. })
+    });
+    let finish_cmds = engine.handle(Event {
+        now: after_grace,
+        kind: EventKind::DraftsListed {
+            command: list_drafts_cmd,
+            page: DraftPage {
+                drafts: Vec::new(),
+                next_page_token: None,
+            },
+        },
+    });
+    let commit = first_commit(finish_cmds).expect("drafts reconcile commit");
+    assert!(matches!(
+        mirror.apply(&commit),
+        crate::commit::CommitOutcome::Applied { .. }
+    ));
+    assert!(mirror.drafts.is_empty());
+    assert!(mirror.log.iter().any(|(_, ch)| matches!(
+        ch,
+        Change::DraftRemoved {
+            draft_id,
+            reason: RemovedReason::SendUnconfirmed,
+            ..
+        } if draft_id == &DraftId("r1".into())
+    )));
+}
+
+fn finish_empty_reconcile(
+    engine: &mut Engine,
+    profile_cmd: CommandId,
+    now: Timestamp,
+) -> Vec<Command> {
+    use crate::gmail::ListPage;
+    let mut next_cmds = handle_and_apply(
+        engine,
+        now,
+        EventKind::ProfileFetched {
+            command: profile_cmd,
+            history_id: HistoryId(150),
+        },
+    );
+    loop {
+        if let Some(c) = first_commit(next_cmds.clone()) {
+            let is_done = c
+                .messages
+                .iter()
+                .any(|m| matches!(m, MessageOp::FinishReconcile { .. }));
+            next_cmds = engine.handle(Event {
+                now,
+                kind: EventKind::CommitApplied {
+                    commit: c.id,
+                    skipped: 0,
+                },
+            });
+            if is_done {
+                return next_cmds;
+            }
+            continue;
+        }
+        let list_cmd = find_gmail_cmd(&next_cmds, |r| {
+            matches!(r, GmailRequest::ListMessages { .. })
+        });
+        next_cmds = handle_and_apply(
+            engine,
+            now,
+            EventKind::MessagesListed {
+                command: list_cmd,
+                page: ListPage {
+                    messages: Vec::new(),
+                    next_page_token: None,
+                },
+            },
+        );
+    }
+}
+
+#[test]
+fn audit_abandoned_during_inflight_page_schedules_cleanup_and_ignores_late_page() {
+    use crate::audit::AuditStep;
+
+    let mut engine = live(100);
+    let t0 = Timestamp(10_000);
+    engine.state.audit_progress = Some(AuditProgress::Listing(PageToken("p1".into())));
+
+    let audit_cmd = find_gmail_cmd(
+        &engine.handle(Event {
+            now: t0,
+            kind: EventKind::TimerFired {
+                timer: TimerKind::Audit,
+            },
+        }),
+        |r| matches!(r, GmailRequest::AuditMessages { .. }),
+    );
+    let hist_cmd = find_gmail_cmd(
+        &engine.handle(Event {
+            now: t0,
+            kind: EventKind::PushReceived {
+                history_id: HistoryId(105),
+            },
+        }),
+        |r| matches!(r, GmailRequest::ListHistory { .. }),
+    );
+    let expire_cmds = engine.handle(Event {
+        now: t0,
+        kind: EventKind::HistoryExpired { command: hist_cmd },
+    });
+
+    let deliver_late = |eng: &mut Engine, msg: &str| {
+        eng.handle(Event {
+            now: t0,
+            kind: EventKind::AuditListed {
+                command: audit_cmd,
+                ids: vec![MessageId(msg.into())],
+                next: None,
+            },
+        })
+    };
+    assert!(
+        !deliver_late(&mut engine, "m1")
+            .iter()
+            .any(|c| matches!(c.kind, CommandKind::AdvanceAudit(_)))
+    );
+
+    let recon_cmds = apply_commit_cmd(&mut engine, expire_cmds, t0);
+    let list_labels_cmd = find_gmail_cmd(&recon_cmds, |r| *r == GmailRequest::ListLabels);
+    let after_labels = handle_and_apply(
+        &mut engine,
+        t0,
+        EventKind::LabelsListed {
+            command: list_labels_cmd,
+            labels: core_labels(),
+            generation: 0,
+            stored_user_labels: Vec::new(),
+        },
+    );
+    let profile_cmd = find_gmail_cmd(&after_labels, |r| *r == GmailRequest::GetProfile);
+    let done_cmds = finish_empty_reconcile(&mut engine, profile_cmd, t0);
+    assert!(
+        done_cmds.iter().any(|c| c.kind
+            == CommandKind::Schedule {
+                timer: TimerKind::Audit,
+                at: t0,
+            })
+            || engine.audit_next_run().is_some(),
+        "ReconcileDone must schedule audit cleanup via TimerKind::Audit or audit_next_run()"
+    );
+    assert!(
+        !deliver_late(&mut engine, "m2")
+            .iter()
+            .any(|c| matches!(c.kind, CommandKind::AdvanceAudit(_)))
+    );
+
+    let post_hist = find_gmail_cmd(&done_cmds, |r| {
+        matches!(r, GmailRequest::ListHistory { .. })
+    });
+    let _ = engine.handle(Event {
+        now: t0,
+        kind: EventKind::HistoryFetched {
+            command: post_hist,
+            page: HistoryPage {
+                records: Vec::new(),
+                history_id: HistoryId(150),
+                next_page_token: None,
+            },
+        },
+    });
+    let cleanup = engine.handle(Event {
+        now: t0,
+        kind: EventKind::TimerFired {
+            timer: TimerKind::Audit,
+        },
+    });
+    assert!(cleanup.iter().any(|c| matches!(
+        &c.kind,
+        CommandKind::AdvanceAudit(req)
+            if req.step == AuditStep::Continue
+                && matches!(req.expected, Some(AuditProgress::Cleanup { .. }))
+    )));
+}
+
+#[test]
+fn audit_account_blocking_failure_blocks_account() {
+    use crate::audit::{AuditAbandonment, AuditStep};
+
+    let mut engine = live(100);
+    let t0 = Timestamp(10_000);
+    let audit_cmd = find_gmail_cmd(
+        &engine.handle(Event {
+            now: t0,
+            kind: EventKind::TimerFired {
+                timer: TimerKind::Audit,
+            },
+        }),
+        |r| matches!(r, GmailRequest::AuditMessages { .. }),
+    );
+    let reason = BlockingFailure {
+        class: Blocking::Account(crate::retry::AccountProblem::DelegationRevoked),
+        detail: "delegation revoked".into(),
+    };
+    let cmds = engine.handle(Event {
+        now: t0,
+        kind: EventKind::RequestFailed {
+            command: audit_cmd,
+            failure: Failure::Blocking(reason.clone()),
+        },
+    });
+    assert_eq!(engine.stopped(), Some(&Stopped::Blocked(reason.clone())));
+    assert!(cmds.iter().any(|c| matches!(
+        &c.kind,
+        CommandKind::Commit(commit)
+            if commit.account_ops.contains(&AccountOp::Block(reason.clone()))
+    )));
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c.kind, CommandKind::AdvanceAudit(_)))
+    );
+
+    // Permanent / NotFound still abandon without blocking the account.
+    for failure in [
+        Failure::Blocking(BlockingFailure {
+            class: Blocking::Permanent,
+            detail: "400".into(),
+        }),
+        Failure::NotFound,
+    ] {
+        let mut engine = live(100);
+        let audit_cmd = find_gmail_cmd(
+            &engine.handle(Event {
+                now: t0,
+                kind: EventKind::TimerFired {
+                    timer: TimerKind::Audit,
+                },
+            }),
+            |r| matches!(r, GmailRequest::AuditMessages { .. }),
+        );
+        let cmds = engine.handle(Event {
+            now: t0,
+            kind: EventKind::RequestFailed {
+                command: audit_cmd,
+                failure,
+            },
+        });
+        assert_eq!(engine.stopped(), None);
+        assert!(cmds.iter().any(|c| matches!(
+            &c.kind,
+            CommandKind::AdvanceAudit(req)
+                if req.step == AuditStep::Abandon(AuditAbandonment::Rejected)
+        )));
+    }
+}
+
+fn last_poll_time(cmds: &[Command]) -> Option<Timestamp> {
+    cmds.iter().rev().find_map(|c| match c.kind {
+        CommandKind::Schedule {
+            timer: TimerKind::Poll,
+            at,
+        } => Some(at),
+        _ => None,
+    })
+}
+
+fn has_gmail_cmd(cmds: &[Command]) -> bool {
+    cmds.iter().any(|c| matches!(c.kind, CommandKind::Gmail(_)))
+}
+
+#[test]
+fn sync_not_before_enforced_across_push_and_timers_for_history() {
+    let mut engine = live(100);
+    let t0 = Timestamp(10_000);
+    let hist_cmd = find_gmail_cmd(
+        &engine.handle(Event {
+            now: t0,
+            kind: EventKind::PushReceived {
+                history_id: HistoryId(105),
+            },
+        }),
+        |r| matches!(r, GmailRequest::ListHistory { .. }),
+    );
+    let until = Timestamp(300_000);
+    let deferred = engine.handle(Event {
+        now: t0,
+        kind: EventKind::RequestDeferred {
+            command: hist_cmd,
+            until,
+        },
+    });
+    assert_eq!(last_poll_time(&deferred), Some(until));
+
+    let early_push = engine.handle(Event {
+        now: Timestamp(20_000),
+        kind: EventKind::PushReceived {
+            history_id: HistoryId(110),
+        },
+    });
+    assert!(!has_gmail_cmd(&early_push));
+    assert_eq!(last_poll_time(&early_push), Some(until));
+    assert_eq!(engine.notified, Some(HistoryId(110)));
+
+    // Idle activity (note_activity) must never schedule Poll earlier than sync_not_before.
+    let act = engine.handle(Event {
+        now: Timestamp(25_000),
+        kind: EventKind::ActionRequested {
+            action: ActionRequest::Messages {
+                ids: vec![MessageId("m1".into())],
+                action: add_labels(&["STARRED"]),
+            },
+        },
+    });
+    if let Some(at) = last_poll_time(&act) {
+        assert!(at >= until);
+    }
+
+    let early_poll = engine.handle(Event {
+        now: Timestamp(30_000),
+        kind: EventKind::TimerFired {
+            timer: TimerKind::Poll,
+        },
+    });
+    assert!(!has_gmail_cmd(&early_poll));
+    assert_eq!(last_poll_time(&early_poll), Some(until));
+
+    let resumed = engine.handle(Event {
+        now: until,
+        kind: EventKind::TimerFired {
+            timer: TimerKind::Poll,
+        },
+    });
+    let hist_cmd2 = find_gmail_cmd(&resumed, |r| matches!(r, GmailRequest::ListHistory { .. }));
+    let retried = engine.handle(Event {
+        now: until,
+        kind: EventKind::RequestFailed {
+            command: hist_cmd2,
+            failure: Failure::Retryable(RetryableFailure {
+                class: Retryable::Transient,
+                retry_after: None,
+                detail: "503".into(),
+            }),
+        },
+    });
+    let backoff_at = last_poll_time(&retried).expect("backoff poll time");
+    assert!(backoff_at > until);
+    let early_push2 = engine.handle(Event {
+        now: Timestamp(backoff_at.0 - 1),
+        kind: EventKind::PushReceived {
+            history_id: HistoryId(120),
+        },
+    });
+    assert!(!has_gmail_cmd(&early_push2));
+    assert_eq!(last_poll_time(&early_push2), Some(backoff_at));
+}
+
+#[test]
+fn sync_not_before_enforced_across_push_for_profile_and_listing() {
+    let mut recon = live(100);
+    let t0 = Timestamp(10_000);
+    let profile_cmd = start_reconcile_to_profile(&mut recon, t0);
+
+    let profile_until = Timestamp(50_000);
+    let _ = recon.handle(Event {
+        now: t0,
+        kind: EventKind::RequestDeferred {
+            command: profile_cmd,
+            until: profile_until,
+        },
+    });
+    let push_during_profile = recon.handle(Event {
+        now: Timestamp(20_000),
+        kind: EventKind::PushReceived {
+            history_id: HistoryId(130),
+        },
+    });
+    assert!(!has_gmail_cmd(&push_during_profile));
+    assert_eq!(last_poll_time(&push_during_profile), Some(profile_until));
+
+    // Resume at profile_until -> ListLabels -> GetProfile -> ListMessages.
+    let resumed_baseline = recon.handle(Event {
+        now: profile_until,
+        kind: EventKind::TimerFired {
+            timer: TimerKind::Poll,
+        },
+    });
+    let list_labels_cmd2 = find_gmail_cmd(&resumed_baseline, |r| *r == GmailRequest::ListLabels);
+    let after_labels2 = handle_and_apply(
+        &mut recon,
+        profile_until,
+        EventKind::LabelsListed {
+            command: list_labels_cmd2,
+            labels: core_labels(),
+            generation: 0,
+            stored_user_labels: Vec::new(),
+        },
+    );
+    let profile_cmd2 = find_gmail_cmd(&after_labels2, |r| *r == GmailRequest::GetProfile);
+    let after_baseline = handle_and_apply(
+        &mut recon,
+        profile_until,
+        EventKind::ProfileFetched {
+            command: profile_cmd2,
+            history_id: HistoryId(150),
+        },
+    );
+    let list_msgs_cmd = find_gmail_cmd(&after_baseline, |r| {
+        matches!(r, GmailRequest::ListMessages { .. })
+    });
+
+    let list_failed = recon.handle(Event {
+        now: profile_until,
+        kind: EventKind::RequestFailed {
+            command: list_msgs_cmd,
+            failure: Failure::Retryable(RetryableFailure {
+                class: Retryable::Transient,
+                retry_after: None,
+                detail: "503".into(),
+            }),
+        },
+    });
+    let list_backoff = last_poll_time(&list_failed).expect("list backoff");
+    assert!(list_backoff > profile_until);
+    let push_during_listing = recon.handle(Event {
+        now: Timestamp(list_backoff.0 - 1),
+        kind: EventKind::PushReceived {
+            history_id: HistoryId(160),
+        },
+    });
+    assert!(!has_gmail_cmd(&push_during_listing));
+    assert_eq!(last_poll_time(&push_during_listing), Some(list_backoff));
+
+    let resumed_listing = recon.handle(Event {
+        now: list_backoff,
+        kind: EventKind::TimerFired {
+            timer: TimerKind::Poll,
+        },
+    });
+    assert!(resumed_listing.iter().any(|c| matches!(
+        &c.kind,
+        CommandKind::Gmail(call) if matches!(call.request, GmailRequest::ListMessages { .. })
+    )));
 }

@@ -36,6 +36,7 @@ impl Engine {
             remaining: omitted.iter().take(LABEL_PROOF_LIMIT).cloned().collect(),
             retained: omitted.into_iter().collect(),
             removed: LabelSet::new(),
+            unproved: LabelSet::new(),
             not_before: None,
         });
         self.continue_label_proofs(now)
@@ -59,10 +60,11 @@ impl Engine {
             )];
         }
 
-        if proof.reconciling {
-            self.label_ids = proof.labels.iter().map(|label| label.id.clone()).collect();
-        }
-        let mut out = self.labels_listed(&proof.labels, proof.retained, now);
+        let mut listed = proof.retained;
+        listed.extend(proof.labels.iter().map(|label| label.id.clone()));
+        let reconcile_labels = proof
+            .reconciling
+            .then(|| proof.labels.iter().map(|label| label.id.clone()).collect());
         let mut commit = self.commit(now, priority);
         commit.labels = vec![LabelOp::ReplaceAll {
             labels: proof.labels,
@@ -71,15 +73,15 @@ impl Engine {
             removed: proof.removed,
         }];
         commit.account_ops = vec![AccountOp::SetLabelsRefreshedAt(now)];
-        out.insert(0, self.send_commit(commit, AfterCommit::Listing));
-        if proof.reconciling {
-            out.push(self.gmail(
-                GmailRequest::GetProfile,
-                Priority::Backfill,
-                Waiting::Baseline,
-            ));
-        }
-        out
+        vec![self.send_commit(
+            commit,
+            AfterCommit::Listing {
+                listed,
+                listed_at: now,
+                reconcile_labels,
+                unproved: proof.unproved,
+            },
+        )]
     }
 
     pub(super) fn on_label_fetched(&mut self, command: CommandId, now: Timestamp) -> Vec<Command> {
@@ -122,6 +124,9 @@ impl Engine {
                     }
                     return out;
                 }
+                if let Some(proof) = self.labels.proof.as_mut() {
+                    proof.unproved.insert(id);
+                }
                 out.extend(self.continue_label_proofs(now));
                 out
             }
@@ -156,16 +161,19 @@ impl Engine {
     }
 
     /// Gmail listed the label definitions (for a refresh or a
-    /// reconciliation): adopt them and plan the next refresh.
+    /// reconciliation) and the store applied them: adopt them and plan the
+    /// next refresh.
     pub(super) fn labels_listed(
         &mut self,
-        labels: &[Label],
-        mut listed: LabelSet,
+        listed: LabelSet,
+        listed_at: Timestamp,
         now: Timestamp,
     ) -> Vec<Command> {
-        listed.extend(labels.iter().map(|label| label.id.clone()));
-        self.state.labels_refreshed_at =
-            Some(self.state.labels_refreshed_at.map_or(now, |at| at.max(now)));
+        self.state.labels_refreshed_at = Some(
+            self.state
+                .labels_refreshed_at
+                .map_or(listed_at, |at| at.max(listed_at)),
+        );
         let refresh = &mut self.labels;
         refresh.failures = 0;
         refresh.not_before = None;
@@ -176,15 +184,76 @@ impl Engine {
         refresh.unlisted.retain(|id| !listed.contains(id));
         refresh.unknown.retain(|id| !listed.contains(id));
         let interval = self.config.label_refresh;
-        let mut due = schedule::label_refresh_due(Some(now), now, interval);
+        let mut due = schedule::label_refresh_due(Some(listed_at), now, interval);
         // Ids seen while this listing was in flight may postdate it: ask
         // once more for those it lacks.
         if !refresh.unknown.is_empty() {
-            due = due.min(schedule::unknown_label_refresh(Some(now), now, interval));
+            due = due.min(schedule::unknown_label_refresh(
+                Some(listed_at),
+                now,
+                interval,
+            ));
         }
         refresh.due = Some(due);
         self.state.label_ids = listed;
         vec![self.schedule(TimerKind::Labels, due)]
+    }
+
+    /// A label listing commit was fenced out by a local label write: keep
+    /// parked deliveries held without consuming `relisted`, restore asked
+    /// unknown ids, and promptly schedule a replacement listing.
+    pub(super) fn listing_fenced(&mut self, reconciling: bool, now: Timestamp) -> Vec<Command> {
+        let asked = std::mem::take(&mut self.labels.asking);
+        self.labels.unknown.extend(asked);
+        for (_, sent) in &mut self.parked {
+            *sent = false;
+        }
+        if reconciling && self.capturing_baseline() {
+            return self.resume_sync(now);
+        }
+        self.labels.due = Some(now);
+        self.pump_labels(now)
+    }
+
+    /// A label listing commit applied: adopt its definitions, clear
+    /// `relisted` for any parked delivery whose doubtful add failed proof
+    /// transiently without a cooldown, advance reconciliation if applicable,
+    /// and release parked deliveries.
+    pub(super) fn listing_applied(
+        &mut self,
+        listed: LabelSet,
+        listed_at: Timestamp,
+        reconcile_labels: Option<Vec<LabelId>>,
+        unproved: &LabelSet,
+        now: Timestamp,
+    ) -> Vec<Command> {
+        let mut out = self.labels_listed(listed, listed_at, now);
+        if !unproved.is_empty() {
+            for (job, sent) in &self.parked {
+                if !*sent {
+                    continue;
+                }
+                if let crate::jobs::JobKind::Deliver(message) = job.kind()
+                    && self.relisted.get(&message).is_some_and(|versions| {
+                        versions.iter().any(|v| unproved.contains(&v.label))
+                    })
+                {
+                    self.relisted.remove(&message);
+                }
+            }
+        }
+        if let Some(ids) = reconcile_labels
+            && self.capturing_baseline()
+        {
+            self.label_ids = ids;
+            out.push(self.gmail(
+                GmailRequest::GetProfile,
+                Priority::Backfill,
+                Waiting::Baseline,
+            ));
+        }
+        out.extend(self.listing_ended(now));
+        out
     }
 
     /// Label ids the stored definitions lack ask for a refresh soon: one
@@ -265,7 +334,11 @@ impl Engine {
         let listing = self
             .waiting
             .values()
-            .any(|w| matches!(w, Waiting::Labels | Waiting::LabelRefresh));
+            .any(|w| matches!(w, Waiting::Labels | Waiting::LabelRefresh))
+            || self
+                .after
+                .values()
+                .any(|a| matches!(a, AfterCommit::Listing { .. }));
         // A listing in flight plans the next one when it returns.
         if listing || self.capturing_baseline() {
             return Vec::new();

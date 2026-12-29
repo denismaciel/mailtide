@@ -44,20 +44,37 @@ impl SqlStore {
             load_token(&mut tx, account, &token, &mut mirror).await?;
         }
         Self::load_account_jobs(&mut tx, account, &mut mirror).await?;
-        // A sent message the mirror may not have seen gets a verification.
-        if let DraftWrite::EndSend {
-            end: SendEnd::Sent { message, .. },
-            ..
-        } = write
-        {
-            Self::load_rows(
-                &mut tx,
-                account,
-                std::slice::from_ref(message),
-                LoadContent::PresenceOnly,
-                &mut mirror,
-            )
-            .await?;
+        // A sent message the mirror may not have seen gets a verification;
+        // a changed draft may point at an already-imported message whose
+        // tracking id should populate the row.
+        match write {
+            DraftWrite::EndSend {
+                end: SendEnd::Sent { message, .. },
+                ..
+            } => {
+                Self::load_rows(
+                    &mut tx,
+                    account,
+                    std::slice::from_ref(message),
+                    LoadContent::PresenceOnly,
+                    &mut mirror,
+                )
+                .await?;
+            }
+            DraftWrite::EndSend {
+                end: SendEnd::Changed { message, .. },
+                ..
+            } => {
+                Self::load_rows(
+                    &mut tx,
+                    account,
+                    std::slice::from_ref(message),
+                    LoadContent::Full,
+                    &mut mirror,
+                )
+                .await?;
+            }
+            _ => {}
         }
         let before = mirror.clone();
         let outcome = mirror.record_draft(write, now);

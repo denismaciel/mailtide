@@ -77,8 +77,9 @@ pub fn same_labels(stored: &[Label], listed: &[Label]) -> bool {
 }
 
 impl AccountMirror {
-    /// Apply one label definition change (see [`LabelOp`]).
-    pub(super) fn apply_label(&mut self, op: &LabelOp, seq: StateSeq) {
+    /// Apply one label definition change (see [`LabelOp`]); `false` if the
+    /// operation was fenced out or ignored.
+    pub(super) fn apply_label(&mut self, op: &LabelOp, seq: StateSeq) -> bool {
         match op {
             LabelOp::ReplaceAll {
                 labels,
@@ -90,7 +91,7 @@ impl AccountMirror {
                 // listing without Gmail's system labels is no listing at
                 // all (a mailbox always lists them): it proves nothing.
                 if *generation != self.record.label_generation || !complete_listing(labels) {
-                    return;
+                    return false;
                 }
                 let cutoff = at.minus(DELETED_LABEL_MEMORY);
                 let deleted = &mut self.record.deleted_labels;
@@ -117,11 +118,12 @@ impl AccountMirror {
                 for id in gone {
                     self.forget_label(&id, *at, seq);
                 }
+                true
             }
             // An answer that lands after the label's deletion was recorded
             // (a patch racing a delete) must not bring it back: only a
             // listing restores a deleted id.
-            LabelOp::Upsert(label) if self.record.deleted_labels.contains_key(&label.id) => {}
+            LabelOp::Upsert(label) if self.record.deleted_labels.contains_key(&label.id) => false,
             LabelOp::Upsert(label) => {
                 match self.labels.iter_mut().find(|stored| stored.id == label.id) {
                     Some(stored) if stored == label => {}
@@ -135,10 +137,14 @@ impl AccountMirror {
                         self.log.push((seq, Change::LabelDefinitionsChanged));
                     }
                 }
+                true
             }
             // Gmail's own labels are never deleted.
             LabelOp::Remove { .. }
-                if removed_labels(&self.labels, self.record.label_generation, op).is_empty() => {}
+                if removed_labels(&self.labels, self.record.label_generation, op).is_empty() =>
+            {
+                false
+            }
             LabelOp::Remove { id, at } => {
                 let before = self.labels.len();
                 self.labels.retain(|label| &label.id != id);
@@ -147,6 +153,7 @@ impl AccountMirror {
                     self.log.push((seq, Change::LabelDefinitionsChanged));
                 }
                 self.forget_label(id, *at, seq);
+                true
             }
         }
     }
@@ -216,7 +223,7 @@ impl AccountMirror {
     pub fn record_label(&mut self, op: &LabelOp) {
         self.seq = StateSeq(self.seq.0 + 1);
         let seq = self.seq;
-        self.apply_label(op, seq);
+        let _ = self.apply_label(op, seq);
         self.record.label_generation += 1;
     }
 }

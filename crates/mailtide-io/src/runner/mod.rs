@@ -827,9 +827,12 @@ where
         report: &mut SyncReport,
     ) -> Result<Option<EventKind>, RunError> {
         match self.store.apply(commit).await {
-            Ok(CommitOutcome::Applied { .. }) => {
+            Ok(CommitOutcome::Applied { skipped, .. }) => {
                 report.commits += 1;
-                Ok(Some(EventKind::CommitApplied { commit: commit.id }))
+                Ok(Some(EventKind::CommitApplied {
+                    commit: commit.id,
+                    skipped,
+                }))
             }
             Ok(CommitOutcome::Rejected(reason)) => {
                 tracing::warn!(reason = ?reason, "commit refused by the store");

@@ -95,15 +95,29 @@ impl WrittenDraft {
 /// A send of a draft mailtide started and has not settled (SPEC §7a).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SendAttempt {
-    /// When the send began.
+    /// When the send began (or when the latest retry began; serves as the
+    /// compare-and-set nonce for [`DraftWrite::EndSend`]).
     pub started: Timestamp,
+    /// When the original send attempt began, if this attempt took over a
+    /// timed-out send. Grace periods are measured from this timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_started: Option<Timestamp>,
     /// Before this, the request may still be in flight: another send of
     /// the draft is refused (`SendInProgress`), and a listing does not
     /// prove it unsent.
     pub retry_at: Timestamp,
     /// The account's cursor when the send began: an unconfirmed send ends
-    /// only once history has moved past it.
+    /// only once history has moved past it (or a live history pass completed
+    /// at or after `retry_at`).
     pub cursor: Option<HistoryId>,
+}
+
+impl SendAttempt {
+    /// When the send's grace period began (the original attempt's start).
+    #[must_use]
+    pub fn grace_start(self) -> Timestamp {
+        self.first_started.unwrap_or(self.started)
+    }
 }
 
 /// Where a draft row stands.
@@ -415,6 +429,12 @@ pub struct DraftReconcile {
     /// After [`STALE_LISTINGS`] stale listings in a row, the next waits
     /// this long (the periodic interval) instead of the short delay.
     pub every: Duration,
+    /// Start time of the last completed live `history.list` pass (whose
+    /// final `HistoryFetched` page has finished), if any. Allows an
+    /// unconfirmed send on a quiet mailbox whose cursor never moved to
+    /// settle once a live history pass started at or after `retry_at` has
+    /// completed.
+    pub history_synced_at: Option<Timestamp>,
 }
 
 /// Stale listings in a row after which the next waits the periodic
@@ -558,21 +578,23 @@ fn begin_send(
     let Some(record) = index.get_mut(draft) else {
         return DraftRecorded::NotIndexed;
     };
-    let retry = match record.state {
+    let prev = match record.state {
         DraftState::Sending(attempt) if now < attempt.retry_at => {
             return DraftRecorded::InProgress {
                 retry_at: attempt.retry_at,
             };
         }
         DraftState::SendUnconfirmed(_) => return DraftRecorded::Unconfirmed,
-        DraftState::Sending(_) => true,
-        DraftState::Saved | DraftState::Stale => false,
+        DraftState::Sending(attempt) => Some(attempt),
+        DraftState::Saved | DraftState::Stale => None,
     };
+    let retry = prev.is_some();
     let stale = record.state == DraftState::Stale;
     record.state = DraftState::Sending(SendAttempt {
         started: now,
+        first_started: prev.map(SendAttempt::grace_start),
         retry_at: retry_at.max(now),
-        cursor,
+        cursor: prev.and_then(|attempt| attempt.cursor).or(cursor),
     });
     record.since = now;
     DraftRecorded::Started {
@@ -626,13 +648,21 @@ fn end_send(
             retry: false,
             stale: false,
         } => record.state = DraftState::Saved,
-        SendEnd::Unconfirmed => record.state = DraftState::SendUnconfirmed(attempt),
+        SendEnd::Unconfirmed => {
+            record.state = DraftState::SendUnconfirmed(SendAttempt {
+                retry_at: attempt.retry_at.min(now),
+                ..attempt
+            });
+        }
         SendEnd::Gone => {
             if let Some(record) = index.remove(draft) {
                 effects.changes.push(removed(&record, RemovedReason::Gone));
             }
         }
         SendEnd::Changed { message, thread_id } => {
+            if record.message != *message {
+                record.tracking_id = None;
+            }
             record.message = message.clone();
             record.thread_id = thread_id.clone();
             record.state = DraftState::Saved;
@@ -700,8 +730,11 @@ pub fn reconcile(
             DraftState::Sending(_) => {}
             DraftState::SendUnconfirmed(attempt) => {
                 let moved_past = cursor.is_some_and(|c| attempt.cursor.is_none_or(|a| c > a));
-                if moved_past
-                    && at >= attempt.started.plus(op.grace)
+                let history_synced = op
+                    .history_synced_at
+                    .is_some_and(|synced| synced >= attempt.retry_at);
+                if (moved_past || history_synced)
+                    && at >= attempt.grace_start().plus(op.grace)
                     && let Some(record) = index.remove(&id)
                 {
                     effects
@@ -823,7 +856,7 @@ fn next_listing(index: &DraftIndex, at: Timestamp, grace: Duration) -> Option<Ti
         .values()
         .filter_map(|r| match r.state {
             DraftState::Sending(attempt) => Some(attempt.retry_at),
-            DraftState::SendUnconfirmed(attempt) => Some(attempt.started.plus(grace)),
+            DraftState::SendUnconfirmed(attempt) => Some(attempt.grace_start().plus(grace)),
             DraftState::Saved | DraftState::Stale => None,
         })
         .filter(|due| *due > at)
@@ -1044,6 +1077,7 @@ mod tests {
             claimed_at: Timestamp(claimed_at),
             grace: GRACE,
             every: Duration::from_mins(15),
+            history_synced_at: None,
         })
     }
 
@@ -1193,6 +1227,7 @@ mod tests {
                 claimed_at: Timestamp(at),
                 grace: GRACE,
                 every: Duration::from_mins(15),
+                history_synced_at: None,
             })];
             if n > 1 {
                 mirror.jobs.insert(
@@ -1743,6 +1778,7 @@ mod tests {
             claimed_at: Timestamp(10),
             grace: GRACE,
             every: Duration::from_mins(15),
+            history_synced_at: None,
         })];
         c.account_ops = vec![crate::commit::AccountOp::SetDraftsRefreshedAt(Timestamp(
             10,
@@ -1912,6 +1948,7 @@ mod tests {
             state(&mirror, "r1"),
             Some(DraftState::Sending(SendAttempt {
                 started,
+                first_started: Some(Timestamp(1_000)),
                 retry_at: Timestamp(61_500),
                 cursor: Some(HistoryId(42)),
             }))
@@ -2031,5 +2068,152 @@ mod tests {
             DraftRecorded::Done
         );
         assert_eq!(state(&mirror, "r1"), Some(DraftState::Saved));
+    }
+
+    #[test]
+    fn retry_begin_send_preserves_original_cursor_and_grace_start() {
+        let mut mirror = self::mirror();
+        let mut c = commit(&mirror, 0);
+        c.cursor = Some(crate::commit::CursorMove {
+            expected: None,
+            to: HistoryId(100),
+        });
+        c.sync = Some(crate::state::SyncState::Live);
+        apply(&mut mirror, &c);
+        save(&mut mirror, draft("r1", "m1", "t1"), 1);
+        let DraftRecorded::Started {
+            draft: first,
+            retry: false,
+            ..
+        } = begin_send(&mut mirror, "r1", 1_000)
+        else {
+            panic!("expected first send");
+        };
+        let first_started = first.state.attempt().expect("attempt").started;
+        assert_eq!(
+            first.state.attempt().expect("attempt").cursor,
+            Some(HistoryId(100))
+        );
+
+        // Cursor advances before the caller retries after retry_at.
+        let mut advance = commit(&mirror, 2_000);
+        advance.cursor = Some(crate::commit::CursorMove {
+            expected: Some(HistoryId(100)),
+            to: HistoryId(101),
+        });
+        apply(&mut mirror, &advance);
+
+        let DraftRecorded::Started {
+            draft: retried,
+            retry: true,
+            ..
+        } = begin_send(&mut mirror, "r1", 61_000)
+        else {
+            panic!("expected retry send");
+        };
+        let retry_attempt = retried.state.attempt().expect("attempt");
+        assert_eq!(
+            retry_attempt.cursor,
+            Some(HistoryId(100)),
+            "retry must preserve original cursor so quiet mailbox after 101 still settles"
+        );
+        assert_eq!(retry_attempt.started, Timestamp(61_000));
+        // Stale EndSend for first attempt must still be Superseded.
+        assert_eq!(
+            mirror.record_draft(
+                &DraftWrite::EndSend {
+                    draft: DraftId("r1".into()),
+                    started: first_started,
+                    end: SendEnd::Unsent,
+                },
+                Timestamp(61_100),
+            ),
+            DraftRecorded::Superseded
+        );
+        // Retry discovers draft gone -> SendUnconfirmed.
+        assert_eq!(
+            mirror.record_draft(
+                &DraftWrite::EndSend {
+                    draft: DraftId("r1".into()),
+                    started: retry_attempt.started,
+                    end: SendEnd::Unconfirmed,
+                },
+                Timestamp(61_500),
+            ),
+            DraftRecorded::Done
+        );
+        // Grace ends 1h after the original send start (1_000 + 3_600_000), and cursor 101 > 100.
+        let after_grace = 1_000 + 3_600_000;
+        reconcile(&mut mirror, Vec::new(), after_grace);
+        assert_eq!(state(&mirror, "r1"), None);
+        assert_eq!(
+            draft_changes(&mirror).last(),
+            Some(&Change::DraftRemoved {
+                draft_id: DraftId("r1".into()),
+                last_message_id: MessageId("m1".into()),
+                reason: RemovedReason::SendUnconfirmed,
+            })
+        );
+    }
+
+    #[test]
+    fn send_end_changed_clears_or_refreshes_stale_tracking_id() {
+        let mut mirror = self::mirror();
+        save(&mut mirror, draft("r1", "m1", "t1"), 1);
+        let mut c = commit(&mirror, 2);
+        c.messages = vec![
+            sent_import("m2", "t1", &["DRAFT"], None),
+            sent_import("m3", "t1", &["DRAFT"], Some("tok-new-0123456789")),
+        ];
+        apply(&mut mirror, &c);
+
+        // Changed to already-imported m2 without tracking_id: clears stale TOKEN.
+        let DraftRecorded::Started { draft: row, .. } = begin_send(&mut mirror, "r1", 1_000) else {
+            panic!("started");
+        };
+        let started = row.state.attempt().expect("attempt").started;
+        assert_eq!(
+            mirror.record_draft(
+                &DraftWrite::EndSend {
+                    draft: DraftId("r1".into()),
+                    started,
+                    end: SendEnd::Changed {
+                        message: MessageId("m2".into()),
+                        thread_id: ThreadId("t1".into()),
+                    },
+                },
+                Timestamp(1_100),
+            ),
+            DraftRecorded::Done
+        );
+        assert_eq!(
+            mirror.drafts[&DraftId("r1".into())].tracking_id,
+            None,
+            "stale tracking_id must be cleared when message changes"
+        );
+
+        // Changed to already-imported m3 carrying tok-new: refreshes tracking_id immediately.
+        let DraftRecorded::Started { draft: row, .. } = begin_send(&mut mirror, "r1", 2_000) else {
+            panic!("started");
+        };
+        let started = row.state.attempt().expect("attempt").started;
+        assert_eq!(
+            mirror.record_draft(
+                &DraftWrite::EndSend {
+                    draft: DraftId("r1".into()),
+                    started,
+                    end: SendEnd::Changed {
+                        message: MessageId("m3".into()),
+                        thread_id: ThreadId("t1".into()),
+                    },
+                },
+                Timestamp(2_100),
+            ),
+            DraftRecorded::Done
+        );
+        assert_eq!(
+            mirror.drafts[&DraftId("r1".into())].tracking_id.as_deref(),
+            Some("tok-new-0123456789")
+        );
     }
 }

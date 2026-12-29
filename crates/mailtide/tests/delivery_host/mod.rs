@@ -218,7 +218,10 @@ impl Host {
                     None
                 }
                 CommandKind::Commit(commit) => Some(match self.mirror.apply(&commit) {
-                    CommitOutcome::Applied { .. } => EventKind::CommitApplied { commit: commit.id },
+                    CommitOutcome::Applied { skipped, .. } => EventKind::CommitApplied {
+                        commit: commit.id,
+                        skipped,
+                    },
                     CommitOutcome::Rejected(reason) => EventKind::CommitRejected {
                         commit: commit.id,
                         reason,

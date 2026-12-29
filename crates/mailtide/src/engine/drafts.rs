@@ -58,6 +58,7 @@ impl Engine {
             claimed_at,
             grace: self.config.draft_send_grace,
             every: self.config.draft_refresh_every,
+            history_synced_at: self.history_synced_at,
         })];
         commit.account_ops = vec![AccountOp::SetDraftsRefreshedAt(now)];
         vec![self.send_commit(commit, AfterCommit::DraftsListed(now))]

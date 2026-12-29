@@ -158,8 +158,14 @@ enum AfterCommit {
     DraftsListed(Timestamp),
     /// Bookkeeping (watch, cooldown, blocking): nothing to continue.
     Bookkeeping,
-    /// A label listing: release the deliveries waiting for it.
-    Listing,
+    /// A label listing: adopt its labels and refresh time if applied, then
+    /// release the deliveries waiting for it (or re-list if fenced out).
+    Listing {
+        listed: LabelSet,
+        listed_at: Timestamp,
+        reconcile_labels: Option<Vec<LabelId>>,
+        unproved: LabelSet,
+    },
     /// A user action was admitted: deliver it.
     Action,
 }
@@ -169,6 +175,9 @@ enum AfterCommit {
 struct HistoryPass {
     /// The cursor the pass started from (Gmail pages share it).
     start: HistoryId,
+    /// When the pass's first `history.list` request was sent (causal lower
+    /// bound on what Gmail had committed when answering).
+    started_at: Timestamp,
     /// The last page token, to detect empty-page loops.
     last_token: Option<PageToken>,
 }
@@ -215,6 +224,7 @@ struct LabelProof {
     retained: LabelSet,
     remaining: VecDeque<LabelId>,
     removed: LabelSet,
+    unproved: LabelSet,
     not_before: Option<Timestamp>,
 }
 
@@ -279,13 +289,18 @@ pub struct Engine {
     sync_failures: u32,
     /// History expiries in a row, without a successful page in between.
     expiries_in_row: u32,
-    /// Don't continue reconciling before this time (repeated expiries).
-    reconcile_not_before: Option<Timestamp>,
+    /// Don't send sync requests before this time (backoff, quota deferral, or
+    /// repeated history expiries).
+    sync_not_before: Option<Timestamp>,
     /// Last published project-wide cooldown deadline, tracked independently of
     /// `state.cooldown` so a longer account cooldown never suppresses a
     /// concurrent project cooldown from reaching the shared quota gate.
     project_cooldown: Option<Timestamp>,
     cursor_advanced_at: Option<Timestamp>,
+    /// Start time of the last completed live `history.list` pass, used to
+    /// settle unconfirmed draft sends on quiet mailboxes whose cursor did not
+    /// advance.
+    history_synced_at: Option<Timestamp>,
     discovered: u64,
     imported: u64,
     stopped: Option<Stopped>,
@@ -327,9 +342,10 @@ impl Engine {
             jobs_due: None,
             sync_failures: 0,
             expiries_in_row: 0,
-            reconcile_not_before: None,
+            sync_not_before: None,
             project_cooldown,
             cursor_advanced_at: None,
+            history_synced_at: None,
             discovered: 0,
             imported: 0,
             stopped: None,
@@ -460,7 +476,7 @@ impl Engine {
                 command,
                 expiration,
             } => self.on_watch(command, expiration, now),
-            EventKind::CommitApplied { commit } => self.on_applied(commit, now),
+            EventKind::CommitApplied { commit, skipped } => self.on_applied(commit, skipped, now),
             EventKind::CommitRejected { commit, reason } => self.on_rejected(commit, reason, now),
             EventKind::JobsClaimed {
                 command,
@@ -538,6 +554,12 @@ impl Engine {
     fn on_timer(&mut self, timer: TimerKind, now: Timestamp) -> Vec<Command> {
         match timer {
             TimerKind::Poll => {
+                if let Some(not_before) = self.sync_not_before {
+                    if now < not_before {
+                        return vec![self.schedule(TimerKind::Poll, not_before)];
+                    }
+                    self.sync_not_before = None;
+                }
                 let poll = self.next_poll(now);
                 let mut out = vec![self.schedule(TimerKind::Poll, poll)];
                 if !self.cooling_down(now) {
@@ -593,6 +615,12 @@ impl Engine {
             let until = cooldown.until;
             return vec![self.schedule(TimerKind::CooldownOver, until)];
         }
+        if let Some(not_before) = self.sync_not_before {
+            if now < not_before {
+                return vec![self.schedule(TimerKind::Poll, not_before)];
+            }
+            self.sync_not_before = None;
+        }
         if self.busy_syncing() {
             self.follow_up = true;
             return Vec::new();
@@ -601,7 +629,7 @@ impl Engine {
             SyncState::Bootstrapping(progress) | SyncState::Reconciling(progress) => {
                 self.continue_reconcile(&progress, now)
             }
-            SyncState::Live => self.request_pass(),
+            SyncState::Live => self.request_pass(now),
             SyncState::Blocked { .. } => Vec::new(),
         }
     }
@@ -628,10 +656,12 @@ impl Engine {
                 AfterCommit::HistoryPage { .. }
                 | AfterCommit::Reconcile
                 | AfterCommit::ReconcileDone(_) => true,
+                AfterCommit::Listing {
+                    reconcile_labels, ..
+                } => reconcile_labels.is_some(),
                 AfterCommit::Job
                 | AfterCommit::DraftsListed(_)
                 | AfterCommit::Bookkeeping
-                | AfterCommit::Listing
                 | AfterCommit::Action => false,
             })
     }
@@ -642,15 +672,23 @@ impl Engine {
         self.state.cooldown.as_ref().is_some_and(|c| c.until > now)
     }
 
+    pub(super) fn delay_sync_until(&mut self, at: Timestamp) -> Timestamp {
+        let at = self.sync_not_before.map_or(at, |existing| existing.max(at));
+        self.sync_not_before = Some(at);
+        at
+    }
+
     fn next_poll(&self, now: Timestamp) -> Timestamp {
-        schedule::next_poll(
+        let poll = schedule::next_poll(
             &self.state.account,
             now,
             self.state.last_activity,
             self.config.poll_active,
             self.config.poll_idle,
             self.config.idle_after,
-        )
+        );
+        self.sync_not_before
+            .map_or(poll, |not_before| poll.max(not_before))
     }
 
     fn jitter_seed(&self) -> u64 {

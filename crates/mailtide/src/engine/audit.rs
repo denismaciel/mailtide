@@ -5,7 +5,7 @@ use crate::command::{Command, CommandKind, GmailRequest};
 use crate::commit::Rejection;
 use crate::ids::{CommandId, MessageId, PageToken, Timestamp};
 use crate::quota::Priority;
-use crate::retry::Failure;
+use crate::retry::{Blocking, Failure};
 use crate::schedule::{self, TimerKind};
 use crate::state::SyncState;
 
@@ -130,7 +130,16 @@ impl Engine {
                 self.stopped = Some(Stopped::Superseded(reason));
                 vec![self.status_command()]
             }
-            AuditOutcome::Rejected(_) => Vec::new(),
+            AuditOutcome::Rejected(_) => {
+                if matches!(
+                    self.state.audit_progress,
+                    Some(AuditProgress::Cleanup { .. })
+                ) && self.audit.next_run.is_none()
+                {
+                    self.audit.next_run = Some(now);
+                }
+                Vec::new()
+            }
         }
     }
 
@@ -173,6 +182,9 @@ impl Engine {
                     out.push(self.advance_audit(AuditStep::Retry(until), now));
                 }
                 out
+            }
+            Failure::Blocking(failure) if matches!(failure.class, Blocking::Account(_)) => {
+                self.block(failure.clone(), now)
             }
             Failure::Blocking(_) | Failure::NotFound => {
                 self.abandon_audit(AuditAbandonment::Rejected, now)
