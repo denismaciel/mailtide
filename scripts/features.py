@@ -11,8 +11,8 @@ not applicable. The format is described in docs/features/README.md.
     uv run --no-project scripts/features.py suite-tests IMPL PATH [--target FILE]
         The tests in one reference test file, as a `[[suite]]` block to paste
         into a plan and edit.
-    uv run --no-project scripts/features.py check
-        Validate every plan; exit 1 on any error.
+    uv run --no-project scripts/features.py check [--local]
+        Validate every plan; exit 1 on any error (--local skips external ref checkouts).
     uv run --no-project scripts/features.py report [FEATURE ...]
         One line per feature; with names, the files, references and every test.
     uv run --no-project scripts/features.py order
@@ -29,6 +29,8 @@ A reference test's status comes from the mailtide test it maps to: `implemented`
 from __future__ import annotations
 
 import argparse
+import ast
+import functools
 import importlib.util
 import os
 import re
@@ -48,13 +50,19 @@ RUST_REF_TEST = re.compile(
     r"#\[(?:[A-Za-z_]\w*::)*(?:test|rstest|test_case)\b[^\]]*\]"
     r"(?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([a-z]+\))?\s+)?(?:async\s+)?fn\s+(?P<name>[A-Za-z_]\w*)"
 )
+RUST_ATTR_TOKEN = re.compile(r'//[^\n]*|(#\[(?:[^\]"]|"(?:\\.|[^"\\])*")*\])')
 RUST_OWN_TEST = re.compile(
-    r"(?P<attrs>(?:#\[[^\]]*\]\s*)+)(?:pub\s+)?(?:async\s+)?fn\s+(?P<name>[A-Za-z_]\w*)"
+    r'(?P<attrs>(?:#\[(?:[^\]"]|"(?:\\.|[^"\\])*")*\]\s*(?://[^\n]*\n\s*)*)+)'
+    r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(?P<name>[A-Za-z_]\w*)"
 )
+RUST_TEST_ATTR = re.compile(
+    r'#\[(?:[A-Za-z_]\w*::)*(?:test|rstest|test_case)\b(?:[^\]"]|"(?:\\.|[^"\\])*")*\]'
+)
+RUST_IGNORE = re.compile(r'#\[ignore(?:\s*=\s*"(?P<reason>(?:\\.|[^"\\])*)")?\]')
 RUST_FN = re.compile(r"\bfn\s+(?P<name>[A-Za-z_]\w*)")
-PY_OWN_TEST = re.compile(
-    r"(?P<attrs>(?:^@[^\n]*\n)*)^(?:async\s+)?def\s+(?P<name>test_\w*)", re.MULTILINE
-)
+PY_SKIP = re.compile(r"^(?:pytest\.mark\.skip|mark\.skip)(?:\s*\(|$)")
+# Store conformance cases are plain functions listed in a table rather than #[test] items.
+PLAIN_FN_TARGETS = frozenset({"crates/mailtide-store/src/conformance.rs"})
 
 
 @dataclass(frozen=True)
@@ -141,25 +149,55 @@ def reference_tests(ref: Reference, path: str) -> list[str] | None:
     return unique
 
 
-def own_tests(target: str) -> dict[str, str]:
-    """mailtide test name -> implemented | todo, in one of our test files.
+def _py_own_tests(src: str) -> dict[str, str]:
+    tree = ast.parse(src)
+    found: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
+            "test_"
+        ):
+            status = "implemented"
+            for deco in node.decorator_list:
+                deco_src = (ast.get_source_segment(src, deco) or "").strip()
+                if PY_SKIP.search(deco_src):
+                    status = "todo" if "ref-todo" in deco_src else "ignored"
+                    if status == "todo":
+                        break
+            found[node.name] = status
+    return found
 
-    A plain function counts as implemented too: store conformance cases are
-    functions listed in a table, not attributed tests.
+
+@functools.cache
+def own_tests(target: str) -> dict[str, str]:
+    """mailtide test name -> implemented | todo | ignored, in one of our test files.
+
+    Plain `fn` matching is restricted to `PLAIN_FN_TARGETS` (table-driven store
+    conformance cases); all other Rust targets require a test attribute.
+    An `#[ignore]` or `@pytest.mark.skip` without `ref-todo` is reported as
+    `ignored` (not implemented).
     """
     file = ROOT / target
     if not file.is_file():
         return {}
     src = file.read_text()
     if target.endswith(".py"):
-        return {
-            m.group("name"): "todo" if "ref-todo" in m.group("attrs") else "implemented"
-            for m in PY_OWN_TEST.finditer(src)
-        }
-    found = {m.group("name"): "implemented" for m in RUST_FN.finditer(src)}
+        return _py_own_tests(src)
+    found: dict[str, str] = {}
+    if target in PLAIN_FN_TARGETS:
+        found = {m.group("name"): "implemented" for m in RUST_FN.finditer(src)}
     for m in RUST_OWN_TEST.finditer(src):
-        if "ref-todo" in m.group("attrs"):
-            found[m.group("name")] = "todo"
+        attr_list = [tok for tok in RUST_ATTR_TOKEN.findall(m.group("attrs")) if tok]
+        if not any(RUST_TEST_ATTR.fullmatch(attr) for attr in attr_list):
+            continue
+        ignore = next(
+            (im for attr in attr_list if (im := RUST_IGNORE.fullmatch(attr)) is not None),
+            None,
+        )
+        if ignore is not None:
+            reason = ignore.group("reason") or ""
+            found[m.group("name")] = "todo" if "ref-todo" in reason else "ignored"
+        else:
+            found[m.group("name")] = "implemented"
     return found
 
 
@@ -242,8 +280,14 @@ def has_symbol(text: str, symbol: str) -> bool:
     return re.search(rf"(?<!\w){re.escape(symbol)}(?!\w)", text) is not None
 
 
-def survey(plans: dict[str, dict], refs: dict[str, Reference]) -> tuple[Problems, list[Suite]]:
-    """Every problem in the plans, and how each declared suite is accounted for."""
+def survey(
+    plans: dict[str, dict], refs: dict[str, Reference], *, local: bool = False
+) -> tuple[Problems, list[Suite]]:
+    """Every problem in the plans, and how each declared suite is accounted for.
+
+    When `local` is true, checks that require external reference checkouts are
+    skipped while all local plan, file, and test-existence checks still run.
+    """
     problems = Problems()
 
     def err(message: str, *features: str) -> None:
@@ -252,18 +296,20 @@ def survey(plans: dict[str, dict], refs: dict[str, Reference]) -> tuple[Problems
     def warn(message: str, *features: str) -> None:
         problems.warnings.append((message, set(features)))
 
-    for key, ref in refs.items():
-        at = checkout_commit(ref)
-        if at is None:
-            warn(f"references: {key} is not checked out at {ref.checkout} (run `refs --fetch`)")
-        elif at != ref.commit:
-            warn(f"references: {key} is at {at[:9]}, pinned {ref.commit[:9]}")
+    if not local:
+        for key, ref in refs.items():
+            at = checkout_commit(ref)
+            if at is None:
+                warn(f"references: {key} is not checked out at {ref.checkout} (run `refs --fetch`)")
+            elif at != ref.commit:
+                warn(f"references: {key} is at {at[:9]}, pinned {ref.commit[:9]}")
 
     suites: dict[tuple[str, str], Suite] = {}
     own_names: dict[tuple[str, str], str] = {}
     unknown_ids: dict[str, str] = {}
     for fid, plan in plans.items():
         where = f"{fid}:"
+        is_done = plan.get("status") == "done"
         if plan.get("id") != fid:
             err(f"{where} id must equal the file name", fid)
         if plan.get("status") not in STATUSES:
@@ -281,6 +327,11 @@ def survey(plans: dict[str, dict], refs: dict[str, Reference]) -> tuple[Problems
                 err(f"{where} file {f.get('path')}: change must be new or modify", fid)
             elif f["change"] == "modify" and not (ROOT / f["path"]).exists():
                 err(f"{where} file {f['path']} is marked modify but does not exist", fid)
+            elif is_done and f["change"] == "new" and not (ROOT / f["path"]).exists():
+                err(
+                    f"{where} file {f['path']} is marked new on a done plan but does not exist",
+                    fid,
+                )
         for source in plan.get("source", []):
             if not source.get("url") or not source.get("note"):
                 err(f"{where} a source needs `url` and `note`", fid)
@@ -288,6 +339,8 @@ def survey(plans: dict[str, dict], refs: dict[str, Reference]) -> tuple[Problems
             ref = refs.get(r.get("impl", ""))
             if ref is None:
                 err(f"{where} reference names unknown implementation `{r.get('impl')}`", fid)
+                continue
+            if local:
                 continue
             file = ref.checkout / r["path"]
             if not file.exists():
@@ -306,6 +359,18 @@ def survey(plans: dict[str, dict], refs: dict[str, Reference]) -> tuple[Problems
                 continue
             sid = (ref.key, declared["path"])
             manual = bool(declared.get("manual", False))
+            if local:
+                for test in declared.get("test", []):
+                    name = test["name"]
+                    if "na" in test and ("test" in test or "target" in test):
+                        err(f"{where} `{name}` has both `na` and a mapping", fid)
+                    if "na" not in test and not test.get("target", declared.get("target")):
+                        err(f"{where} `{name}` has no target file (set suite.target)", fid)
+                for defer in declared.get("defer", []):
+                    name, to = defer.get("name", ""), defer.get("to", "")
+                    if not to or to == fid:
+                        err(f"{where} `{name}` must be deferred to another feature", fid)
+                continue
             found = reference_tests(ref, declared["path"])
             if found is None:
                 err(f"{where} suite {sid[0]}:{sid[1]} does not exist", fid)
@@ -348,10 +413,39 @@ def survey(plans: dict[str, dict], refs: dict[str, Reference]) -> tuple[Problems
                 if slot in own_names and own_names[slot] != f"{mapped.suite}::{mapped.name}":
                     err(f"{where} {slot[0]}::{slot[1]} maps two reference tests", fid)
                 own_names[slot] = f"{mapped.suite}::{mapped.name}"
+                if mapped.target and mapped.test:
+                    status = mapped.status
+                    if status == "ignored":
+                        err(
+                            f"{where} mapped test {mapped.target}::{mapped.test} "
+                            f"is ignored/skipped without `ref-todo`",
+                            fid,
+                        )
+                    elif is_done and status != "implemented":
+                        err(
+                            f"{where} mapped test {mapped.target}::{mapped.test} is `{status}` "
+                            f"on a done plan",
+                            fid,
+                        )
         for test in plan.get("test", []):
-            for key in ("target", "name", "covers"):
-                if not test.get(key):
-                    err(f"{where} own test is missing `{key}`", fid)
+            missing_keys = [key for key in ("target", "name", "covers") if not test.get(key)]
+            for key in missing_keys:
+                err(f"{where} own test is missing `{key}`", fid)
+            if missing_keys:
+                continue
+            status = own_status(test)
+            if status == "ignored":
+                err(
+                    f"{where} own test {test['target']}::{test['name']} is ignored/skipped "
+                    f"without `ref-todo`",
+                    fid,
+                )
+            elif is_done and status != "implemented":
+                err(
+                    f"{where} own test {test['target']}::{test['name']} is `{status}` "
+                    f"on a done plan",
+                    fid,
+                )
         for unknown in plan.get("unknown", []):
             uid = unknown.get("id", "")
             for key in ("id", "question", "assumed", "if_wrong", "test"):
@@ -365,24 +459,29 @@ def survey(plans: dict[str, dict], refs: dict[str, Reference]) -> tuple[Problems
                 err(f"{where} unknown id `{uid}` is also used by {unknown_ids[uid]}", fid)
             unknown_ids[uid] = fid
 
-    for suite in suites.values():
-        label = f"{suite.impl}:{suite.path}"
-        for name in suite.waiting:
-            for by, to in suite.deferred[name]:
-                state = "has not claimed it" if to in plans else "has no plan yet"
-                warn(f"deferred: {label} :: {name} ({by} left it to {to}, which {state})", by, to)
-        if not suite.manual and not suite.rest_na:
-            for name in suite.rest:
-                err(
-                    f"unassigned: {label} :: {name} (map it, mark it na, defer it, "
-                    f"or give the suite a rest_na reason)",
-                    *suite.declared_by,
-                )
+    if not local:
+        for suite in suites.values():
+            label = f"{suite.impl}:{suite.path}"
+            for name in suite.waiting:
+                for by, to in suite.deferred[name]:
+                    state = "has not claimed it" if to in plans else "has no plan yet"
+                    warn(
+                        f"deferred: {label} :: {name} ({by} left it to {to}, which {state})",
+                        by,
+                        to,
+                    )
+            if not suite.manual and not suite.rest_na:
+                for name in suite.rest:
+                    err(
+                        f"unassigned: {label} :: {name} (map it, mark it na, defer it, "
+                        f"or give the suite a rest_na reason)",
+                        *suite.declared_by,
+                    )
     return problems, list(suites.values())
 
 
 def counts(tests: list[Mapped]) -> dict[str, int]:
-    out = {"implemented": 0, "todo": 0, "planned": 0, "na": 0}
+    out = {"implemented": 0, "todo": 0, "ignored": 0, "planned": 0, "na": 0}
     for t in tests:
         out[t.status] += 1
     return out
@@ -476,8 +575,8 @@ def cmd_order() -> int:
     return 0
 
 
-def cmd_check() -> int:
-    problems, _ = survey(load_plans(), load_references())
+def cmd_check(*, local: bool = False) -> int:
+    problems, _ = survey(load_plans(), load_references(), local=local)
     for line, _ in problems.warnings:
         print(f"warning: {line}")
     for line, _ in problems.errors:
@@ -597,7 +696,12 @@ def main() -> int:
     suite.add_argument("impl")
     suite.add_argument("path")
     suite.add_argument("--target")
-    sub.add_parser("check")
+    check = sub.add_parser("check")
+    check.add_argument(
+        "--local",
+        action="store_true",
+        help="validate plans and mailtide tests without requiring external reference checkouts",
+    )
     report = sub.add_parser("report")
     report.add_argument("features", nargs="*")
     sub.add_parser("order")
@@ -609,7 +713,7 @@ def main() -> int:
     if args.cmd == "suite-tests":
         return cmd_suite_tests(args.impl, args.path, args.target)
     if args.cmd == "check":
-        return cmd_check()
+        return cmd_check(local=args.local)
     if args.cmd == "order":
         return cmd_order()
     if args.cmd == "unknowns":

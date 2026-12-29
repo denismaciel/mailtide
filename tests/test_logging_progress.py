@@ -24,15 +24,21 @@ class Collect(logging.Handler):
     def __init__(self) -> None:
         super().__init__(level=logging.DEBUG)
         self.records: list[logging.LogRecord] = []
+        self._cond = threading.Condition()
 
     def emit(self, record: logging.LogRecord) -> None:
-        self.records.append(record)
+        with self._cond:
+            self.records.append(record)
+            self._cond.notify_all()
 
-
-def wait_for(predicate, timeout_s: float = 3.0) -> None:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline and not predicate():
-        time.sleep(0.02)
+    def wait_for(self, predicate, timeout_s: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        with self._cond:
+            while not predicate(self.records):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                self._cond.wait(timeout=remaining)
 
 
 def test_events_reach_the_host_logger_without_addresses(gmail: tuple[Mailbox, str]) -> None:
@@ -42,29 +48,32 @@ def test_events_reach_the_host_logger_without_addresses(gmail: tuple[Mailbox, st
     logger = logging.getLogger("mailtide.test")
     logger.addHandler(handler)
     logger.setLevel(logging.DEBUG)
-    config = dataclasses.replace(
-        make_config(origin), log=Log(level="debug", logger="mailtide.test")
-    )
-    runner = mailtide.BlockingRunner(config, tokens)
-    runner.migrate()
-    runner.track("alice@example.com")
-    runner.run(ACCOUNT, budget_s=30)
-    wait_for(lambda: any(r.getMessage() == "run finished" for r in handler.records))
+    try:
+        config = dataclasses.replace(
+            make_config(origin), log=Log(level="debug", logger="mailtide.test")
+        )
+        runner = mailtide.BlockingRunner(config, tokens)
+        runner.migrate()
+        runner.track("alice@example.com")
+        runner.run(ACCOUNT, budget_s=30)
+        handler.wait_for(lambda records: any(r.getMessage() == "run finished" for r in records))
 
-    finished = next(r for r in handler.records if r.getMessage() == "run finished")
-    assert finished.levelno == logging.INFO
-    fields = getattr(finished, "mailtide", {})
-    assert fields["stop"] == "idle" and fields["commits"] >= 1 and fields["imported"] == 1
-    assert isinstance(fields["duration_ms"], int)
-    assert len(fields["account"]) == 16 and "@" not in fields["account"]
-    requests = [r for r in handler.records if r.getMessage() == "gmail request"]
-    assert {getattr(r, "mailtide", {})["request"] for r in requests} >= {
-        "list_labels",
-        "import_message",
-    }
-    for record in handler.records:
-        assert "alice" not in record.getMessage() + repr(getattr(record, "mailtide", {}))
-    assert all(r.getMessage() for r in handler.records), "no dependency (sqlx) events"
+        finished = next(r for r in handler.records if r.getMessage() == "run finished")
+        assert finished.levelno == logging.INFO
+        fields = getattr(finished, "mailtide", {})
+        assert fields["stop"] == "idle" and fields["commits"] >= 1 and fields["imported"] == 1
+        assert isinstance(fields["duration_ms"], int)
+        assert len(fields["account"]) == 16 and "@" not in fields["account"]
+        requests = [r for r in handler.records if r.getMessage() == "gmail request"]
+        assert {getattr(r, "mailtide", {})["request"] for r in requests} >= {
+            "list_labels",
+            "import_message",
+        }
+        for record in handler.records:
+            assert "alice" not in record.getMessage() + repr(getattr(record, "mailtide", {}))
+        assert all(r.getMessage() for r in handler.records), "no dependency (sqlx) events"
+    finally:
+        logger.removeHandler(handler)
 
 
 def test_off_logs_nothing(gmail: tuple[Mailbox, str]) -> None:
@@ -74,33 +83,50 @@ def test_off_logs_nothing(gmail: tuple[Mailbox, str]) -> None:
     logger = logging.getLogger("mailtide.quiet")
     logger.addHandler(handler)
     logger.setLevel(logging.DEBUG)
-    config = dataclasses.replace(make_config(origin), log=Log(level="off", logger="mailtide.quiet"))
-    runner = mailtide.BlockingRunner(config, tokens)
-    runner.migrate()
-    runner.track("alice@example.com")
-    runner.run(ACCOUNT, budget_s=30)
-    time.sleep(0.3)
-    assert handler.records == []
+    try:
+        config = dataclasses.replace(
+            make_config(origin), log=Log(level="off", logger="mailtide.quiet")
+        )
+        runner = mailtide.BlockingRunner(config, tokens)
+        runner.migrate()
+        runner.track("alice@example.com")
+        runner.run(ACCOUNT, budget_s=30)
+        del runner
+        # level="off" installs LevelFilter::OFF and spawns no mailtide-log drain thread.
+        assert handler.records == []
+    finally:
+        logger.removeHandler(handler)
 
 
 def test_progress_reaches_the_callers_loop_and_context(gmail: tuple[Mailbox, str]) -> None:
     mailbox, origin = gmail
-    for i in range(6):
+    for i in range(3):
         mailbox.add(f"m{i}", ["INBOX"])
-    mailbox.delay_s = 0.25  # a slow Gmail: the run lasts a few seconds
     activity: contextvars.ContextVar[str | None] = contextvars.ContextVar("activity", default=None)
     seen: list[tuple[int, object, bool]] = []
 
     async def main() -> None:
         loop_thread = threading.get_ident()
         activity.set("heartbeat-me")
+        progress_reported = asyncio.Event()
+        gated = False
+
+        async def gated_tokens(_account: str) -> tuple[str, int]:
+            nonlocal gated
+            if not gated:
+                gated = True
+                # Hold the first Gmail call only until ProgressTracker fires its
+                # first heartbeat, avoiding per-request wall-clock delays.
+                await asyncio.wait_for(progress_reported.wait(), timeout=5.0)
+            return ("test-token", 2**62)
 
         def on_progress(progress: mailtide.Progress) -> None:
             seen.append(
                 (progress.gmail_requests, activity.get(), threading.get_ident() == loop_thread)
             )
+            progress_reported.set()
 
-        runner = mailtide.Runner(make_config(origin), tokens)
+        runner = mailtide.Runner(make_config(origin), gated_tokens)
         await runner.migrate()
         await runner.track("alice@example.com")
         outcome = await runner.run(ACCOUNT, budget_s=60, on_progress=on_progress)
@@ -138,7 +164,9 @@ def test_failing_clock_logs_warning_and_falls_back(gmail: tuple[Mailbox, str]) -
         runner.track(ACCOUNT)
         outcome = runner.run(ACCOUNT, budget_s=30)
         assert outcome.stop == "idle"
-        wait_for(lambda: any("clock callback failed" in r.getMessage() for r in handler.records))
+        handler.wait_for(
+            lambda records: any("clock callback failed" in r.getMessage() for r in records)
+        )
         warning = next(r for r in handler.records if "clock callback failed" in r.getMessage())
         assert warning.levelno == logging.WARNING
         assert "secret-clock-detail" not in (

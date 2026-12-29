@@ -58,6 +58,7 @@ jobs:
           version: "0.12.4"
           enable-cache: false
       - run: uv run --no-project scripts/zero_tests.py report --min-implemented 69
+      - run: uv run --no-project scripts/features.py check --local
 
   simulation:
     runs-on: ubuntu-latest

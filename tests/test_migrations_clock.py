@@ -55,10 +55,34 @@ def test_an_unmigrated_database_refuses_to_sync() -> None:
     assert runner.schema().state == "current"
 
 
+NON_DATABASE_METHODS = frozenset(
+    {
+        "migrate",
+        "schema",
+        "health",
+        "read_blob",
+        "parts",
+        "open_part",
+        "read_part",
+    }
+)
+
+
+def _valid_outgoing_raw() -> bytes:
+    """RFC 5322 bytes with a valid X-Mailtide-Id and recipient so send/draft
+    calls pass input validation and reach ensure_schema()."""
+    return (
+        f"From: {ACCOUNT}\r\nTo: bob@example.com\r\nSubject: Schema check\r\n"
+        f"X-Mailtide-Id: {mailtide.new_tracking_id()}\r\n"
+        "Message-ID: <schema-check@example.com>\r\n\r\nBody\r\n"
+    ).encode()
+
+
 def every_database_call(
     runner: mailtide.BlockingRunner, state: str
 ) -> dict[str, Callable[[], object]]:
     """Every runner method that reads or writes the database."""
+    raw = _valid_outgoing_raw()
     return {
         "track": lambda: runner.track(ACCOUNT),
         "run": lambda: runner.run(ACCOUNT),
@@ -68,6 +92,8 @@ def every_database_call(
         "drift": lambda: runner.drift(ACCOUNT, ["m1"]),
         "search": lambda: runner.search(ACCOUNT, "x"),
         "search_threads": lambda: runner.search_threads(ACCOUNT, "x"),
+        "purge": lambda: runner.purge(ACCOUNT, message_ids=["m1"]),
+        "empty": lambda: runner.empty(ACCOUNT, "trash"),
         "notify": lambda: runner.notify(ACCOUNT, 7),
         "head": lambda: runner.head(ACCOUNT),
         "status": lambda: runner.status(ACCOUNT),
@@ -80,9 +106,22 @@ def every_database_call(
         "delete_label": lambda: runner.delete_label(ACCOUNT, "Label_1"),
         "messages": lambda: runner.messages(ACCOUNT, ["m1"]),
         "threads": lambda: runner.threads(ACCOUNT, ["t-m1"]),
+        "create_draft": lambda: runner.create_draft(ACCOUNT, raw),
+        "update_draft": lambda: runner.update_draft(ACCOUNT, "r1", raw),
+        "delete_draft": lambda: runner.delete_draft(ACCOUNT, "r1"),
+        "send_draft": lambda: runner.send_draft(ACCOUNT, "r1"),
         "drafts": lambda: runner.drafts(ACCOUNT),
         "draft": lambda: runner.draft(ACCOUNT, "r1"),
         "drafts_for_threads": lambda: runner.drafts_for_threads(ACCOUNT, ["t-m1"]),
+        "read_draft": lambda: runner.read_draft(ACCOUNT, "r1"),
+        "submit": lambda: runner.submit(ACCOUNT, raw),
+        "send": lambda: runner.send(ACCOUNT, raw),
+        "cancel_submission": lambda: runner.cancel_submission(ACCOUNT, "k1"),
+        "submission": lambda: runner.submission(ACCOUNT, "k1"),
+        "submissions": lambda: runner.submissions(ACCOUNT),
+        "submission_content": lambda: runner.submission_content(ACCOUNT, "k1"),
+        "reply_plan": lambda: runner.reply_plan(ACCOUNT, "m1"),
+        "forward_plan": lambda: runner.forward_plan(ACCOUNT, "m1"),
         "changes": lambda: runner.changes(ACCOUNT),
         "compact": lambda: runner.compact(ACCOUNT, state),
         "ack": lambda: runner.ack(ACCOUNT, "indexer", state),
@@ -91,6 +130,22 @@ def every_database_call(
         "message_ids": lambda: runner.message_ids(ACCOUNT),
         "refresh_facts": lambda: runner.refresh_facts(ACCOUNT),
     }
+
+
+def _assert_all_blocking_runner_methods_accounted_for(
+    calls: dict[str, Callable[[], object]],
+) -> None:
+    db_methods = set(calls)
+    public_methods = {
+        name
+        for name in dir(mailtide.BlockingRunner)
+        if not name.startswith("_") and callable(getattr(mailtide.BlockingRunner, name))
+    }
+    assert db_methods.isdisjoint(NON_DATABASE_METHODS), db_methods & NON_DATABASE_METHODS
+    assert db_methods | NON_DATABASE_METHODS == public_methods, (
+        f"uncovered={sorted(public_methods - db_methods - NON_DATABASE_METHODS)}, "
+        f"extra={sorted((db_methods | NON_DATABASE_METHODS) - public_methods)}"
+    )
 
 
 def a_state_string() -> str:
@@ -103,8 +158,11 @@ def a_state_string() -> str:
 
 
 def test_reads_refuse_an_unmigrated_database_as_writes_do() -> None:
-    runner = mailtide.BlockingRunner(make_config(), tokens)
-    for name, call in every_database_call(runner, a_state_string()).items():
+    config = Config(Database("sqlite::memory:"), Blobs("memory:///"), purge="trash_and_spam")
+    runner = mailtide.BlockingRunner(config, tokens)
+    calls = every_database_call(runner, a_state_string())
+    _assert_all_blocking_runner_methods_accounted_for(calls)
+    for name, call in calls.items():
         with pytest.raises(mailtide.SchemaOutOfDate, match="migrate"):
             call()
             pytest.fail(name)
@@ -115,7 +173,9 @@ def test_reads_refuse_a_database_a_newer_build_migrated(tmp_path: Path) -> None:
     """A build that is too old refuses instead of misreading rows it does not
     know; only the schema status, health and blob reads still answer."""
     path = tmp_path / "mail.db"
-    config = Config(Database(f"sqlite:{path}?mode=rwc"), Blobs("memory:///"))
+    config = Config(
+        Database(f"sqlite:{path}?mode=rwc"), Blobs("memory:///"), purge="trash_and_spam"
+    )
     newer = mailtide.BlockingRunner(config, tokens)
     newer.migrate()
     newer.track(ACCOUNT)
@@ -125,7 +185,9 @@ def test_reads_refuse_a_database_a_newer_build_migrated(tmp_path: Path) -> None:
             "INSERT INTO mailtide_schema (version) VALUES (?)", (mailtide.SCHEMA_VERSION + 1,)
         )
     older = mailtide.BlockingRunner(config, tokens)
-    for name, call in every_database_call(older, a_state_string()).items():
+    calls = every_database_call(older, a_state_string())
+    _assert_all_blocking_runner_methods_accounted_for(calls)
+    for name, call in calls.items():
         with pytest.raises(mailtide.SchemaOutOfDate, match="upgrade"):
             call()
             pytest.fail(name)

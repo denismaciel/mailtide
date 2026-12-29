@@ -189,10 +189,13 @@ def _skip_call(src: str, open_paren: int) -> int:
 
 # ---------------------------------------------------------------- Rust parsing
 
+RUST_ATTR_TOKEN = re.compile(r'//[^\n]*|(#\[(?:[^\]"]|"(?:\\.|[^"\\])*")*\])')
 RUST_TEST = re.compile(
-    r"#\[(?:tokio::)?test(?:\([^)]*\))?\]\s*(?P<attrs>(?:#\[[^\]]*\]\s*)*)(?:pub\s+)?(?:async\s+)?fn\s+(?P<name>\w+)",
+    r'(?P<attrs>(?:#\[(?:[^\]"]|"(?:\\.|[^"\\])*")*\]\s*(?://[^\n]*\n\s*)*)+)'
+    r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(?P<name>\w+)",
 )
-IGNORE = re.compile(r'#\[ignore(?:\s*=\s*"(?P<reason>[^"]*)")?\]')
+TEST_ATTR = re.compile(r'#\[(?:[A-Za-z_]\w*::)*test(?:\((?:[^)"]|"(?:\\.|[^"\\])*")*\))?\]')
+IGNORE = re.compile(r'#\[ignore(?:\s*=\s*"(?P<reason>(?:\\.|[^"\\])*)")?\]')
 
 
 def rust_tests(path: Path) -> dict[str, str]:
@@ -201,7 +204,13 @@ def rust_tests(path: Path) -> dict[str, str]:
         return {}
     found: dict[str, str] = {}
     for m in RUST_TEST.finditer(path.read_text()):
-        ignore = IGNORE.search(m.group("attrs"))
+        attr_list = [tok for tok in RUST_ATTR_TOKEN.findall(m.group("attrs")) if tok]
+        if not any(TEST_ATTR.fullmatch(attr) for attr in attr_list):
+            continue
+        ignore = next(
+            (im for attr in attr_list if (im := IGNORE.fullmatch(attr)) is not None),
+            None,
+        )
         if ignore is None:
             found[m.group("name")] = "implemented"
         elif (ignore.group("reason") or "").startswith("zero-na"):
