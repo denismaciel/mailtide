@@ -156,16 +156,20 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let delivered = Arc::new(tokio::sync::Notify::new());
         let recv_clone = Arc::clone(&received);
+        let delivered_clone = Arc::clone(&delivered);
         let srv = tokio::spawn(async move {
             if let Ok((stream, _)) = listener.accept().await {
                 let io = TokioIo::new(stream);
                 let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
                     let recv = Arc::clone(&recv_clone);
+                    let done = Arc::clone(&delivered_clone);
                     async move {
                         let body = req.into_body().collect().await.expect("body").to_bytes();
                         let val: serde_json::Value = serde_json::from_slice(&body).expect("json");
                         recv.lock().expect("lock").push(val);
+                        done.notify_one();
                         Ok::<_, std::io::Error>(http::Response::new(http_body_util::Full::new(
                             bytes::Bytes::from_static(b"ok"),
                         )))
@@ -175,13 +179,15 @@ mod tests {
             }
         });
 
-        let notifier = PushNotifier::new(Some(format!("http://{addr}")), Duration::from_millis(40));
+        let notifier = PushNotifier::new(Some(format!("http://{addr}")), Duration::from_millis(15));
         // Out-of-order updates: 25 followed by 12 must NOT regress to 12.
         notifier.notify("alice@example.com".to_owned(), 25);
         notifier.notify("alice@example.com".to_owned(), 12);
         notifier.notify("alice@example.com".to_owned(), 19);
 
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::timeout(Duration::from_secs(2), delivered.notified())
+            .await
+            .expect("push webhook delivered");
         let payloads = received.lock().expect("lock").clone();
         assert_eq!(payloads.len(), 1);
         assert_eq!(payloads[0]["emailAddress"], "alice@example.com");

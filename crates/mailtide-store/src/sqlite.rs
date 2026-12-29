@@ -235,6 +235,32 @@ mod tests {
             store.label_generation(account).await.err(),
         );
         assert_draft_calls_refused(store, account, applied).await;
+        assert_submission_calls_refused(store, account, &refused).await;
+    }
+
+    /// Raw submission [`Store`] methods, each refused like every other call.
+    async fn assert_submission_calls_refused(
+        store: &SqliteStore,
+        account: &AccountId,
+        refused: &impl Fn(&str, Option<StoreError>),
+    ) {
+        use mailtide::submission::{SubmissionKey, SubmissionState, SubmissionWrite};
+        let key = SubmissionKey("sub-1".into());
+        refused(
+            "write_submission",
+            store
+                .write_submission(account, 1, &SubmissionWrite::Expire, Timestamp(0))
+                .await
+                .err(),
+        );
+        refused("submission", store.submission(account, &key).await.err());
+        refused(
+            "submissions",
+            store
+                .submissions(account, None, &[SubmissionState::Pending], 10)
+                .await
+                .err(),
+        );
     }
 
     /// The draft index's [`Store`] methods, as [`assert_every_call_refused`].
@@ -2504,5 +2530,382 @@ mod tests {
             }
             assert_eq!(winners, 1, "round {round}");
         }
+    }
+
+    async fn seed_v11_store(store: &SqliteStore) {
+        let all = crate::sql::migrations();
+        run_statements(store, &all[..11]).await;
+        for stmt in [
+            "INSERT INTO mailtide_accounts
+               (account, epoch, engine_version, cursor, sync, watch_expiration, last_activity,
+                cooldown, rng_seed, seq, log_floor, generation)
+             VALUES ('a@example.com', 1, 1, 7, '\"Live\"', NULL, NULL, NULL, 0, 1, 0, 1)",
+            "INSERT INTO mailtide_messages
+               (account, id, thread_id, labels, checkpoint, unverified, content)
+             VALUES ('a@example.com', 'm1', 't1', '[\"INBOX\"]', 7, NULL, NULL)",
+            "INSERT INTO mailtide_labels (account, id, name, kind, defined_seq)
+             VALUES ('a@example.com', 'Label_1', 'Work', 'user', 1)",
+            "INSERT INTO mailtide_drafts
+               (account, id, message, thread_id, tracking_id, state, since)
+             VALUES ('a@example.com', 'r1', 'm_draft', 't1', 'tok-draft-1', '\"Saved\"', 1)",
+        ] {
+            store.inner.execute_for_tests(stmt).await.expect("seed v11");
+        }
+    }
+
+    fn migration_12_rollback() -> &'static [&'static str] {
+        &[
+            "DELETE FROM mailtide_schema WHERE version = 17",
+            "DROP INDEX IF EXISTS mailtide_drafts_thread",
+            "DELETE FROM mailtide_schema WHERE version = 16",
+            "CREATE INDEX IF NOT EXISTS mailtide_messages_checkpoint ON mailtide_messages (account, checkpoint)",
+            "DROP INDEX IF EXISTS mailtide_jobs_due",
+            "DROP INDEX IF EXISTS mailtide_jobs_ready",
+            "CREATE INDEX IF NOT EXISTS mailtide_jobs_ready ON mailtide_jobs (account, state, priority, due_at)",
+            "DELETE FROM mailtide_schema WHERE version = 15",
+            "DROP INDEX IF EXISTS mailtide_messages_unverified",
+            "DROP INDEX IF EXISTS mailtide_messages_pending_content",
+            "DELETE FROM mailtide_schema WHERE version = 14",
+            "DROP INDEX IF EXISTS mailtide_jobs_message",
+            "DELETE FROM mailtide_schema WHERE version = 13",
+            "DELETE FROM mailtide_jobs WHERE kind = 5",
+            "DELETE FROM mailtide_changes WHERE change LIKE '{\"SubmissionChanged\"%'",
+            "DROP TABLE mailtide_send_tokens",
+            "DROP TABLE mailtide_submissions",
+            "DELETE FROM mailtide_schema WHERE version = 12",
+        ]
+    }
+
+    fn sample_submission_row(key: &str, tracking_id: &str) -> mailtide::submission::SubmissionRow {
+        use mailtide::ids::BlobRef;
+        use mailtide::submission::{Submission, SubmissionKey, SubmissionRow, SubmissionState};
+        SubmissionRow {
+            view: Submission {
+                key: SubmissionKey(key.into()),
+                tracking_id: tracking_id.into(),
+                state: SubmissionState::Pending,
+                send_at: Timestamp(10),
+                confirmation_deadline: None,
+                message_id: None,
+                thread_id: None,
+                refusal: None,
+                retry_at: None,
+            },
+            fingerprint: "fp-1".into(),
+            content_digest: "cd-1".into(),
+            target_thread: None,
+            blob: Some(BlobRef(format!("outbox/{key}.eml"))),
+            due_at: Some(Timestamp(10)),
+            dispatch: None,
+            terminal_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_12_is_additive_and_revertible() {
+        use crate::sql::{SCHEMA_VERSION, SchemaState};
+        use mailtide::ids::{DraftId, HistoryId};
+        use mailtide::submission::{SubmissionKey, SubmissionWrite};
+
+        let store = SqliteStore::connect("sqlite::memory:")
+            .await
+            .expect("store");
+        seed_v11_store(&store).await;
+        assert_eq!(
+            store.inner.schema().await.expect("schema v11"),
+            SchemaState::Behind {
+                applied: 11,
+                expected: SCHEMA_VERSION,
+            }
+        );
+
+        store.migrate().await.expect("upgrade from v11");
+        let account = AccountId("a@example.com".into());
+        let snapshot = store
+            .claim(&account, mailtide::ids::ENGINE_VERSION)
+            .await
+            .expect("claim");
+        assert_eq!(snapshot.cursor, Some(HistoryId(7)));
+        assert!(
+            store
+                .submissions(&account, None, &[], 10)
+                .await
+                .expect("empty")
+                .is_empty()
+        );
+        assert!(
+            store
+                .draft(&account, &DraftId("r1".into()))
+                .await
+                .expect("draft")
+                .is_some()
+        );
+
+        let key = SubmissionKey("sub-1".into());
+        let write =
+            SubmissionWrite::Admit(Box::new(sample_submission_row("sub-1", "tok-sub-0001")));
+        store
+            .write_submission(&account, 1, &write, Timestamp(5))
+            .await
+            .expect("admit");
+        assert!(
+            store
+                .submission(&account, &key)
+                .await
+                .expect("read")
+                .is_some()
+        );
+
+        for stmt in migration_12_rollback() {
+            store.inner.execute_for_tests(stmt).await.expect("rollback");
+        }
+        assert_eq!(
+            store.inner.schema().await.expect("schema after rollback"),
+            SchemaState::Behind {
+                applied: 11,
+                expected: SCHEMA_VERSION,
+            }
+        );
+        let jobs = store
+            .inner
+            .text_for_tests("SELECT CAST(COUNT(*) AS TEXT) FROM mailtide_jobs WHERE kind = 5")
+            .await
+            .expect("kind 5 jobs");
+        let changes = store
+            .inner
+            .text_for_tests(
+                "SELECT CAST(COUNT(*) AS TEXT) FROM mailtide_changes
+                 WHERE change LIKE '{\"SubmissionChanged\"%'",
+            )
+            .await
+            .expect("submission changes");
+        assert_eq!((jobs.as_str(), changes.as_str()), ("0", "0"));
+
+        store.migrate().await.expect("re-migrate");
+        assert_eq!(
+            store.inner.schema().await.expect("schema re-migrated"),
+            SchemaState::Current {
+                version: SCHEMA_VERSION,
+            }
+        );
+        assert!(
+            store
+                .submissions(&account, None, &[], 10)
+                .await
+                .expect("empty")
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .messages(&account, &[MessageId("m1".into())])
+                .await
+                .expect("msgs")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn migrations_11_and_12_are_idempotent_with_precreated_objects() {
+        use crate::sql::{SCHEMA_VERSION, SchemaState, migrations};
+
+        let all = migrations();
+
+        // Pre-create migration 11 tables and singleton row before running migrate().
+        let store11 = SqliteStore::connect("sqlite::memory:")
+            .await
+            .expect("store11");
+        run_statements(&store11, &all[..10]).await;
+        for stmt in [
+            "CREATE TABLE mailtide_generation (singleton BIGINT PRIMARY KEY, generation BIGINT NOT NULL)",
+            "INSERT INTO mailtide_generation (singleton, generation) VALUES (1, 4611686018427387999)",
+            "CREATE TABLE mailtide_audit_seen (account TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (account, id))",
+        ] {
+            store11
+                .inner
+                .execute_for_tests(stmt)
+                .await
+                .expect("precreate m11");
+        }
+        store11
+            .migrate()
+            .await
+            .expect("migrate over precreated m11");
+        assert_eq!(
+            store11.inner.schema().await.expect("schema"),
+            SchemaState::Current {
+                version: SCHEMA_VERSION,
+            }
+        );
+        assert_eq!(
+            store11
+                .inner
+                .text_for_tests(
+                    "SELECT CAST(generation AS TEXT) FROM mailtide_generation WHERE singleton = 1",
+                )
+                .await
+                .expect("generation preserved"),
+            "4611686018427387999",
+            "ON CONFLICT (singleton) DO NOTHING must preserve existing generation row"
+        );
+
+        // Pre-create migration 12 tables and indexes before running migrate().
+        let store12 = SqliteStore::connect("sqlite::memory:")
+            .await
+            .expect("store12");
+        run_statements(&store12, &all[..11]).await;
+        for stmt in [
+            "CREATE TABLE mailtide_submissions (
+               account TEXT NOT NULL, key TEXT NOT NULL, tracking_id TEXT NOT NULL,
+               state TEXT NOT NULL, due_at BIGINT, data TEXT NOT NULL, PRIMARY KEY(account, key))",
+            "CREATE UNIQUE INDEX mailtide_submissions_tracking ON mailtide_submissions(account, tracking_id)",
+            "CREATE INDEX mailtide_submissions_due ON mailtide_submissions(account, due_at, key)",
+            "CREATE TABLE mailtide_send_tokens (
+               account TEXT NOT NULL, tracking_id TEXT NOT NULL, owner TEXT NOT NULL,
+               PRIMARY KEY(account, tracking_id))",
+        ] {
+            store12
+                .inner
+                .execute_for_tests(stmt)
+                .await
+                .expect("precreate m12");
+        }
+        store12
+            .migrate()
+            .await
+            .expect("migrate over precreated m12");
+        assert_eq!(
+            store12.inner.schema().await.expect("schema"),
+            SchemaState::Current {
+                version: SCHEMA_VERSION,
+            }
+        );
+    }
+
+    async fn schema_table_with(values_sql: &str) -> SqliteStore {
+        let store = SqliteStore::connect("sqlite::memory:")
+            .await
+            .expect("store");
+        store
+            .inner
+            .execute_for_tests("CREATE TABLE mailtide_schema (version BIGINT PRIMARY KEY)")
+            .await
+            .expect("table");
+        store
+            .inner
+            .execute_for_tests(&format!(
+                "INSERT INTO mailtide_schema (version) VALUES {values_sql}"
+            ))
+            .await
+            .expect("insert");
+        store
+    }
+
+    #[tokio::test]
+    async fn gapped_or_non_positive_schema_versions_are_corrupt() {
+        use crate::sql::SCHEMA_VERSION;
+
+        // 1. Gapped schema: versions 1..=10 and 13 (missing 11 and 12) must return Corrupt.
+        let gapped = schema_table_with("(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(13)").await;
+        assert!(matches!(
+            gapped.inner.schema().await,
+            Err(StoreError::Corrupt(ref msg)) if msg.contains("non-contiguous")
+        ));
+        assert!(matches!(
+            gapped.migrate().await,
+            Err(StoreError::Corrupt(_))
+        ));
+        assert!(matches!(
+            gapped.accounts().await,
+            Err(StoreError::Corrupt(_))
+        ));
+
+        // 2. Missing version 1, zero, and negative versions are Corrupt.
+        for values in ["(2)", "(0)", "(-1)"] {
+            let bad = schema_table_with(values).await;
+            assert!(
+                matches!(bad.inner.schema().await, Err(StoreError::Corrupt(_))),
+                "schema {values} must be Corrupt"
+            );
+            assert!(
+                matches!(bad.migrate().await, Err(StoreError::Corrupt(_))),
+                "migrate {values} must be Corrupt"
+            );
+        }
+
+        // 3. Ahead schema with a gap (1..=SCHEMA_VERSION plus SCHEMA_VERSION + 2) is Corrupt.
+        let ahead_gap = SqliteStore::connect("sqlite::memory:")
+            .await
+            .expect("store");
+        ahead_gap.migrate().await.expect("migrate");
+        ahead_gap
+            .inner
+            .execute_for_tests(&format!(
+                "INSERT INTO mailtide_schema (version) VALUES ({})",
+                SCHEMA_VERSION + 2
+            ))
+            .await
+            .expect("insert ahead gap");
+        assert!(matches!(
+            ahead_gap.inner.schema().await,
+            Err(StoreError::Corrupt(_))
+        ));
+        assert!(matches!(
+            ahead_gap.migrate().await,
+            Err(StoreError::Corrupt(_))
+        ));
+
+        // 4. SQLite BIGINT PRIMARY KEY allows NULL rows; `{1, 3, NULL}` has COUNT(*)=3,
+        //    MIN=1, MAX=3 and must still be rejected as Corrupt.
+        let null_gap = schema_table_with("(1), (3), (NULL)").await;
+        assert!(matches!(
+            null_gap.inner.schema().await,
+            Err(StoreError::Corrupt(ref msg)) if msg.contains("NULL")
+        ));
+        assert!(matches!(
+            null_gap.migrate().await,
+            Err(StoreError::Corrupt(ref msg)) if msg.contains("NULL")
+        ));
+    }
+
+    #[tokio::test]
+    async fn ahead_schema_migrate_is_noop_and_never_caches_current() {
+        use crate::sql::{SCHEMA_VERSION, SchemaState};
+
+        let db = TempSqliteFile::new("ahead-migrate");
+        let url = db.url();
+        let newer = SqliteStore::connect(&url).await.expect("newer");
+        newer.migrate().await.expect("migrate");
+        newer
+            .inner
+            .execute_for_tests(&format!(
+                "INSERT INTO mailtide_schema (version) VALUES ({})",
+                SCHEMA_VERSION + 1
+            ))
+            .await
+            .expect("insert ahead version");
+        drop(newer);
+
+        // Fresh older store: `migrate()` is a SPEC §11 rolling-deploy no-op that never caches
+        // `schema_current = true`, so `schema()` still reports Ahead and reads/writes still refuse.
+        let older = SqliteStore::connect(&url).await.expect("older");
+        older
+            .migrate()
+            .await
+            .expect("SPEC §11: migrate() on ahead schema is a safe no-op");
+        assert_eq!(
+            older.inner.schema().await.expect("schema"),
+            SchemaState::Ahead {
+                applied: SCHEMA_VERSION + 1,
+                expected: SCHEMA_VERSION,
+            }
+        );
+        assert_eq!(
+            older.accounts().await,
+            Err(StoreError::SchemaOutOfDate {
+                applied: SCHEMA_VERSION + 1,
+                expected: SCHEMA_VERSION,
+            })
+        );
     }
 }

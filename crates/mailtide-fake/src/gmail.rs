@@ -10,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use mailtide_gmail::batch::MAX_BATCH;
+use mailtide_gmail::batch::{BATCH_PATH, MAX_BATCH};
 use mailtide_gmail::labels::PALETTE;
 use serde_json::{Value, json};
 
@@ -51,44 +51,7 @@ pub(crate) async fn handle(
         && (subpath.starts_with("messages/") || subpath.starts_with("drafts/"))
         && query_first(&query, "format") == Some("raw");
 
-    // Compute artificial latency before taking the state lock for execution.
-    let (delay_ms, jitter_ms, raw_delay_ms, created_ack) = {
-        let mut guard = ctx.state.lock().expect("state lock");
-        let g_delay = guard.global_faults.delay_ms;
-        let g_jitter = guard.global_faults.jitter_ms;
-        let (acc, created) = guard.ensure_account(&account_email);
-        let a_delay = acc.faults.delay_ms;
-        let a_jitter = acc.faults.jitter_ms;
-        let a_raw = if is_raw_fetch {
-            acc.faults.raw_delay_ms
-        } else {
-            0
-        };
-        let ack = if created && ctx.persist.is_enabled() {
-            Some(
-                ctx.persist
-                    .enqueue_delta(AccountDelta::meta_only(account_email.clone(), acc.meta())),
-            )
-        } else {
-            None
-        };
-        (
-            g_delay.saturating_add(a_delay),
-            g_jitter.saturating_add(a_jitter),
-            a_raw,
-            ack,
-        )
-    };
-    if let Some(ack) = created_ack {
-        ack.finish().await;
-    }
-
-    let total_sleep = delay_ms
-        .saturating_add(raw_delay_ms)
-        .saturating_add(jitter_for(jitter_ms));
-    if total_sleep > 0 {
-        tokio::time::sleep(Duration::from_millis(total_sleep)).await;
-    }
+    apply_account_delay(ctx, &account_email, is_raw_fetch).await;
 
     // Check blanket account refusal fault.
     if let Some(fault) = take_refusal(ctx, &account_email, RefusalSlot::Blanket).await {
@@ -116,6 +79,100 @@ pub(crate) async fn handle(
         ctx,
         Some(account_email),
         &method,
+        &full_path,
+        status,
+        started,
+    );
+    result
+}
+
+async fn apply_account_delay(ctx: &Arc<AppContext>, account_email: &str, is_raw_fetch: bool) {
+    // Compute artificial latency before taking the state lock for execution.
+    let (delay_ms, jitter_ms, raw_delay_ms, created_ack) = {
+        let mut guard = ctx.state.lock().expect("state lock");
+        let g_delay = guard.global_faults.delay_ms;
+        let g_jitter = guard.global_faults.jitter_ms;
+        let (acc, created) = guard.ensure_account(account_email);
+        let a_delay = acc.faults.delay_ms;
+        let a_jitter = acc.faults.jitter_ms;
+        let a_raw = if is_raw_fetch {
+            acc.faults.raw_delay_ms
+        } else {
+            0
+        };
+        let ack = if created && ctx.persist.is_enabled() {
+            Some(ctx.persist.enqueue_delta(AccountDelta::meta_only(
+                account_email.to_owned(),
+                acc.meta(),
+            )))
+        } else {
+            None
+        };
+        (
+            g_delay.saturating_add(a_delay),
+            g_jitter.saturating_add(a_jitter),
+            a_raw,
+            ack,
+        )
+    };
+    if let Some(ack) = created_ack {
+        ack.finish().await;
+    }
+
+    let total_sleep = delay_ms
+        .saturating_add(raw_delay_ms)
+        .saturating_add(jitter_for(jitter_ms));
+    if total_sleep > 0 {
+        tokio::time::sleep(Duration::from_millis(total_sleep)).await;
+    }
+}
+
+/// Dispatch one sub-part inside `/batch/gmail/v1` without re-applying batch-level latency
+/// or blanket refusal faults.
+async fn dispatch_batch_part(
+    ctx: &Arc<AppContext>,
+    part: BatchPart,
+    auth_header: Option<&str>,
+) -> Result<HttpReply, ()> {
+    if !part.path.starts_with("/gmail/v1/users/") {
+        return Ok(gmail_error(
+            404,
+            "notFound",
+            "Unknown Gmail batch target",
+            None,
+        ));
+    }
+    let started = Instant::now();
+    let full_path = if part.query.is_empty() {
+        part.path.clone()
+    } else {
+        format!("{}?{}", part.path, part.query)
+    };
+    let Some(account_email) = resolve_account(&part.path, auth_header) else {
+        let reply = gmail_error(401, "authError", "Invalid or missing bearer token", None);
+        log_req(ctx, None, &part.method, &full_path, 401, started);
+        return Ok(reply);
+    };
+    let subpath = strip_user_prefix(&part.path);
+    let query = parse_query(&part.query);
+    let route_parts: Vec<&str> = subpath.split('/').filter(|s| !s.is_empty()).collect();
+    let result = dispatch_gmail_route(
+        ctx,
+        &part.method,
+        &route_parts,
+        &account_email,
+        &query,
+        &part.body,
+    )
+    .await;
+    let status = match &result {
+        Ok(reply) => reply.status.as_u16(),
+        Err(()) => 0,
+    };
+    log_req(
+        ctx,
+        Some(account_email),
+        &part.method,
         &full_path,
         status,
         started,
@@ -187,6 +244,7 @@ pub(crate) async fn handle_batch(
     auth_header: Option<&str>,
     body_bytes: Bytes,
 ) -> Result<HttpReply, ()> {
+    let started = Instant::now();
     if method != Method::POST {
         return Ok(gmail_error(
             405,
@@ -195,14 +253,11 @@ pub(crate) async fn handle_batch(
             None,
         ));
     }
-    if account_from_auth(auth_header).is_none() {
-        return Ok(gmail_error(
-            401,
-            "authError",
-            "Invalid or missing bearer token",
-            None,
-        ));
-    }
+    let Some(account_email) = account_from_auth(auth_header) else {
+        let reply = gmail_error(401, "authError", "Invalid or missing bearer token", None);
+        log_req(ctx, None, &method, BATCH_PATH, 401, started);
+        return Ok(reply);
+    };
     let Some(boundary) = content_type.and_then(extract_multipart_boundary) else {
         return Ok(gmail_error(
             400,
@@ -233,30 +288,41 @@ pub(crate) async fn handle_batch(
         ));
     }
 
-    let mut out = Vec::new();
-    for part in parts {
-        let reply = if part.path.starts_with("/gmail/v1/users/") {
-            Box::pin(handle(
-                ctx,
-                part.method,
-                &part.path,
-                &part.query,
-                auth_header,
-                part.body,
-            ))
-            .await?
-        } else {
-            gmail_error(404, "notFound", "Unknown Gmail batch target", None)
-        };
-        write_batch_response_part(&mut out, part.content_id.as_deref(), &reply);
+    // Apply artificial latency and blanket refusal once per batch HTTP request rather than
+    // multiplying by the number of sub-parts.
+    apply_account_delay(ctx, &account_email, false).await;
+    if let Some(fault) = take_refusal(ctx, &account_email, RefusalSlot::Blanket).await {
+        let reply = refusal_reply(&fault);
+        log_req(
+            ctx,
+            Some(account_email),
+            &method,
+            BATCH_PATH,
+            fault.status,
+            started,
+        );
+        return Ok(reply);
     }
-    out.extend_from_slice(format!("--{BATCH_RESPONSE_BOUNDARY}--\r\n").as_bytes());
+
+    let mut replies = Vec::with_capacity(parts.len());
+    for part in parts {
+        let content_id = part.content_id.clone();
+        let reply = dispatch_batch_part(ctx, part, auth_header).await?;
+        replies.push((content_id, reply));
+    }
+
+    let response_boundary = pick_response_boundary(&replies);
+    let mut out = Vec::new();
+    for (content_id, reply) in &replies {
+        write_batch_response_part(&mut out, &response_boundary, content_id.as_deref(), reply);
+    }
+    out.extend_from_slice(format!("--{response_boundary}--\r\n").as_bytes());
 
     Ok(HttpReply {
         status: StatusCode::OK,
         headers: vec![(
             "content-type".to_owned(),
-            format!("multipart/mixed; boundary={BATCH_RESPONSE_BOUNDARY}"),
+            format!("multipart/mixed; boundary={response_boundary}"),
         )],
         body: Bytes::from(out),
     })
@@ -289,20 +355,49 @@ fn extract_multipart_boundary(content_type: &str) -> Option<String> {
     None
 }
 
+/// Split a multipart body only on line-anchored boundary delimiters so text inside a JSON body
+/// matching `--{boundary}` is never treated as a boundary.
+fn split_multipart_parts<'a>(text: &'a str, boundary: &str) -> Result<Vec<&'a str>, String> {
+    let open = format!("--{boundary}");
+    let close = format!("--{boundary}--");
+    let mut parts = Vec::new();
+    let mut current_start: Option<usize> = None;
+    let mut offset = 0;
+    let mut saw_close = false;
+    for raw_line in text.split_inclusive('\n') {
+        let line_end = offset + raw_line.len();
+        let without_nl = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let without_crlf = without_nl.strip_suffix('\r').unwrap_or(without_nl);
+        let trimmed = without_crlf.trim_end_matches([' ', '\t']);
+        if trimmed == open {
+            if let Some(start) = current_start {
+                parts.push(&text[start..offset]);
+            }
+            current_start = Some(line_end);
+        } else if trimmed == close {
+            if let Some(start) = current_start.take() {
+                parts.push(&text[start..offset]);
+            }
+            saw_close = true;
+            break;
+        }
+        offset = line_end;
+    }
+    if !saw_close {
+        return Err("Missing closing batch boundary".to_owned());
+    }
+    Ok(parts)
+}
+
 fn parse_batch_parts(body: &[u8], boundary: &str) -> Result<Vec<BatchPart>, String> {
     let text = String::from_utf8_lossy(body);
-    let delimiter = format!("--{boundary}");
     let mut parsed = Vec::new();
-    for raw in text.split(delimiter.as_str()).skip(1) {
-        let trimmed = raw
-            .strip_prefix("\r\n")
-            .or_else(|| raw.strip_prefix('\n'))
-            .unwrap_or(raw);
-        if trimmed.starts_with("--") || trimmed.trim().is_empty() {
+    for raw in split_multipart_parts(&text, boundary)? {
+        if raw.trim().is_empty() {
             continue;
         }
         let (mime_head, inner_http) =
-            split_double_newline(trimmed).ok_or_else(|| "Malformed batch MIME part".to_owned())?;
+            split_double_newline(raw).ok_or_else(|| "Malformed batch MIME part".to_owned())?;
         let mut content_id = None;
         for line in mime_head.lines() {
             if let Some((k, v)) = line.split_once(':')
@@ -334,7 +429,14 @@ fn parse_batch_parts(body: &[u8], boundary: &str) -> Result<Vec<BatchPart>, Stri
             || (target.to_owned(), String::new()),
             |(p, q)| (p.to_owned(), q.to_owned()),
         );
-        let inner_body = if let Some((_, b)) = split_double_newline(rest) {
+        // Handle both headerless inner requests (`POST ... HTTP/1.1\r\n\r\n{body}`) and inner
+        // requests carrying HTTP headers (`POST ... HTTP/1.1\r\nContent-Type: ...\r\n\r\n{body}`).
+        let inner_body = if let Some(b) = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+        {
+            Bytes::from(b.as_bytes().to_vec())
+        } else if let Some((_, b)) = split_double_newline(rest) {
             Bytes::from(b.as_bytes().to_vec())
         } else {
             Bytes::new()
@@ -350,13 +452,56 @@ fn parse_batch_parts(body: &[u8], boundary: &str) -> Result<Vec<BatchPart>, Stri
     Ok(parsed)
 }
 
+/// Split at the earliest blank-line separator (`\r\n\r\n` vs `\n\n`).
 fn split_double_newline(text: &str) -> Option<(&str, &str)> {
-    text.split_once("\r\n\r\n")
-        .or_else(|| text.split_once("\n\n"))
+    let crlf = text.find("\r\n\r\n").map(|pos| (pos, 4));
+    let lf = text.find("\n\n").map(|pos| (pos, 2));
+    let (pos, sep_len) = match (crlf, lf) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    Some((&text[..pos], &text[pos + sep_len..]))
 }
 
-fn write_batch_response_part(out: &mut Vec<u8>, content_id: Option<&str>, reply: &HttpReply) {
-    let mut header = format!("--{BATCH_RESPONSE_BOUNDARY}\r\nContent-Type: application/http\r\n");
+/// Pick a response boundary guaranteed not to collide with any serialized part payload.
+fn pick_response_boundary(parts: &[(Option<String>, HttpReply)]) -> String {
+    let collides = |candidate: &str| {
+        let needle = candidate.as_bytes();
+        parts.iter().any(|(cid, reply)| {
+            cid.as_deref().is_some_and(|id| id.contains(candidate))
+                || reply
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.contains(candidate) || v.contains(candidate))
+                || reply.body.windows(needle.len()).any(|w| w == needle)
+        })
+    };
+    if !collides(BATCH_RESPONSE_BOUNDARY) {
+        return BATCH_RESPONSE_BOUNDARY.to_owned();
+    }
+    for suffix in 1_u64.. {
+        let candidate = format!("{BATCH_RESPONSE_BOUNDARY}_{suffix}");
+        if !collides(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn write_batch_response_part(
+    out: &mut Vec<u8>,
+    boundary: &str,
+    content_id: Option<&str>,
+    reply: &HttpReply,
+) {
+    let mut header = format!("--{boundary}\r\nContent-Type: application/http\r\n");
     if let Some(id) = content_id {
         let _ = write!(header, "Content-ID: <response-{id}>\r\n");
     }

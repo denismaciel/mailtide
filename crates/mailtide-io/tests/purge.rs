@@ -4,7 +4,7 @@
 
 pub mod purge_host;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mailtide::command::GmailRequest;
 use mailtide::ids::{HistoryId, MessageId, ThreadId};
@@ -55,7 +55,7 @@ fn refusals(refused: &[(MessageId, Refusal)]) -> Vec<(&str, &'static str)> {
         .collect()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn purge_is_off_by_default() {
     let host = Host::without_policy();
     host.gmail().add("t", &["TRASH"]);
@@ -73,7 +73,7 @@ async fn purge_is_off_by_default() {
     assert_eq!(names(&outcome.purged), ["t"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn purge_is_refused_in_read_only_mode() {
     let host = Host::with(PurgePolicy::Anywhere, Access::ReadOnly);
     host.gmail().add("t", &["TRASH"]);
@@ -91,7 +91,7 @@ async fn purge_is_refused_in_read_only_mode() {
     assert!(host.gmail().requests.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn anywhere_needs_the_policy_and_the_flag() {
     let host = mirrored(PurgePolicy::TrashAndSpam, &[("i", &["INBOX"])]).await;
     let anywhere = PurgeTarget::Messages(ids(&["i"]));
@@ -114,7 +114,7 @@ async fn anywhere_needs_the_policy_and_the_flag() {
     assert!(!host.in_gmail("i"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_purged_message_is_a_tombstone_before_the_next_sync() {
     let host = mirrored(
         PurgePolicy::TrashAndSpam,
@@ -143,7 +143,7 @@ async fn a_purged_message_is_a_tombstone_before_the_next_sync() {
     assert_eq!(host.deleted_in_feed(), ["t", "s"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_stale_mirror_refuses_the_whole_purge() {
     // No cursor: the first sync hasn't finished.
     let host = Host::new(PurgePolicy::TrashAndSpam);
@@ -227,7 +227,7 @@ async fn a_stale_mirror_refuses_the_whole_purge() {
     assert!(host.in_gmail("t"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_token_without_the_full_scope_is_scope_required_and_blocks_nothing() {
     let host = mirrored(
         PurgePolicy::TrashAndSpam,
@@ -274,7 +274,7 @@ async fn a_token_without_the_full_scope_is_scope_required_and_blocks_nothing() {
     ));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn few_ids_use_delete_and_many_use_batch_delete() {
     let four = ["a", "b", "c", "d"];
     let host = mirrored(
@@ -308,7 +308,7 @@ async fn few_ids_use_delete_and_many_use_batch_delete() {
     assert_eq!(outcome.purged.len(), PURGE_MAX_IDS);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn more_than_a_thousand_ids_are_refused() {
     let host = mirrored(PurgePolicy::TrashAndSpam, &[("t", &["TRASH"])]).await;
     let named = many("x", PURGE_MAX_IDS + 1);
@@ -327,7 +327,7 @@ async fn more_than_a_thousand_ids_are_refused() {
     assert_eq!(names(&outcome.purged), ["t"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_delete_whose_answer_was_lost_is_never_sent_again() {
     let host = mirrored(
         PurgePolicy::TrashAndSpam,
@@ -351,7 +351,7 @@ async fn a_delete_whose_answer_was_lost_is_never_sent_again() {
     assert_eq!(host.gmail().deletes(), ["DELETE a"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_delete_gmail_has_not_shown_in_history_is_reported_as_sent() {
     let host = mirrored(PurgePolicy::TrashAndSpam, &[("a", &["TRASH"])]).await;
     host.gmail().late_evidence = true;
@@ -367,7 +367,7 @@ async fn a_delete_gmail_has_not_shown_in_history_is_reported_as_sent() {
     assert_eq!(host.deleted_in_feed(), ["a"], "one MessageDeleted");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_crash_after_the_delete_heals_at_the_next_sync() {
     let host = mirrored(
         PurgePolicy::TrashAndSpam,
@@ -389,7 +389,7 @@ async fn a_crash_after_the_delete_heals_at_the_next_sync() {
     assert_eq!(host.gmail().deletes(), ["DELETE a"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_deferred_purge_sends_nothing_more() {
     let host = mirrored(
         PurgePolicy::TrashAndSpam,
@@ -412,7 +412,7 @@ async fn a_deferred_purge_sends_nothing_more() {
     assert!(host.gmail().deletes().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_delete_never_waits_for_the_quota_gate() {
     // The gate would admit the delete 50 ms later, well within the budget:
     // waiting would send it long after its check, so it is not sent.
@@ -431,7 +431,7 @@ async fn a_delete_never_waits_for_the_quota_gate() {
     assert!(host.gmail().deletes().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_restore_admitted_here_during_the_history_read_refuses_the_id() {
     let host = mirrored(
         PurgePolicy::TrashAndSpam,
@@ -448,7 +448,7 @@ async fn a_restore_admitted_here_during_the_history_read_refuses_the_id() {
     assert_eq!(host.gmail().deletes(), ["DELETE b"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_429_or_a_5xx_on_a_delete_is_never_resent() {
     let three = [
         ("a", &["TRASH"][..]),
@@ -481,7 +481,7 @@ async fn a_429_or_a_5xx_on_a_delete_is_never_resent() {
     assert_eq!(host.gmail().deletes(), ["DELETE a"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_lost_answer_on_a_batch_is_never_resent() {
     let five = ["a", "b", "c", "d", "e"];
     let host = mirrored(
@@ -501,7 +501,7 @@ async fn a_lost_answer_on_a_batch_is_never_resent() {
     assert!(host.mirrored("a"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_404_on_a_delete_tombstones_nothing() {
     let five = ["a", "b", "c", "d", "e"];
     // A batch answered 404 with Gmail's body.
@@ -530,7 +530,7 @@ async fn a_404_on_a_delete_tombstones_nothing() {
     assert!(host.deleted_in_feed().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_missing_scope_after_a_delete_succeeded_stops_the_call() {
     let host = mirrored(
         PurgePolicy::TrashAndSpam,
@@ -547,7 +547,7 @@ async fn a_missing_scope_after_a_delete_succeeded_stops_the_call() {
     assert_eq!(host.gmail().deletes(), ["DELETE a", "DELETE b"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refused_batch_is_checked_against_history() {
     let five = ["a", "b", "c", "d", "e"];
     let host = mirrored(
@@ -571,7 +571,7 @@ async fn a_refused_batch_is_checked_against_history() {
     assert_eq!(host.deleted_in_feed(), ["a", "b"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn purging_twice_is_harmless() {
     let host = mirrored(
         PurgePolicy::TrashAndSpam,
@@ -589,7 +589,7 @@ async fn purging_twice_is_harmless() {
     assert_eq!(host.deleted_in_feed(), ["a", "b"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_purged_message_with_pending_actions_drops_them() {
     let host = mirrored(
         PurgePolicy::TrashAndSpam,
@@ -642,7 +642,7 @@ async fn a_purged_message_with_pending_actions_drops_them() {
     assert_eq!(host.deleted_in_feed(), ["a", "b"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn empty_trash_purges_what_the_mirror_holds_in_trash_and_nothing_else() {
     let host = mirrored(
         PurgePolicy::TrashAndSpam,
@@ -669,7 +669,7 @@ async fn empty_trash_purges_what_the_mirror_holds_in_trash_and_nothing_else() {
     assert!(host.in_gmail("i"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn empty_leaves_a_message_trashed_elsewhere_after_the_last_sync() {
     let host = mirrored(
         PurgePolicy::TrashAndSpam,
@@ -687,7 +687,7 @@ async fn empty_leaves_a_message_trashed_elsewhere_after_the_last_sync() {
     assert_eq!(host.gmail().deletes(), ["DELETE t"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn empty_skips_messages_restored_while_it_runs() {
     let host = mirrored_many(PurgePolicy::TrashAndSpam, "m", 1_002, "TRASH").await;
     // While the first chunk (m0000..m0999) is deleted, a phone restores
@@ -706,7 +706,7 @@ async fn empty_skips_messages_restored_while_it_runs() {
     assert_eq!(deletes[1], "DELETE m1000");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn empty_stops_after_a_failed_confirmation() {
     let host = mirrored_many(PurgePolicy::TrashAndSpam, "m", 2_500, "TRASH").await;
     {
@@ -729,7 +729,7 @@ async fn empty_stops_after_a_failed_confirmation() {
     assert!(host.in_gmail("m1500"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn empty_reports_a_missing_scope_whenever_nothing_was_deleted_yet() {
     // The first page holds only drafts: nothing to delete there.
     let host = Host::new(PurgePolicy::TrashAndSpam);
@@ -750,7 +750,7 @@ async fn empty_reports_a_missing_scope_whenever_nothing_was_deleted_yet() {
     assert!(host.in_gmail("z"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn empty_stops_at_its_budget_and_reports_the_rest() {
     let host = mirrored_many(PurgePolicy::TrashAndSpam, "m", 1_003, "TRASH").await;
     host.gmail().batch_delay = Duration::from_millis(300);
@@ -770,7 +770,7 @@ async fn empty_stops_at_its_budget_and_reports_the_rest() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_purge_refusal_does_not_block_the_account() {
     for refusal in [
         error(403, "accessNotConfigured", "Gmail API has not been used"),
@@ -794,7 +794,7 @@ async fn a_purge_refusal_does_not_block_the_account() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_thread_expanding_past_the_cap_sends_nothing() {
     let host = Host::new(PurgePolicy::TrashAndSpam);
     for id in many("m", PURGE_MAX_IDS + 1) {
@@ -814,7 +814,7 @@ async fn a_thread_expanding_past_the_cap_sends_nothing() {
     assert!(host.gmail().requests.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_restore_during_the_previous_single_delete_is_left_in_gmail() {
     for empty in [false, true] {
         let host = mirrored(
@@ -836,7 +836,7 @@ async fn a_restore_during_the_previous_single_delete_is_left_in_gmail() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_restore_after_confirmation_is_seen_before_the_next_delete() {
     let host = mirrored(
         PurgePolicy::TrashAndSpam,
@@ -853,7 +853,7 @@ async fn a_restore_after_confirmation_is_seen_before_the_next_delete() {
     assert!(host.in_gmail("b"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn empty_checks_again_after_a_page_without_a_delete() {
     let host = Host::new(PurgePolicy::TrashAndSpam);
     for draft in many("draft", 1_000) {
@@ -868,13 +868,13 @@ async fn empty_checks_again_after_a_page_without_a_delete() {
     assert!(host.gmail().deletes().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_delete_rechecks_after_admission_outlives_eligibility() {
     let host = mirrored(PurgePolicy::TrashAndSpam, &[("a", &["TRASH"])]).await;
     let pause = host.pause_next_delete_admission();
     let change = async {
         pause.entered.notified().await;
-        tokio::time::sleep(Duration::from_millis(2_050)).await;
+        tokio::time::advance(Duration::from_millis(2_050)).await;
         host.gmail().restore("a");
         pause.resume.notify_one();
     };
@@ -887,13 +887,13 @@ async fn a_delete_rechecks_after_admission_outlives_eligibility() {
     assert!(host.gmail().deletes().is_empty() && host.in_gmail("a"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_delete_rechecks_after_credentials_outlive_eligibility() {
     let host = mirrored(PurgePolicy::TrashAndSpam, &[("a", &["TRASH"])]).await;
     let pause = host.pause_token_after(1);
     let change = async {
         pause.entered.notified().await;
-        tokio::time::sleep(Duration::from_millis(2_050)).await;
+        tokio::time::advance(Duration::from_millis(2_050)).await;
         host.gmail().restore("a");
         pause.resume.notify_one();
     };
@@ -906,7 +906,7 @@ async fn a_delete_rechecks_after_credentials_outlive_eligibility() {
     assert!(host.gmail().deletes().is_empty() && host.in_gmail("a"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_expired_budget_sends_no_delete_even_after_admission() {
     let host = mirrored(PurgePolicy::TrashAndSpam, &[("a", &["TRASH"])]).await;
     let target = PurgeTarget::Messages(ids(&["a"]));
@@ -921,7 +921,7 @@ async fn an_expired_budget_sends_no_delete_even_after_admission() {
     let budget = Duration::from_millis(50);
     let let_budget_expire = async {
         pause.entered.notified().await;
-        tokio::time::sleep(budget).await;
+        tokio::time::advance(budget).await;
         pause.resume.notify_one();
     };
     let account = account();
@@ -937,14 +937,14 @@ async fn an_expired_budget_sends_no_delete_even_after_admission() {
     assert!(host.gmail().deletes().is_empty() && host.in_gmail("a"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn three_expired_checks_stop_before_dispatch() {
     let host = mirrored(PurgePolicy::TrashAndSpam, &[("a", &["TRASH"])]).await;
     let expire_checks = async {
         let mut pause = host.pause_next_delete_admission();
         for _ in 0..3 {
             pause.entered.notified().await;
-            tokio::time::sleep(Duration::from_millis(2_050)).await;
+            tokio::time::advance(Duration::from_millis(2_050)).await;
             // A fourth attempt would stall here instead of reaching Gmail.
             let next = host.pause_next_delete_admission();
             pause.resume.notify_one();
@@ -964,7 +964,7 @@ async fn three_expired_checks_stop_before_dispatch() {
     assert!(gmail.deletes().is_empty() && gmail.has("a"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stalled_pre_send_dependencies_end_at_the_budget() {
     for stage in ["history token", "delete quota", "delete token"] {
         let host = mirrored(PurgePolicy::TrashAndSpam, &[("a", &["TRASH"])]).await;
@@ -998,7 +998,7 @@ async fn stalled_pre_send_dependencies_end_at_the_budget() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn release_failure_preserves_a_first_or_later_applied_delete() {
     for fails_after in [0, 1] {
         let host = mirrored(
@@ -1016,7 +1016,7 @@ async fn release_failure_preserves_a_first_or_later_applied_delete() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_408_may_have_applied_and_a_401_did_not() {
     for (status, sent) in [(408, true), (401, false)] {
         let host = mirrored(
@@ -1038,7 +1038,7 @@ async fn a_408_may_have_applied_and_a_401_did_not() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn retry_at_matches_the_gate_without_retry_after() {
     for (status, reason) in [(429, "rateLimitExceeded"), (403, "userRateLimitExceeded")] {
         let host = mirrored(
@@ -1054,7 +1054,7 @@ async fn retry_at_matches_the_gate_without_retry_after() {
                 &account(),
                 GmailRequest::GetProfile,
                 Priority::Foreground,
-                Instant::now(),
+                tokio::time::Instant::now().into_std(),
             )
             .await
         else {
@@ -1078,7 +1078,7 @@ async fn retry_at_matches_the_gate_without_retry_after() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_partly_applied_batch_with_late_evidence_stays_sent() {
     let five = ["a", "b", "c", "d", "e"];
     let host = mirrored(
@@ -1105,7 +1105,7 @@ async fn a_partly_applied_batch_with_late_evidence_stays_sent() {
     assert!(host.mirrored("a") && !host.in_gmail("a") && host.in_gmail("c"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn forgetting_an_account_before_recording_reports_unrecorded_evidence() {
     let five = ["a", "b", "c", "d", "e"];
     let host = mirrored(
@@ -1136,7 +1136,7 @@ async fn forgetting_an_account_before_recording_reports_unrecorded_evidence() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn expired_budget_sets_interrupted_in_purge_and_empty() {
     let host = mirrored(PurgePolicy::TrashAndSpam, &[("a", &["TRASH"])]).await;
     let target = PurgeTarget::Messages(ids(&["a"]));
@@ -1154,7 +1154,7 @@ async fn expired_budget_sets_interrupted_in_purge_and_empty() {
     assert!(host.gmail().deletes().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn post_delete_confirmation_catch_up_respects_budget_timeout() {
     let host = mirrored(PurgePolicy::TrashAndSpam, &[("a", &["TRASH"])]).await;
     // Pause token minting on the post-delete catch_up call (3rd token call:

@@ -410,7 +410,7 @@ pub(super) async fn before_budget<T>(
     work: impl Future<Output = T>,
 ) -> Option<T> {
     match budget {
-        Some(deadline) if Instant::now() >= deadline => None,
+        Some(deadline) if crate::monotonic_now() >= deadline => None,
         Some(deadline) => tokio::time::timeout_at(deadline.into(), work).await.ok(),
         None => Some(work.await),
     }

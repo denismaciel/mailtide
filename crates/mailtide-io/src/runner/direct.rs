@@ -59,7 +59,7 @@ pub(super) struct DispatchDeadline {
 
 impl DispatchDeadline {
     pub(super) fn expired(self) -> bool {
-        Instant::now() >= self.fresh_until.min(self.budget)
+        crate::monotonic_now() >= self.fresh_until.min(self.budget)
     }
 }
 
@@ -255,7 +255,7 @@ where
                     let wait = crate::duration_until(until, self.clock.now());
                     if !matches!(timing, DirectTiming::WaitUntil(deadline)
                         if self.clock.can_wait()
-                            && crate::fits_before_deadline(Instant::now(), wait, deadline))
+                            && crate::fits_before_deadline(crate::monotonic_now(), wait, deadline))
                     {
                         return Err(CallError::Deferred(QuotaDeferred { until }));
                     }

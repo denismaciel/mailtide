@@ -1782,67 +1782,65 @@ async fn sending_since(runner: &TestRunner, draft: &DraftId) -> Timestamp {
     }
 }
 
-#[test]
-fn a_send_held_before_its_request_is_fenced_until_it_has_certainly_ended() {
-    block_on(async {
-        let (runner, setup) = runner();
-        synced(&runner).await;
-        let draft = create(&runner, 1, "a").await;
-        let started = setup.clock.now();
-        // A short budget: the request must be issued within 50 ms or never.
-        let budget = Duration::from_millis(50);
-        // The send's pre-read is held: its request is not issued yet.
-        let hold = Hold::default();
-        setup
-            .gmail
-            .fail_next("GET drafts/", Fault::Held(hold.clone()));
-        let account = account();
-        let (first, (second, listed)) = tokio::join!(
-            runner.send_draft(&account, &draft.id, Some(draft.message.clone()), budget),
-            async {
-                hold.reached().await;
-                // Past the time the request may be issued...
-                std::thread::sleep(Duration::from_millis(100));
-                // ...and past the request timeout counted from the start.
-                setup
-                    .clock
-                    .advance(REQUEST_TIMEOUT + Duration::from_secs(1));
-                let second = runner.send_draft(&account, &draft.id, None, BUDGET).await;
-                // A listing in that window still shows the draft: it proves
-                // nothing yet.
-                let now = setup.clock.now();
-                runner
-                    .store()
-                    .record_draft(&account, &DraftWrite::Refresh { at: now }, now)
-                    .await
-                    .expect("refresh");
-                let listings = setup.gmail.listings();
-                sync(&runner).await;
-                assert_eq!(setup.gmail.listings(), listings + 1, "listed");
-                let listed = view(&runner, &draft.id).await.expect("row").state;
-                hold.release();
-                (second, listed)
-            }
-        );
-        assert_eq!(
-            second,
-            Err(DraftError::SendInProgress {
-                retry_after: started
-                    .plus(budget)
-                    .plus(REQUEST_TIMEOUT)
-                    .plus(LATE_APPLY_MARGIN)
-            })
-        );
-        assert!(matches!(listed, DraftStatus::Sending { .. }), "{listed:?}");
-        // The first call's request would go out after its time: not issued.
-        assert!(matches!(first, Err(DraftError::Deferred(_))), "{first:?}");
-        assert!(setup.gmail.sent("POST drafts/send").is_empty());
-        assert!(sent_messages(&setup).is_empty());
-        assert_eq!(
-            view(&runner, &draft.id).await.expect("row").state,
-            DraftStatus::Saved
-        );
-    });
+#[tokio::test(start_paused = true)]
+async fn a_send_held_before_its_request_is_fenced_until_it_has_certainly_ended() {
+    let (runner, setup) = runner();
+    synced(&runner).await;
+    let draft = create(&runner, 1, "a").await;
+    let started = setup.clock.now();
+    // A short budget: the request must be issued within 50 ms or never.
+    let budget = Duration::from_millis(50);
+    // The send's pre-read is held: its request is not issued yet.
+    let hold = Hold::default();
+    setup
+        .gmail
+        .fail_next("GET drafts/", Fault::Held(hold.clone()));
+    let account = account();
+    let (first, (second, listed)) = tokio::join!(
+        runner.send_draft(&account, &draft.id, Some(draft.message.clone()), budget),
+        async {
+            hold.reached().await;
+            // Past the time the request may be issued...
+            tokio::time::advance(Duration::from_millis(100)).await;
+            // ...and past the request timeout counted from the start.
+            setup
+                .clock
+                .advance(REQUEST_TIMEOUT + Duration::from_secs(1));
+            let second = runner.send_draft(&account, &draft.id, None, BUDGET).await;
+            // A listing in that window still shows the draft: it proves
+            // nothing yet.
+            let now = setup.clock.now();
+            runner
+                .store()
+                .record_draft(&account, &DraftWrite::Refresh { at: now }, now)
+                .await
+                .expect("refresh");
+            let listings = setup.gmail.listings();
+            sync(&runner).await;
+            assert_eq!(setup.gmail.listings(), listings + 1, "listed");
+            let listed = view(&runner, &draft.id).await.expect("row").state;
+            hold.release();
+            (second, listed)
+        }
+    );
+    assert_eq!(
+        second,
+        Err(DraftError::SendInProgress {
+            retry_after: started
+                .plus(budget)
+                .plus(REQUEST_TIMEOUT)
+                .plus(LATE_APPLY_MARGIN)
+        })
+    );
+    assert!(matches!(listed, DraftStatus::Sending { .. }), "{listed:?}");
+    // The first call's request would go out after its time: not issued.
+    assert!(matches!(first, Err(DraftError::Deferred(_))), "{first:?}");
+    assert!(setup.gmail.sent("POST drafts/send").is_empty());
+    assert!(sent_messages(&setup).is_empty());
+    assert_eq!(
+        view(&runner, &draft.id).await.expect("row").state,
+        DraftStatus::Saved
+    );
 }
 
 #[test]

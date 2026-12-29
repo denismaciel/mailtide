@@ -197,7 +197,7 @@ where
         .await
         {
             Some(admission)
-                if admit_deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
+                if admit_deadline.is_some_and(|deadline| crate::monotonic_now() >= deadline) =>
             {
                 if let Ok(Admission::Granted(lease)) = admission {
                     self.quota.abandon(lease);
@@ -232,11 +232,16 @@ where
             gate: &self.quota,
             lease: Some(lease),
         };
-        let sent = Instant::now();
+        let sent = crate::monotonic_now();
         let outcome = self
             .perform(call, command, &topic, label_context, metrics, send_before)
             .await;
-        let duration_ms = u64::try_from(sent.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let duration_ms = u64::try_from(
+            crate::monotonic_now()
+                .saturating_duration_since(sent)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
         record_attempt_outcome(metrics, &call.request, &outcome, duration_ms);
         let bytes = match &outcome {
             Outcome::Event(EventKind::MessageImported { message, .. }) => message.size,

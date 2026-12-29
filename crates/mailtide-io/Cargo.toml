@@ -28,6 +28,6 @@ url.workspace = true
 workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "test-util"] }
 base64.workspace = true
 h2 = "0.4"

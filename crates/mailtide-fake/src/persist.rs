@@ -1,10 +1,12 @@
 //! Optional SQLite persistence for the fake Gmail server so state survives restarts.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use sqlx::Row as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::state::{
     AccountMeta, AccountState, FakeGmailState, HistoryEvent, SentRecord, StoredMessage,
@@ -128,28 +130,41 @@ impl PersistAck {
     }
 }
 
+#[derive(Debug)]
+struct PersistInner {
+    pool: SqlitePool,
+    writer: Mutex<Option<mpsc::UnboundedSender<PersistOp>>>,
+    worker: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    worker_abort: AbortHandle,
+}
+
 /// SQLite-backed persistence handle (or no-op when running in memory).
 ///
 /// All writes are routed through a single FIFO channel worker so concurrent
 /// mutations enqueued under the state lock always commit in exact mutation order.
 #[derive(Clone, Debug)]
-pub(crate) struct Persistence {
-    pool: Option<SqlitePool>,
-    writer: Option<mpsc::UnboundedSender<PersistOp>>,
-}
+pub(crate) struct Persistence(Option<Arc<PersistInner>>);
 
 impl Persistence {
     /// No-op persistence for pure in-memory runs.
     pub(crate) fn memory() -> Self {
-        Self {
-            pool: None,
-            writer: None,
-        }
+        Self(None)
     }
 
     /// Whether SQLite persistence is active.
     pub(crate) fn is_enabled(&self) -> bool {
-        self.writer.is_some()
+        self.0.is_some()
+    }
+
+    fn send_op(&self, op: PersistOp) -> bool {
+        let Some(inner) = &self.0 else {
+            return false;
+        };
+        let guard = inner
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().is_some_and(|tx| tx.send(op).is_ok())
     }
 
     /// Open (or create) a SQLite state file and ensure tables exist.
@@ -181,7 +196,7 @@ impl Persistence {
 
         let (tx, mut rx) = mpsc::unbounded_channel::<PersistOp>();
         let worker_pool = pool.clone();
-        tokio::spawn(async move {
+        let worker_handle = tokio::spawn(async move {
             while let Some(op) = rx.recv().await {
                 match op {
                     PersistOp::SaveAccount { account, ack } => {
@@ -202,19 +217,23 @@ impl Persistence {
                 }
             }
         });
+        let worker_abort = worker_handle.abort_handle();
 
-        Ok(Self {
-            pool: Some(pool),
-            writer: Some(tx),
-        })
+        Ok(Self(Some(Arc::new(PersistInner {
+            pool,
+            writer: Mutex::new(Some(tx)),
+            worker: tokio::sync::Mutex::new(Some(worker_handle)),
+            worker_abort,
+        }))))
     }
 
     /// Load all persisted accounts into memory on startup.
     pub(crate) async fn load_all(&self) -> Result<FakeGmailState, String> {
         let mut state = FakeGmailState::default();
-        let Some(pool) = &self.pool else {
+        let Some(inner) = &self.0 else {
             return Ok(state);
         };
+        let pool = &inner.pool;
 
         let account_rows = sqlx::query("SELECT email, state_json FROM fake_accounts")
             .fetch_all(pool)
@@ -238,17 +257,14 @@ impl Persistence {
     /// Enqueue a full account snapshot transaction (call while holding the state lock to
     /// guarantee commit order matches mutation order).
     pub(crate) fn enqueue_account(&self, account: AccountState) -> PersistAck {
-        let Some(tx) = &self.writer else {
+        if self.0.is_none() {
             return PersistAck(None);
-        };
+        }
         let (ack_tx, ack_rx) = oneshot::channel();
-        if tx
-            .send(PersistOp::SaveAccount {
-                account: Box::new(account),
-                ack: ack_tx,
-            })
-            .is_err()
-        {
+        if !self.send_op(PersistOp::SaveAccount {
+            account: Box::new(account),
+            ack: ack_tx,
+        }) {
             eprintln!("mailtide-fake persistence error: worker channel closed");
             return PersistAck(None);
         }
@@ -257,17 +273,14 @@ impl Persistence {
 
     /// Enqueue an incremental delta transaction (call while holding the state lock).
     pub(crate) fn enqueue_delta(&self, delta: AccountDelta) -> PersistAck {
-        let Some(tx) = &self.writer else {
+        if self.0.is_none() {
             return PersistAck(None);
-        };
+        }
         let (ack_tx, ack_rx) = oneshot::channel();
-        if tx
-            .send(PersistOp::SaveDelta {
-                delta: Box::new(delta),
-                ack: ack_tx,
-            })
-            .is_err()
-        {
+        if !self.send_op(PersistOp::SaveDelta {
+            delta: Box::new(delta),
+            ack: ack_tx,
+        }) {
             eprintln!("mailtide-fake persistence error: worker channel closed");
             return PersistAck(None);
         }
@@ -276,11 +289,11 @@ impl Persistence {
 
     /// Enqueue deletion of one account or all accounts from SQLite.
     pub(crate) fn enqueue_clear(&self, email: Option<String>) -> PersistAck {
-        let Some(tx) = &self.writer else {
+        if self.0.is_none() {
             return PersistAck(None);
-        };
+        }
         let (ack_tx, ack_rx) = oneshot::channel();
-        if tx.send(PersistOp::Clear { email, ack: ack_tx }).is_err() {
+        if !self.send_op(PersistOp::Clear { email, ack: ack_tx }) {
             eprintln!("mailtide-fake persistence error: worker channel closed");
             return PersistAck(None);
         }
@@ -289,11 +302,49 @@ impl Persistence {
 
     /// Wait until all previously enqueued persistence operations have completed.
     pub(crate) async fn flush(&self) {
-        let Some(tx) = &self.writer else { return };
+        if self.0.is_none() {
+            return;
+        }
         let (ack_tx, ack_rx) = oneshot::channel();
-        if tx.send(PersistOp::Flush { ack: ack_tx }).is_ok() {
+        if self.send_op(PersistOp::Flush { ack: ack_tx }) {
             let _ = ack_rx.await;
         }
+    }
+
+    /// Flush pending operations, close the writer channel, join the writer task, and close the
+    /// SQLite pool so no file handles or background tasks outlive server shutdown.
+    pub(crate) async fn close(&self) {
+        let Some(inner) = &self.0 else { return };
+        self.flush().await;
+        {
+            let mut writer = inner
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            writer.take();
+        }
+        if let Some(handle) = inner.worker.lock().await.take() {
+            let _ = handle.await;
+        }
+        inner.pool.close().await;
+    }
+
+    /// Synchronously drop the writer sender and abort the writer task (used in `Drop`).
+    pub(crate) fn abort(&self) {
+        let Some(inner) = &self.0 else { return };
+        {
+            let mut writer = inner
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            writer.take();
+        }
+        inner.worker_abort.abort();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pool_closed(&self) -> bool {
+        self.0.as_ref().is_none_or(|inner| inner.pool.is_closed())
     }
 }
 
@@ -742,7 +793,8 @@ mod tests {
         assert_eq!(loaded_acc.messages.len(), 2);
         assert!(loaded_acc.history.is_empty());
 
-        drop(persist);
+        persist.close().await;
+        assert!(persist.is_pool_closed());
         cleanup(&tmp);
     }
 }

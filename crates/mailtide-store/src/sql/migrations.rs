@@ -102,21 +102,23 @@ const MIGRATIONS: &[&[&str]] = &[&[
     "ALTER TABLE mailtide_accounts ADD COLUMN audit_progress TEXT",
     "ALTER TABLE mailtide_accounts ADD COLUMN audit_schedule TEXT",
     "ALTER TABLE mailtide_labels ADD COLUMN defined_seq BIGINT NOT NULL DEFAULT 0",
-    "CREATE TABLE mailtide_generation (singleton BIGINT PRIMARY KEY, generation BIGINT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS mailtide_generation (singleton BIGINT PRIMARY KEY, generation BIGINT NOT NULL)",
     "INSERT INTO mailtide_generation (singleton, generation)
        SELECT 1, COALESCE(MAX(CASE WHEN generation > 4611686018427387904 THEN generation ELSE 4611686018427387904 END), 4611686018427387904)
-       FROM mailtide_accounts",
-    "CREATE TABLE mailtide_audit_seen (
+       FROM mailtide_accounts
+       WHERE true
+       ON CONFLICT (singleton) DO NOTHING",
+    "CREATE TABLE IF NOT EXISTS mailtide_audit_seen (
         account TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (account, id))",
 ],
 // 12: durable raw submissions and the tracking tokens shared with draft sends.
 &[
-    "CREATE TABLE mailtide_submissions (
+    "CREATE TABLE IF NOT EXISTS mailtide_submissions (
        account TEXT NOT NULL, key TEXT NOT NULL, tracking_id TEXT NOT NULL,
        state TEXT NOT NULL, due_at BIGINT, data TEXT NOT NULL, PRIMARY KEY(account, key))",
-    "CREATE UNIQUE INDEX mailtide_submissions_tracking ON mailtide_submissions(account, tracking_id)",
-    "CREATE INDEX mailtide_submissions_due ON mailtide_submissions(account, due_at, key)",
-    "CREATE TABLE mailtide_send_tokens (
+    "CREATE UNIQUE INDEX IF NOT EXISTS mailtide_submissions_tracking ON mailtide_submissions(account, tracking_id)",
+    "CREATE INDEX IF NOT EXISTS mailtide_submissions_due ON mailtide_submissions(account, due_at, key)",
+    "CREATE TABLE IF NOT EXISTS mailtide_send_tokens (
        account TEXT NOT NULL, tracking_id TEXT NOT NULL, owner TEXT NOT NULL,
        PRIMARY KEY(account, tracking_id))",
 ],
@@ -281,12 +283,19 @@ impl SqlStore {
         let applied = if tables == 0 {
             0
         } else {
-            let row = sqlx::query("SELECT COALESCE(MAX(version), 0) AS v FROM mailtide_schema")
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| unavailable(&e))?;
-            let v: i64 = row.try_get("v").map_err(|e| corrupt("schema version", e))?;
-            u32::try_from(v).map_err(|e| corrupt("schema version", e))?
+            let row = sqlx::query(
+                "SELECT COUNT(*) AS n, COUNT(version) AS non_null, MIN(version) AS min_v, MAX(version) AS max_v FROM mailtide_schema",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| unavailable(&e))?;
+            let count: i64 = row.try_get("n").map_err(|e| corrupt("schema count", e))?;
+            let non_null: i64 = row
+                .try_get("non_null")
+                .map_err(|e| corrupt("schema non-null count", e))?;
+            let min_v: Option<i64> = row.try_get("min_v").map_err(|e| corrupt("schema min", e))?;
+            let max_v: Option<i64> = row.try_get("max_v").map_err(|e| corrupt("schema max", e))?;
+            validate_schema_range(count, non_null, min_v, max_v)?
         };
         Ok(match applied.cmp(&SCHEMA_VERSION) {
             std::cmp::Ordering::Equal => SchemaState::Current { version: applied },
@@ -373,6 +382,15 @@ impl SqlStore {
 
     /// Bring the schema up to date. Safe to call on every start and from
     /// several processes at once.
+    ///
+    /// Per SPEC §11 ("Only `schema`, `migrate`, `health` and `read_blob`
+    /// answer whatever the schema"), calling `migrate()` against a database
+    /// already migrated by a newer build (`applied > SCHEMA_VERSION`, contiguous)
+    /// is an intentional rolling-deploy no-op that never caches
+    /// `schema_current = true`, so subsequent reads and writes continue to
+    /// refuse with [`StoreError::SchemaOutOfDate`]. Non-contiguous or
+    /// non-positive entries in `mailtide_schema` fail with
+    /// [`StoreError::Corrupt`].
     pub async fn migrate(&self) -> Result<(), StoreError> {
         if self.sqlite_file {
             self.enable_sqlite_wal().await?;
@@ -391,18 +409,25 @@ impl SqlStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| unavailable(&e))?;
-        for (index, migration) in MIGRATIONS.iter().enumerate() {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n, COUNT(version) AS non_null, MIN(version) AS min_v, MAX(version) AS max_v FROM mailtide_schema",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| unavailable(&e))?;
+        let count: i64 = row.try_get("n").map_err(|e| corrupt("schema count", e))?;
+        let non_null: i64 = row
+            .try_get("non_null")
+            .map_err(|e| corrupt("schema non-null count", e))?;
+        let min_v: Option<i64> = row.try_get("min_v").map_err(|e| corrupt("schema min", e))?;
+        let max_v: Option<i64> = row.try_get("max_v").map_err(|e| corrupt("schema max", e))?;
+        let applied = validate_schema_range(count, non_null, min_v, max_v)?;
+        if applied >= SCHEMA_VERSION {
+            return tx.commit().await.map_err(|e| unavailable(&e));
+        }
+        for (index, migration) in MIGRATIONS.iter().enumerate().skip(applied as usize) {
             let version_u32 = u32::try_from(index + 1).unwrap_or(u32::MAX);
             let version = i64::from(version_u32);
-            let applied = sqlx::query("SELECT version FROM mailtide_schema WHERE version = $1")
-                .bind(version)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| unavailable(&e))?
-                .is_some();
-            if applied {
-                continue;
-            }
             for statement in *migration {
                 sqlx::query(*statement)
                     .execute(&mut *tx)
@@ -425,6 +450,40 @@ impl SqlStore {
         }
         tx.commit().await.map_err(|e| unavailable(&e))
     }
+}
+
+/// Validate that `mailtide_schema` holds a contiguous `1..=max` sequence (or
+/// is empty, returning `0`). Any NULL row, gap, or non-positive version is corrupt.
+fn validate_schema_range(
+    count: i64,
+    non_null: i64,
+    min_v: Option<i64>,
+    max_v: Option<i64>,
+) -> Result<u32, StoreError> {
+    if non_null != count {
+        return Err(StoreError::Corrupt(format!(
+            "schema version: NULL version in mailtide_schema (count={count}, non_null={non_null})"
+        )));
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+    let (Some(min_v), Some(max_v)) = (min_v, max_v) else {
+        return Err(StoreError::Corrupt(
+            "schema version: non-empty mailtide_schema had NULL bounds".to_owned(),
+        ));
+    };
+    if min_v < 1 || max_v < 1 {
+        return Err(StoreError::Corrupt(format!(
+            "schema version: non-positive version in mailtide_schema (min={min_v}, max={max_v})"
+        )));
+    }
+    if min_v != 1 || count != max_v {
+        return Err(StoreError::Corrupt(format!(
+            "schema version: non-contiguous migrations in mailtide_schema (count={count}, min={min_v}, max={max_v})"
+        )));
+    }
+    u32::try_from(max_v).map_err(|e| corrupt("schema version", e))
 }
 
 fn is_sqlite_busy(error: &sqlx::Error) -> bool {

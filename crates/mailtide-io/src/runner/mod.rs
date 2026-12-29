@@ -461,7 +461,7 @@ where
         progress: Option<&(dyn Fn(&Progress) + Sync)>,
     ) -> Result<RunOutcome, RunError> {
         let span = tracing::info_span!("mailtide.run", account = %self.log_account(account));
-        let started = Instant::now();
+        let started = crate::monotonic_now();
         let outcome = self
             .run_inner(account, budget, progress)
             .instrument(span.clone())
@@ -477,7 +477,12 @@ where
                     commits = report.commits,
                     imported = report.imported,
                     gmail_requests = report.gmail_requests,
-                    duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    duration_ms = u64::try_from(
+                        crate::monotonic_now()
+                            .saturating_duration_since(started)
+                            .as_millis()
+                    )
+                    .unwrap_or(u64::MAX),
                     "run finished"
                 );
             }
@@ -540,7 +545,7 @@ where
             })
             .map(|(_, at)| crate::duration_until(*at, now))
             .min()
-            .filter(|wait| crate::fits_before_deadline(Instant::now(), *wait, deadline))
+            .filter(|wait| crate::fits_before_deadline(crate::monotonic_now(), *wait, deadline))
     }
 
     async fn run_inner(
@@ -574,7 +579,7 @@ where
                         .await;
                 }
                 // Complete the durable effects of responses already received.
-                if Instant::now() >= deadline && !is_durable_command(&command.kind) {
+                if crate::monotonic_now() >= deadline && !is_durable_command(&command.kind) {
                     continue;
                 }
                 tracker.maybe_report(&report);
@@ -629,7 +634,7 @@ where
                 }
                 continue;
             }
-            if Instant::now() >= deadline {
+            if crate::monotonic_now() >= deadline {
                 return Ok(finish(report, &engine, StopReason::BudgetExhausted));
             }
             let clock = self.clock.now();
@@ -669,7 +674,7 @@ where
         while let Some(command) = queue.pop_front() {
             if matches!(command.kind, CommandKind::Commit(_))
                 && let Some(EventKind::CommitRejected { reason, .. }) = self
-                    .execute_sync(command.id, command.kind, report, Instant::now())
+                    .execute_sync(command.id, command.kind, report, crate::monotonic_now())
                     .await?
             {
                 refused = Some(reason);
@@ -846,7 +851,7 @@ struct ProgressTracker<'a> {
 
 impl<'a> ProgressTracker<'a> {
     fn new(callback: Option<&'a (dyn Fn(&Progress) + Sync)>) -> Self {
-        let started = Instant::now();
+        let started = crate::monotonic_now();
         Self {
             callback,
             started,
@@ -855,19 +860,22 @@ impl<'a> ProgressTracker<'a> {
     }
 
     fn report(&mut self, report: &SyncReport) {
-        self.reported = Instant::now();
+        let now = crate::monotonic_now();
+        self.reported = now;
         if let Some(progress) = self.callback {
             progress(&Progress {
                 commits: report.commits,
                 imported: report.imported,
                 gmail_requests: report.gmail_requests,
-                elapsed: self.started.elapsed(),
+                elapsed: now.saturating_duration_since(self.started),
             });
         }
     }
 
     fn maybe_report(&mut self, report: &SyncReport) {
-        if self.callback.is_some() && self.reported.elapsed() >= PROGRESS_EVERY {
+        if self.callback.is_some()
+            && crate::monotonic_now().saturating_duration_since(self.reported) >= PROGRESS_EVERY
+        {
             self.report(report);
         }
     }
@@ -875,8 +883,8 @@ impl<'a> ProgressTracker<'a> {
     /// Sleep `wait`, reporting progress every second (heartbeats continue).
     async fn pause(&mut self, wait: Duration, report: &SyncReport) {
         let until = crate::deadline_from_now(wait);
-        while Instant::now() < until {
-            let step = PROGRESS_EVERY.min(until.saturating_duration_since(Instant::now()));
+        while crate::monotonic_now() < until {
+            let step = PROGRESS_EVERY.min(until.saturating_duration_since(crate::monotonic_now()));
             tokio::time::sleep(step).await;
             self.report(report);
         }

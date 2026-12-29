@@ -219,7 +219,10 @@ async fn handle_reset(ctx: &Arc<AppContext>, body_bytes: &Bytes) -> HttpReply {
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase());
 
-    {
+    // Acquire `bursts` -> `state` together (matching strict `bursts -> state` lock order)
+    // so aborting bursts, clearing in-memory state, and enqueuing SQLite `Clear` are atomic
+    // against in-flight `run_burst_task` iterations.
+    let ack = {
         let mut bursts = ctx.bursts.lock().expect("bursts lock");
         if let Some(ref email) = target {
             if let Some((_, handle)) = bursts.remove(email) {
@@ -230,9 +233,6 @@ async fn handle_reset(ctx: &Arc<AppContext>, body_bytes: &Bytes) -> HttpReply {
                 handle.abort();
             }
         }
-    }
-
-    let ack = {
         let mut guard = ctx.state.lock().expect("state lock");
         if let Some(ref email) = target {
             guard.accounts.remove(email);
@@ -857,6 +857,16 @@ async fn run_burst_task(ctx: Arc<AppContext>, spec: BurstTaskSpec) {
         };
         if let Ok(raw) = build_raw_message(&spec.email, &input) {
             let (history_id, should_push, ack) = {
+                // Strict `bursts -> state` lock order: verify this burst generation is still
+                // active before mutating state or enqueuing a persistence delta so an aborted or
+                // superseded burst cannot resurrect a reset account.
+                let bursts = ctx.bursts.lock().expect("bursts lock");
+                if bursts
+                    .get(&spec.email)
+                    .is_none_or(|(g, _)| *g != spec.generation)
+                {
+                    return;
+                }
                 let mut guard = ctx.state.lock().expect("state lock");
                 let paused = guard.global_faults.push_paused;
                 let (acc, _) = guard.ensure_account(&spec.email);
@@ -884,7 +894,15 @@ async fn run_burst_task(ctx: Arc<AppContext>, spec: BurstTaskSpec) {
             };
             ack.finish().await;
             if should_push {
-                ctx.push.notify(spec.email.clone(), history_id);
+                let still_active = ctx
+                    .bursts
+                    .lock()
+                    .expect("bursts lock")
+                    .get(&spec.email)
+                    .is_some_and(|(g, _)| *g == spec.generation);
+                if still_active {
+                    ctx.push.notify(spec.email.clone(), history_id);
+                }
             }
         }
         if idx < spec.count {

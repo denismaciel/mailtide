@@ -18,8 +18,8 @@ use mailtide_gmail::batch::BATCH_PATH;
 use serde::Serialize;
 use serde_json::json;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio::task::AbortHandle;
+use tokio::sync::watch;
+use tokio::task::{AbortHandle, JoinSet};
 
 use crate::persist::Persistence;
 use crate::push::PushNotifier;
@@ -28,6 +28,7 @@ use crate::{control, gmail, ui};
 
 const MAX_GMAIL_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONTROL_BODY_BYTES: usize = 4 * 1024 * 1024;
+const CONN_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 /// Configuration for starting a [`FakeGmailServer`].
 #[derive(Debug, Clone)]
@@ -126,8 +127,9 @@ pub(crate) fn no_content_reply() -> HttpReply {
 pub struct FakeGmailServer {
     addr: SocketAddr,
     origin: String,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: watch::Sender<bool>,
     join: Option<tokio::task::JoinHandle<()>>,
+    conn_handles: Arc<Mutex<BTreeMap<u64, AbortHandle>>>,
     ctx: Arc<AppContext>,
 }
 
@@ -164,41 +166,22 @@ impl FakeGmailServer {
             SocketAddr::V6(v6) => format!("http://[{}]:{}", v6.ip(), v6.port()),
         };
 
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-        let server_ctx = Arc::clone(&ctx);
-        let join = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => break,
-                    accepted = listener.accept() => {
-                        let (stream, _) = match accepted {
-                            Ok(pair) => pair,
-                            Err(err) => {
-                                eprintln!("mailtide-fake accept error (retrying): {err}");
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                                continue;
-                            }
-                        };
-                        let conn_ctx = Arc::clone(&server_ctx);
-                        tokio::spawn(async move {
-                            let io = TokioIo::new(stream);
-                            let svc = service_fn(move |req: Request<Incoming>| {
-                                let req_ctx = Arc::clone(&conn_ctx);
-                                async move { dispatch(req_ctx, req).await }
-                            });
-                            let _ = http1::Builder::new().serve_connection(io, svc).await;
-                        });
-                    }
-                }
-            }
-            server_ctx.abort_background_tasks();
-        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let conn_handles: Arc<Mutex<BTreeMap<u64, AbortHandle>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let join = tokio::spawn(run_accept_loop(
+            listener,
+            shutdown_rx,
+            Arc::clone(&conn_handles),
+            Arc::clone(&ctx),
+        ));
 
         Ok(Self {
             addr,
             origin,
-            shutdown_tx: Some(shutdown_tx),
+            shutdown_tx,
             join: Some(join),
+            conn_handles,
             ctx,
         })
     }
@@ -227,29 +210,123 @@ impl FakeGmailServer {
         f(&mut guard)
     }
 
-    /// Shut down the server cleanly, abort pending background tasks, and flush SQLite writes.
+    /// Shut down the server cleanly, drain/abort active HTTP connections and background tasks,
+    /// flush SQLite writes, and close the SQLite pool before returning.
     pub async fn shutdown(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        let _ = self.shutdown_tx.send(true);
         if let Some(join) = self.join.take() {
             let _ = join.await;
         }
+        self.abort_connection_handles();
         self.ctx.abort_background_tasks();
-        self.ctx.persist.flush().await;
+        self.ctx.persist.close().await;
+    }
+
+    fn abort_connection_handles(&self) {
+        let mut handles = self
+            .conn_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, handle) in std::mem::take(&mut *handles) {
+            handle.abort();
+        }
     }
 }
 
 impl Drop for FakeGmailServer {
     fn drop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        let _ = self.shutdown_tx.send(true);
         if let Some(join) = self.join.take() {
             join.abort();
         }
+        self.abort_connection_handles();
         self.ctx.abort_background_tasks();
+        self.ctx.persist.abort();
     }
+}
+
+async fn run_accept_loop(
+    listener: TcpListener,
+    mut shutdown_rx: watch::Receiver<bool>,
+    conn_handles: Arc<Mutex<BTreeMap<u64, AbortHandle>>>,
+    server_ctx: Arc<AppContext>,
+) {
+    let mut conns = JoinSet::new();
+    let mut next_conn_id: u64 = 0;
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("mailtide-fake accept error (retrying): {err}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                next_conn_id = next_conn_id.wrapping_add(1);
+                let conn_id = next_conn_id;
+                let conn_ctx = Arc::clone(&server_ctx);
+                let mut conn_shutdown = shutdown_rx.clone();
+                let handles_for_task = Arc::clone(&conn_handles);
+                // Hold `conn_handles` across spawn + insert so the task cannot remove its entry
+                // before it is inserted.
+                let mut map = conn_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let abort_handle = conns.spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let req_ctx = Arc::clone(&conn_ctx);
+                        async move { dispatch(req_ctx, req).await }
+                    });
+                    let conn = http1::Builder::new().serve_connection(io, svc);
+                    tokio::pin!(conn);
+                    if *conn_shutdown.borrow() {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = conn.await;
+                    } else {
+                        tokio::select! {
+                            res = &mut conn => {
+                                let _ = res;
+                            }
+                            _ = conn_shutdown.changed() => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = conn.await;
+                            }
+                        }
+                    }
+                    let mut map = handles_for_task
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    map.remove(&conn_id);
+                });
+                map.insert(conn_id, abort_handle);
+            }
+        }
+    }
+    // Stop accepting new TCP connections immediately.
+    drop(listener);
+    // Gracefully drain active HTTP connections up to a bounded timeout, then abort any stragglers
+    // and wait for every connection task to exit.
+    let _ = tokio::time::timeout(CONN_SHUTDOWN_GRACE, async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    conns.abort_all();
+    while conns.join_next().await.is_some() {}
+    conn_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    server_ctx.abort_background_tasks();
 }
 
 fn parse_loopback_host(host: &str) -> Result<IpAddr, ServerError> {
@@ -479,18 +556,29 @@ mod tests {
             .expect("burst 1");
         assert_eq!(r.status(), 202);
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let status = resp_json(
-            client
-                .get(format!(
-                    "{}/_control/accounts/alice@example.com",
-                    server.origin()
-                ))
-                .send()
-                .await
-                .expect("get acct"),
-        )
-        .await;
+        // Poll up to a bounded deadline until the 1-message burst finishes and clears burst_active.
+        let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            let resp = resp_json(
+                client
+                    .get(format!(
+                        "{}/_control/accounts/alice@example.com",
+                        server.origin()
+                    ))
+                    .send()
+                    .await
+                    .expect("get acct"),
+            )
+            .await;
+            if resp["summary"]["burst_active"] == false {
+                break resp;
+            }
+            assert!(
+                tokio::time::Instant::now() < poll_deadline,
+                "burst_active did not clear within deadline: {resp}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
         assert_eq!(status["summary"]["burst_active"], false);
 
         // Start a long burst, immediately replace it with another long burst, then stop it.
@@ -972,6 +1060,488 @@ mod tests {
             .await
             .expect("draft raw");
         assert_eq!(r.status(), 503);
+
+        server.shutdown().await;
+    }
+
+    fn cleanup_sqlite_files(base: &std::path::Path) {
+        let _ = std::fs::remove_file(base);
+        let mut wal = base.as_os_str().to_os_string();
+        wal.push("-wal");
+        let _ = std::fs::remove_file(wal);
+        let mut shm = base.as_os_str().to_os_string();
+        shm.push("-shm");
+        let _ = std::fs::remove_file(shm);
+    }
+
+    #[tokio::test]
+    async fn keep_alive_connection_is_closed_and_sqlite_pool_closed_after_shutdown() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mailtide-fake-shutdown-keepalive-{}.db",
+            std::process::id()
+        ));
+        cleanup_sqlite_files(&tmp);
+
+        let server = FakeGmailServer::start(ServerConfig {
+            state_path: Some(tmp.clone()),
+            ..ServerConfig::default()
+        })
+        .await
+        .expect("server");
+        let origin = server.origin().to_owned();
+        let persist_handle = server.ctx.persist.clone();
+        let client = reqwest::Client::builder()
+            .pool_max_idle_per_host(1)
+            .build()
+            .expect("client");
+
+        // Establish a pooled keep-alive HTTP/1.1 connection.
+        let health = client
+            .get(format!("{origin}/_health"))
+            .send()
+            .await
+            .expect("health");
+        assert_eq!(health.status(), 200);
+        let _ = health.bytes().await.expect("health bytes");
+
+        // Shut down cleanly: active keep-alive connections and SQLite pool must close.
+        server.shutdown().await;
+        assert!(
+            persist_handle.is_pool_closed(),
+            "SQLite pool must be closed before shutdown returns"
+        );
+
+        // Subsequent request over the pooled client must fail (connection closed/refused).
+        let post_err = client
+            .post(format!(
+                "{origin}/_control/accounts/alice@example.com/messages"
+            ))
+            .header("content-type", "application/json")
+            .body(json!({ "subject": "Post Shutdown", "text": "Should not land" }).to_string())
+            .send()
+            .await;
+        assert!(
+            post_err.is_err(),
+            "expected connection failure after shutdown, got {post_err:?}"
+        );
+
+        // Reopen SQLite file and confirm no post-shutdown write landed.
+        let reloaded = Persistence::open(&tmp).await.expect("reopen");
+        let state = reloaded.load_all().await.expect("load_all");
+        assert!(
+            !state.accounts.contains_key("alice@example.com"),
+            "post-shutdown request must not write to SQLite"
+        );
+        reloaded.close().await;
+        cleanup_sqlite_files(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_thread_burst_vs_reset_never_resurrects_account() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mailtide-fake-burst-reset-race-{}.db",
+            std::process::id()
+        ));
+        cleanup_sqlite_files(&tmp);
+
+        let server = FakeGmailServer::start(ServerConfig {
+            state_path: Some(tmp.clone()),
+            ..ServerConfig::default()
+        })
+        .await
+        .expect("server");
+        let client = reqwest::Client::new();
+        let email = "burst-race@example.com";
+
+        for round in 0..12 {
+            let start = client
+                .post(format!(
+                    "{}/_control/accounts/{email}/burst",
+                    server.origin()
+                ))
+                .header("content-type", "application/json")
+                .body(json!({ "count": 5000, "interval_ms": 10 }).to_string())
+                .send()
+                .await
+                .expect("start burst");
+            assert_eq!(start.status(), 202, "round {round}");
+
+            // Let the burst run a couple of ticks so it is actively mutating state.
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            let reset = client
+                .post(format!("{}/_control/reset", server.origin()))
+                .header("content-type", "application/json")
+                .body(json!({ "account": email }).to_string())
+                .send()
+                .await
+                .expect("reset");
+            assert_eq!(reset.status(), 200, "round {round}");
+
+            // Account must immediately be 404 and stay 404 (never resurrected by aborted burst).
+            let get = client
+                .get(format!("{}/_control/accounts/{email}", server.origin()))
+                .send()
+                .await
+                .expect("get after reset");
+            assert_eq!(get.status(), 404, "round {round}: account resurrected");
+        }
+
+        // Wait briefly for any stray tasks and verify still absent in memory and after restart.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let get = client
+            .get(format!("{}/_control/accounts/{email}", server.origin()))
+            .send()
+            .await
+            .expect("get before shutdown");
+        assert_eq!(get.status(), 404);
+        server.shutdown().await;
+
+        let restarted = FakeGmailServer::start(ServerConfig {
+            state_path: Some(tmp.clone()),
+            ..ServerConfig::default()
+        })
+        .await
+        .expect("restart");
+        let get_after = client
+            .get(format!("{}/_control/accounts/{email}", restarted.origin()))
+            .send()
+            .await
+            .expect("get after restart");
+        assert_eq!(
+            get_after.status(),
+            404,
+            "reset account must stay absent after server restart"
+        );
+        restarted.shutdown().await;
+        cleanup_sqlite_files(&tmp);
+    }
+
+    #[tokio::test]
+    async fn batch_inline_boundary_in_json_body_is_not_split() {
+        let server = FakeGmailServer::start(ServerConfig::default())
+            .await
+            .expect("server");
+        let client = reqwest::Client::new();
+        let auth = "Bearer fake:alice@example.com";
+
+        let boundary = "req_inline_boundary";
+        let raw_batch = format!(
+            "--{boundary}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: <item-0>\r\n\
+             \r\n\
+             POST /gmail/v1/users/me/labels HTTP/1.1\r\n\
+             Content-Type: application/json\r\n\
+             \r\n\
+             {{\"name\":\"contains --{boundary} inline\"}}\r\n\
+             --{boundary}--\r\n"
+        );
+        let resp = client
+            .post(format!("{}{BATCH_PATH}", server.origin()))
+            .header("authorization", auth)
+            .header(
+                "content-type",
+                format!("multipart/mixed; boundary={boundary}"),
+            )
+            .body(raw_batch)
+            .send()
+            .await
+            .expect("inline boundary batch");
+        assert_eq!(resp.status(), 200);
+        let headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+            .collect();
+        let body = resp.bytes().await.expect("bytes").to_vec();
+        let plan = BatchPlan::new(vec![HttpRequest {
+            method: GmailMethod::Post,
+            path: "/gmail/v1/users/me/labels".to_owned(),
+            query: Vec::new(),
+            body: Some(format!("{{\"name\":\"contains --{boundary} inline\"}}").into_bytes()),
+        }])
+        .expect("plan");
+        let decoded = decode_batch(
+            &plan,
+            &HttpResponse {
+                status: 200,
+                headers,
+                body,
+            },
+        )
+        .expect("decode inline boundary response");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].status, 200);
+        let created: serde_json::Value =
+            serde_json::from_slice(&decoded[0].body).expect("label json");
+        assert_eq!(created["name"], format!("contains --{boundary} inline"));
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn batch_response_boundary_avoids_payload_collision() {
+        let server = FakeGmailServer::start(ServerConfig::default())
+            .await
+            .expect("server");
+        let client = reqwest::Client::new();
+        let auth = "Bearer fake:alice@example.com";
+
+        let injected = resp_json(
+            client
+                .post(format!(
+                    "{}/_control/accounts/alice@example.com/messages",
+                    server.origin()
+                ))
+                .header("content-type", "application/json")
+                .body(
+                    json!({
+                        "subject": "Boundary Collision",
+                        "text": "line1\n--batch_mailtide_fake_boundary\nline2",
+                    })
+                    .to_string(),
+                )
+                .send()
+                .await
+                .expect("inject"),
+        )
+        .await;
+        let mid = injected["id"].as_str().expect("id");
+        let plan = BatchPlan::new(vec![HttpRequest {
+            method: GmailMethod::Get,
+            path: format!("/gmail/v1/users/me/messages/{mid}"),
+            query: vec![("format".to_owned(), "minimal".to_owned())],
+            body: None,
+        }])
+        .expect("plan");
+        let enc = encode_batch(&plan);
+        let resp = client
+            .post(format!("{}{BATCH_PATH}", server.origin()))
+            .header("authorization", auth)
+            .header("content-type", enc.content_type)
+            .body(enc.body)
+            .send()
+            .await
+            .expect("batch");
+        assert_eq!(resp.status(), 200);
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .expect("content-type")
+            .to_owned();
+        assert!(
+            ct.contains("batch_mailtide_fake_boundary_1"),
+            "expected collision-free response boundary suffix, got {ct}"
+        );
+        let headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+            .collect();
+        let body = resp.bytes().await.expect("bytes").to_vec();
+        let decoded = decode_batch(
+            &plan,
+            &HttpResponse {
+                status: 200,
+                headers,
+                body,
+            },
+        )
+        .expect("decode collision-free response");
+        assert_eq!(decoded[0].status, 200);
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn batch_headerless_inner_modify_preserves_body() {
+        let server = FakeGmailServer::start(ServerConfig::default())
+            .await
+            .expect("server");
+        let client = reqwest::Client::new();
+        let auth = "Bearer fake:alice@example.com";
+
+        let m = resp_json(
+            client
+                .post(format!(
+                    "{}/_control/accounts/alice@example.com/messages",
+                    server.origin()
+                ))
+                .header("content-type", "application/json")
+                .body(json!({ "subject": "Headerless", "text": "Hi" }).to_string())
+                .send()
+                .await
+                .expect("inject"),
+        )
+        .await;
+        let id = m["id"].as_str().expect("id");
+
+        let boundary = "hdrless_b";
+        let raw_batch = format!(
+            "--{boundary}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: <item-0>\r\n\
+             \r\n\
+             POST /gmail/v1/users/me/messages/{id}/modify HTTP/1.1\r\n\
+             \r\n\
+             {{\"addLabelIds\":[\"STARRED\"]}}\r\n\
+             --{boundary}--\r\n"
+        );
+        let resp = client
+            .post(format!("{}{BATCH_PATH}", server.origin()))
+            .header("authorization", auth)
+            .header(
+                "content-type",
+                format!("multipart/mixed; boundary={boundary}"),
+            )
+            .body(raw_batch)
+            .send()
+            .await
+            .expect("headerless batch");
+        assert_eq!(resp.status(), 200);
+        let headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+            .collect();
+        let body = resp.bytes().await.expect("bytes").to_vec();
+        let plan = BatchPlan::new(vec![HttpRequest {
+            method: GmailMethod::Post,
+            path: format!("/gmail/v1/users/me/messages/{id}/modify"),
+            query: Vec::new(),
+            body: Some(br#"{"addLabelIds":["STARRED"]}"#.to_vec()),
+        }])
+        .expect("plan");
+        let decoded = decode_batch(
+            &plan,
+            &HttpResponse {
+                status: 200,
+                headers,
+                body,
+            },
+        )
+        .expect("decode");
+        assert_eq!(decoded[0].status, 200);
+        let modified: serde_json::Value = serde_json::from_slice(&decoded[0].body).expect("json");
+        let labels = modified["labelIds"].as_array().expect("labelIds");
+        assert!(
+            labels.iter().any(|l| l == "STARRED"),
+            "STARRED must be applied by headerless inner modify: {modified}"
+        );
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn batch_delay_and_blanket_refusal_apply_once_per_batch() {
+        let server = FakeGmailServer::start(ServerConfig::default())
+            .await
+            .expect("server");
+        let client = reqwest::Client::new();
+        let auth = "Bearer fake:alice@example.com";
+
+        let m = resp_json(
+            client
+                .post(format!(
+                    "{}/_control/accounts/alice@example.com/messages",
+                    server.origin()
+                ))
+                .header("content-type", "application/json")
+                .body(json!({ "subject": "Batch Delay", "text": "Hi" }).to_string())
+                .send()
+                .await
+                .expect("inject"),
+        )
+        .await;
+        let id = m["id"].as_str().expect("id");
+
+        let plan = BatchPlan::new(
+            (0..10)
+                .map(|_| HttpRequest {
+                    method: GmailMethod::Get,
+                    path: format!("/gmail/v1/users/me/messages/{id}"),
+                    query: vec![("format".to_owned(), "minimal".to_owned())],
+                    body: None,
+                })
+                .collect(),
+        )
+        .expect("10-part plan");
+
+        // 1. `delay_ms=80` on a 10-part batch must apply ONCE (~80ms), NOT 10x (>=800ms).
+        client
+            .post(format!(
+                "{}/_control/accounts/alice@example.com/faults",
+                server.origin()
+            ))
+            .header("content-type", "application/json")
+            .body(json!({ "delay_ms": 80 }).to_string())
+            .send()
+            .await
+            .expect("set delay");
+
+        let enc = encode_batch(&plan);
+        let started = std::time::Instant::now();
+        let resp = client
+            .post(format!("{}{BATCH_PATH}", server.origin()))
+            .header("authorization", auth)
+            .header("content-type", enc.content_type.clone())
+            .body(enc.body.clone())
+            .send()
+            .await
+            .expect("delayed batch");
+        let elapsed = started.elapsed();
+        assert_eq!(resp.status(), 200);
+        assert!(
+            elapsed >= Duration::from_millis(70) && elapsed < Duration::from_millis(500),
+            "10-part batch with delay_ms=80 should sleep once (~80ms), took {elapsed:?}"
+        );
+
+        // 2. `refuse(remaining=1)` applies once to the batch (consuming 1 refusal); the next
+        //    request succeeds.
+        client
+            .post(format!(
+                "{}/_control/accounts/alice@example.com/faults",
+                server.origin()
+            ))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "delay_ms": 0,
+                    "refuse": {
+                        "status": 503,
+                        "reason": "backendError",
+                        "message": "temporary outage",
+                        "remaining": 1
+                    }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .expect("set refuse");
+
+        let refused = client
+            .post(format!("{}{BATCH_PATH}", server.origin()))
+            .header("authorization", auth)
+            .header("content-type", enc.content_type.clone())
+            .body(enc.body.clone())
+            .send()
+            .await
+            .expect("refused batch");
+        assert_eq!(refused.status(), 503);
+
+        // Refusal was consumed once for the whole batch; next batch must succeed with 200.
+        let ok = client
+            .post(format!("{}{BATCH_PATH}", server.origin()))
+            .header("authorization", auth)
+            .header("content-type", enc.content_type)
+            .body(enc.body)
+            .send()
+            .await
+            .expect("next batch");
+        assert_eq!(ok.status(), 200);
 
         server.shutdown().await;
     }

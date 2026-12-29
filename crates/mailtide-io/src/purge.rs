@@ -261,7 +261,7 @@ where
                 outcome.remaining += u64::try_from(page.len()).unwrap_or(u64::MAX);
                 continue;
             }
-            if Instant::now() >= deadline {
+            if crate::monotonic_now() >= deadline {
                 run.interrupt("budget_elapsed");
                 outcome.remaining += u64::try_from(page.len()).unwrap_or(u64::MAX);
                 continue;
@@ -303,7 +303,7 @@ where
         let mut pending = ids.to_vec();
         let mut expired_checks = 0;
         while !pending.is_empty() && !run.stopped {
-            if Instant::now() >= run.deadline {
+            if crate::monotonic_now() >= run.deadline {
                 run.interrupt("budget_elapsed");
                 break;
             }
@@ -362,7 +362,7 @@ where
                 expired_checks += 1;
                 if expired_checks >= MAX_EXPIRED_CHECKS {
                     run.interrupt("eligibility_expired");
-                } else if Instant::now() >= run.deadline {
+                } else if crate::monotonic_now() >= run.deadline {
                     run.interrupt("budget_elapsed");
                 }
                 continue;
@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn a_failure_before_the_delete_leaves_is_not_applied() {
-        let mut run = Purging::new(Scope::TrashOrSpam, Instant::now(), HistoryId(1));
+        let mut run = Purging::new(Scope::TrashOrSpam, crate::monotonic_now(), HistoryId(1));
         let response = DirectCallResponse {
             outcome: Err(CallError::Refused(BlockingFailure {
                 class: mailtide::retry::Blocking::Permanent,

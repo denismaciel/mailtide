@@ -35,6 +35,19 @@ pub fn now() -> mailtide::Timestamp {
 /// and Tokio timer registration never overflow.
 const MAX_DEADLINE_SPAN: std::time::Duration = std::time::Duration::from_hours(8_760);
 
+/// Monotonic instant aligned with Tokio's virtual clock when running inside
+/// a Tokio runtime (so `#[tokio::test(start_paused = true)]` advances budgets
+/// and dispatch deadlines deterministically), falling back to
+/// [`std::time::Instant::now`] outside a runtime.
+#[must_use]
+pub(crate) fn monotonic_now() -> std::time::Instant {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::time::Instant::now().into_std()
+    } else {
+        std::time::Instant::now()
+    }
+}
+
 /// `base + budget`, clamped so extreme budgets never overflow `Instant` or
 /// Tokio's timer wheel.
 #[must_use]
@@ -48,10 +61,10 @@ pub(crate) fn checked_deadline(
         .unwrap_or(base)
 }
 
-/// `Instant::now() + budget`, clamped against overflow.
+/// `monotonic_now() + budget`, clamped against overflow.
 #[must_use]
 pub(crate) fn deadline_from_now(budget: std::time::Duration) -> std::time::Instant {
-    checked_deadline(std::time::Instant::now(), budget)
+    checked_deadline(monotonic_now(), budget)
 }
 
 /// Duration from `now` until `until`, saturating at zero if `until <= now`.
