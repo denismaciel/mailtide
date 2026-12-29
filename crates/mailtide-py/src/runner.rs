@@ -1152,19 +1152,39 @@ impl Shared {
     async fn described(
         &self,
         account: &AccountId,
-        labels: Vec<mailtide::gmail::Label>,
+        labels: &[mailtide::gmail::Label],
     ) -> PyResult<Vec<Label>> {
         let mut known = self.inner.labels(account).await.map_err(run_error)?;
-        for label in &labels {
+        for label in labels {
             if known.iter().all(|stored| stored.id != label.id) {
                 known.push(label.clone());
             }
         }
         let parents = mailtide::label_names::parents(&known);
         Ok(labels
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|label| Label::new(label, &parents))
             .collect())
+    }
+
+    /// `labels` as the host reads them, falling back to `labels` alone when
+    /// reading the store's label catalogue fails transiently so successful
+    /// writes and `LabelNameTaken`/`.done` failures are never dropped.
+    async fn described_or_fallback(
+        &self,
+        account: &AccountId,
+        labels: Vec<mailtide::gmail::Label>,
+    ) -> Vec<Label> {
+        if let Ok(described) = self.described(account, &labels).await {
+            described
+        } else {
+            let parents = mailtide::label_names::parents(&labels);
+            labels
+                .into_iter()
+                .map(|label| Label::new(label, &parents))
+                .collect()
+        }
     }
 
     /// A label write's failure, raised; `NameTaken`'s label described.
@@ -1178,10 +1198,7 @@ impl Shared {
             _ => None,
         };
         let existing = match taken {
-            Some(label) => match self.described(account, vec![label]).await {
-                Ok(mut described) => described.pop(),
-                Err(error) => return error,
-            },
+            Some(label) => self.described_or_fallback(account, vec![label]).await.pop(),
             None => None,
         };
         label_error(error, existing)
@@ -1194,7 +1211,10 @@ impl Shared {
         budget: Duration,
     ) -> PyResult<Label> {
         match self.inner.create_label(&account, label, budget).await {
-            Ok(label) => Ok(self.described(&account, vec![label]).await?.remove(0)),
+            Ok(label) => Ok(self
+                .described_or_fallback(&account, vec![label])
+                .await
+                .remove(0)),
             Err(error) => Err(self.label_failure(&account, error).await),
         }
     }
@@ -1214,13 +1234,13 @@ impl Shared {
         {
             Ok(update) => {
                 let mut labels = self
-                    .described(
+                    .described_or_fallback(
                         &account,
                         std::iter::once(update.label)
                             .chain(update.sublabels)
                             .collect(),
                     )
-                    .await?;
+                    .await;
                 let label = labels.remove(0);
                 Ok(LabelUpdate {
                     label,

@@ -538,3 +538,82 @@ async fn parts_read_part_and_open_part_reject_slash_in_message_id() {
     assert_eq!(runner.blobs().gets(), 0);
     assert!(runner.blobs().ranges().is_empty());
 }
+
+#[tokio::test]
+async fn open_part_streams_large_irregular_base64_in_linear_time() {
+    use base64::Engine as _;
+
+    let size = 4 * 1024 * 1024;
+    let data: Vec<u8> = (0..size)
+        .map(|n| u8::try_from(n % 251).unwrap_or(0))
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&data);
+    let mut raw = b"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+        --b\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+        --b\r\nContent-Type: application/octet-stream; name=\"irreg.bin\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\n"
+        .to_vec();
+    // Inject an invalid base64 character (`-`) so the part is marked irregular
+    // and decoded whole into `PartStream::out` before chunked emission.
+    raw.push(b'-');
+    for line in encoded.as_bytes().chunks(76) {
+        raw.extend_from_slice(line);
+        raw.extend_from_slice(b"\r\n");
+    }
+    raw.extend_from_slice(b"--b--\r\n");
+
+    let part = summary(&raw)[0];
+    assert!(part.irregular, "test fixture must exercise Whole decode");
+
+    let runner = runner(Streaming::new(raw, 64 * 1024, None), b"").await;
+    let chunk_size = 4096;
+    let mut stream = runner
+        .open_part(&account(), &m1(), &part, chunk_size)
+        .await
+        .expect("open");
+    let mut received = Vec::with_capacity(size);
+    let mut chunks = 0usize;
+    while let Some(chunk) = stream.next_chunk().await {
+        let chunk = chunk.expect("chunk");
+        assert!(!chunk.is_empty() && chunk.len() <= chunk_size);
+        received.extend_from_slice(&chunk);
+        chunks += 1;
+    }
+    assert_eq!(received, data);
+    assert_eq!(chunks, size / chunk_size);
+}
+
+#[tokio::test]
+async fn open_part_streams_alternating_qp_blanks_in_bounded_chunks() {
+    let pairs = 1_000_000usize;
+    let mut body = Vec::with_capacity(pairs * 2 + 1);
+    for _ in 0..pairs {
+        body.extend_from_slice(b" \t");
+    }
+    body.push(b'x');
+
+    let mut raw = b"Content-Type: multipart/mixed; boundary=\"q\"\r\n\r\n\
+        --q\r\nContent-Type: application/octet-stream; name=\"blanks.txt\"\r\n\
+        Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+        .to_vec();
+    raw.extend_from_slice(&body);
+    raw.extend_from_slice(b"\r\n--q--\r\n");
+
+    let part = summary(&raw)[0];
+    assert!(!part.irregular, "valid strict QP must stream");
+    assert_eq!(part.size, u64::try_from(body.len()).expect("size"));
+
+    let runner = runner(Streaming::new(raw, 4096, None), b"").await;
+    let chunk_size = 4096;
+    let mut stream = runner
+        .open_part(&account(), &m1(), &part, chunk_size)
+        .await
+        .expect("open");
+    let mut received = Vec::with_capacity(body.len());
+    while let Some(chunk) = stream.next_chunk().await {
+        let chunk = chunk.expect("chunk");
+        assert!(!chunk.is_empty() && chunk.len() <= chunk_size);
+        received.extend_from_slice(&chunk);
+    }
+    assert_eq!(received, body);
+}

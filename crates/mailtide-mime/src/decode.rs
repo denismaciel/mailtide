@@ -27,12 +27,91 @@ enum State {
     Whole(Encoding, Vec<u8>),
 }
 
+/// Compact 1-bit-per-blank queue storing pending quoted-printable spaces (`0`)
+/// and tabs (`1`) without 16-byte tuple amplification on alternating runs.
+#[derive(Debug, Default)]
+struct BlankBuffer {
+    bits: Vec<u8>,
+    len: usize,
+    pos: usize,
+}
+
+impl BlankBuffer {
+    fn is_empty(&self) -> bool {
+        self.pos >= self.len
+    }
+
+    fn push(&mut self, byte: u8) {
+        debug_assert!(matches!(byte, b' ' | b'\t'));
+        debug_assert_eq!(self.pos, 0);
+        let idx = self.len;
+        let byte_idx = idx >> 3;
+        let bit = idx & 7;
+        if byte_idx == self.bits.len() {
+            self.bits.push(0);
+        }
+        if byte == b'\t' {
+            self.bits[byte_idx] |= 1u8 << bit;
+        }
+        self.len += 1;
+    }
+
+    fn clear(&mut self) {
+        if self.bits.capacity() > 4096 {
+            self.bits = Vec::new();
+        } else {
+            self.bits.clear();
+        }
+        self.len = 0;
+        self.pos = 0;
+    }
+
+    fn drain_up_to(&mut self, max: usize, out: &mut Vec<u8>) -> usize {
+        let avail = self.len.saturating_sub(self.pos);
+        let take = avail.min(max);
+        if take == 0 {
+            return 0;
+        }
+        out.reserve(take);
+        let end = self.pos + take;
+        let mut idx = self.pos;
+        while idx < end {
+            if idx.trailing_zeros() >= 3 && end - idx >= 8 {
+                let b = self.bits[idx >> 3];
+                if b == 0 {
+                    out.extend_from_slice(&[b' '; 8]);
+                    idx += 8;
+                    continue;
+                }
+                if b == 0xff {
+                    out.extend_from_slice(&[b'\t'; 8]);
+                    idx += 8;
+                    continue;
+                }
+            }
+            let is_tab = (self.bits[idx >> 3] >> (idx & 7)) & 1 != 0;
+            out.push(if is_tab { b'\t' } else { b' ' });
+            idx += 1;
+        }
+        self.pos = end;
+        if self.pos == self.len {
+            self.clear();
+        }
+        take
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.bits.capacity()
+    }
+}
+
 #[derive(Debug, Default)]
 struct QpDecoder {
     mode: QpMode,
-    /// Run-length encoded trailing spaces/tabs before a line break or
-    /// non-blank byte; dropped at `\n` or EOF, flushed before anything else.
-    blanks: Vec<(u8, usize)>,
+    /// Pending trailing spaces/tabs before a line break or non-blank byte;
+    /// dropped at `\n` or EOF, flushed incrementally before anything else.
+    blanks: BlankBuffer,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -46,118 +125,218 @@ enum QpMode {
     SoftBreakCr,
 }
 
+enum Step {
+    Advance,
+    Reprocess,
+    Yield,
+}
+
 impl QpDecoder {
-    fn push_blank(&mut self, byte: u8) {
-        if let Some((last, count)) = self.blanks.last_mut()
-            && *last == byte
-        {
-            *count += 1;
-        } else {
-            self.blanks.push((byte, 1));
-        }
-    }
-
-    fn flush_blanks(&mut self, out: &mut Vec<u8>) {
-        for (byte, count) in self.blanks.drain(..) {
-            out.extend(std::iter::repeat_n(byte, count));
-        }
-    }
-
     fn feed(&mut self, encoded: &[u8], out: &mut Vec<u8>) {
+        let mut rest = encoded;
+        while !rest.is_empty() {
+            let consumed = self.feed_bounded(rest, out, usize::MAX);
+            rest = rest.get(consumed..).unwrap_or_default();
+        }
+    }
+
+    /// Flush buffered blanks up to `rem` bytes. Returns `true` when all blanks
+    /// have been drained.
+    fn flush_blanks_bounded(&mut self, out: &mut Vec<u8>, rem: usize) -> bool {
+        if !self.blanks.is_empty() {
+            self.blanks.drain_up_to(rem, out);
+        }
+        self.blanks.is_empty()
+    }
+
+    /// Decode from `encoded` while appending at most `max_out` bytes (or a
+    /// single 2-byte sequence when `out` has received nothing yet in this call)
+    /// into `out`. Returns the number of bytes consumed from `encoded`.
+    fn feed_bounded(&mut self, encoded: &[u8], out: &mut Vec<u8>, max_out: usize) -> usize {
+        if max_out == 0 {
+            return 0;
+        }
+        let start_out = out.len();
         let mut i = 0;
         while i < encoded.len() {
-            if matches!(self.mode, QpMode::Normal) {
+            let written = out.len().saturating_sub(start_out);
+            let rem = max_out.saturating_sub(written);
+            if rem == 0 {
+                break;
+            }
+            if matches!(self.mode, QpMode::Normal)
+                && !matches!(encoded[i], b'=' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                if !self.flush_blanks_bounded(out, rem) {
+                    break;
+                }
+                let rem = max_out.saturating_sub(out.len().saturating_sub(start_out));
+                if rem == 0 {
+                    break;
+                }
                 let start = i;
-                while i < encoded.len()
-                    && !matches!(encoded[i], b'=' | b' ' | b'\t' | b'\r' | b'\n')
-                {
+                let limit = encoded.len().min(i.saturating_add(rem));
+                while i < limit && !matches!(encoded[i], b'=' | b' ' | b'\t' | b'\r' | b'\n') {
                     i += 1;
                 }
-                if i > start {
-                    self.flush_blanks(out);
-                    out.extend_from_slice(&encoded[start..i]);
-                    continue;
-                }
+                out.extend_from_slice(&encoded[start..i]);
+                continue;
             }
-            let byte = encoded[i];
-            i += 1;
-            match self.mode {
-                QpMode::Normal => match byte {
-                    b' ' | b'\t' => self.push_blank(byte),
-                    b'\r' => self.mode = QpMode::Cr,
-                    b'\n' => {
-                        self.blanks.clear();
-                        out.push(b'\n');
-                    }
-                    b'=' => {
-                        self.flush_blanks(out);
-                        self.mode = QpMode::Eq;
-                    }
-                    other => {
-                        self.flush_blanks(out);
-                        out.push(other);
-                    }
-                },
-                QpMode::Cr => match byte {
-                    b'\n' => {
-                        self.blanks.clear();
-                        out.extend_from_slice(b"\r\n");
-                        self.mode = QpMode::Normal;
-                    }
-                    b'\r' => {}
-                    b' ' | b'\t' => {
-                        self.push_blank(byte);
-                        self.mode = QpMode::Normal;
-                    }
-                    b'=' => {
-                        self.flush_blanks(out);
-                        self.mode = QpMode::Eq;
-                    }
-                    other => {
-                        self.flush_blanks(out);
-                        out.push(other);
-                        self.mode = QpMode::Normal;
-                    }
-                },
-                QpMode::Eq => match byte {
-                    b' ' | b'\t' => self.mode = QpMode::SoftBreakBlanks,
-                    b'\r' => self.mode = QpMode::SoftBreakCr,
-                    b'\n' => self.mode = QpMode::Normal,
-                    h if hex_val(h).is_some() => self.mode = QpMode::EqHex(h),
-                    other => {
-                        out.push(b'=');
-                        out.push(other);
-                        self.mode = QpMode::Normal;
-                    }
-                },
-                QpMode::EqHex(high) => {
-                    if let (Some(h), Some(l)) = (hex_val(high), hex_val(byte)) {
-                        out.push((h << 4) | l);
-                        self.mode = QpMode::Normal;
-                    } else {
-                        out.push(b'=');
-                        out.push(high);
-                        self.mode = QpMode::Normal;
-                        i -= 1;
-                    }
-                }
-                QpMode::SoftBreakBlanks => match byte {
-                    b' ' | b'\t' => {}
-                    b'\r' => self.mode = QpMode::SoftBreakCr,
-                    b'\n' => self.mode = QpMode::Normal,
-                    _ => {
-                        self.mode = QpMode::Normal;
-                        i -= 1;
-                    }
-                },
-                QpMode::SoftBreakCr => {
-                    self.mode = QpMode::Normal;
-                    if byte != b'\n' {
-                        i -= 1;
-                    }
-                }
+            match self.step_byte(encoded[i], out, written, rem) {
+                Step::Advance => i += 1,
+                Step::Reprocess => {}
+                Step::Yield => break,
             }
         }
+        i
+    }
+
+    fn step_byte(&mut self, byte: u8, out: &mut Vec<u8>, written: usize, rem: usize) -> Step {
+        match self.mode {
+            QpMode::Normal => match byte {
+                b' ' | b'\t' => {
+                    self.blanks.push(byte);
+                    Step::Advance
+                }
+                b'\r' => {
+                    self.mode = QpMode::Cr;
+                    Step::Advance
+                }
+                b'\n' => {
+                    self.blanks.clear();
+                    out.push(b'\n');
+                    Step::Advance
+                }
+                b'=' => {
+                    if !self.flush_blanks_bounded(out, rem) {
+                        return Step::Yield;
+                    }
+                    self.mode = QpMode::Eq;
+                    Step::Advance
+                }
+                other => self.emit_after_blanks(other, out, rem, false),
+            },
+            QpMode::Cr => match byte {
+                b'\n' => {
+                    if written > 0 && rem < 2 {
+                        return Step::Yield;
+                    }
+                    self.blanks.clear();
+                    out.extend_from_slice(b"\r\n");
+                    self.mode = QpMode::Normal;
+                    Step::Advance
+                }
+                b'\r' => Step::Advance,
+                b' ' | b'\t' => {
+                    self.blanks.push(byte);
+                    self.mode = QpMode::Normal;
+                    Step::Advance
+                }
+                b'=' => {
+                    if !self.flush_blanks_bounded(out, rem) {
+                        return Step::Yield;
+                    }
+                    self.mode = QpMode::Eq;
+                    Step::Advance
+                }
+                other => self.emit_after_blanks(other, out, rem, true),
+            },
+            QpMode::Eq | QpMode::EqHex(_) | QpMode::SoftBreakBlanks | QpMode::SoftBreakCr => {
+                self.step_escape(byte, out, written, rem)
+            }
+        }
+    }
+
+    fn step_escape(&mut self, byte: u8, out: &mut Vec<u8>, written: usize, rem: usize) -> Step {
+        match self.mode {
+            QpMode::Eq => match byte {
+                b' ' | b'\t' => {
+                    self.mode = QpMode::SoftBreakBlanks;
+                    Step::Advance
+                }
+                b'\r' => {
+                    self.mode = QpMode::SoftBreakCr;
+                    Step::Advance
+                }
+                b'\n' => {
+                    self.mode = QpMode::Normal;
+                    Step::Advance
+                }
+                h if hex_val(h).is_some() => {
+                    self.mode = QpMode::EqHex(h);
+                    Step::Advance
+                }
+                other => {
+                    if written > 0 && rem < 2 {
+                        return Step::Yield;
+                    }
+                    out.push(b'=');
+                    out.push(other);
+                    self.mode = QpMode::Normal;
+                    Step::Advance
+                }
+            },
+            QpMode::EqHex(high) => {
+                if let (Some(h), Some(l)) = (hex_val(high), hex_val(byte)) {
+                    out.push((h << 4) | l);
+                    self.mode = QpMode::Normal;
+                    Step::Advance
+                } else {
+                    if written > 0 && rem < 2 {
+                        return Step::Yield;
+                    }
+                    out.push(b'=');
+                    out.push(high);
+                    self.mode = QpMode::Normal;
+                    Step::Reprocess
+                }
+            }
+            QpMode::SoftBreakBlanks => match byte {
+                b' ' | b'\t' => Step::Advance,
+                b'\r' => {
+                    self.mode = QpMode::SoftBreakCr;
+                    Step::Advance
+                }
+                b'\n' => {
+                    self.mode = QpMode::Normal;
+                    Step::Advance
+                }
+                _ => {
+                    self.mode = QpMode::Normal;
+                    Step::Reprocess
+                }
+            },
+            QpMode::SoftBreakCr => {
+                self.mode = QpMode::Normal;
+                if byte == b'\n' {
+                    Step::Advance
+                } else {
+                    Step::Reprocess
+                }
+            }
+            QpMode::Normal | QpMode::Cr => unreachable!(),
+        }
+    }
+
+    fn emit_after_blanks(
+        &mut self,
+        byte: u8,
+        out: &mut Vec<u8>,
+        rem: usize,
+        reset_normal: bool,
+    ) -> Step {
+        let before = out.len();
+        if !self.flush_blanks_bounded(out, rem) {
+            return Step::Yield;
+        }
+        if rem.saturating_sub(out.len().saturating_sub(before)) == 0 {
+            return Step::Yield;
+        }
+        out.push(byte);
+        if reset_normal {
+            self.mode = QpMode::Normal;
+        }
+        Step::Advance
     }
 }
 
@@ -222,6 +401,57 @@ impl PartDecoder {
         }
     }
 
+    /// Decode from `encoded` while bounding how much is appended to `out`
+    /// (near `max_out`), returning the number of bytes consumed from `encoded`.
+    ///
+    /// When a large quoted-printable blank run is flushing, this may return
+    /// `0` consumed bytes while filling `out` up to `max_out`; drain `out` and
+    /// call again with the unconsumed tail of `encoded`.
+    pub fn feed_bounded(&mut self, encoded: &[u8], out: &mut Vec<u8>, max_out: usize) -> usize {
+        if max_out == 0 {
+            return 0;
+        }
+        match &mut self.state {
+            State::Identity => {
+                let take = encoded.len().min(max_out);
+                out.extend_from_slice(&encoded[..take]);
+                take
+            }
+            State::Base64(decoder) => {
+                let max_in = max_out.saturating_mul(4).saturating_div(3).max(4);
+                let take = encoded.len().min(max_in);
+                let mut rest = &encoded[..take];
+                loop {
+                    rest = rest
+                        .get(decoder.decode_symbols(rest, out)..)
+                        .unwrap_or_default();
+                    match rest.split_first() {
+                        None => break,
+                        Some((b'=', tail)) => {
+                            decoder.pad(out);
+                            rest = tail;
+                        }
+                        Some((_, tail)) => rest = tail,
+                    }
+                }
+                take
+            }
+            State::QuotedPrintable(decoder) => decoder.feed_bounded(encoded, out, max_out),
+            State::Whole(_, pending) => {
+                pending.extend_from_slice(encoded);
+                encoded.len()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn qp_blanks_allocated_bytes(&self) -> usize {
+        match &self.state {
+            State::QuotedPrintable(decoder) => decoder.blanks.allocated_bytes(),
+            _ => 0,
+        }
+    }
+
     /// The body ended: append the rest of its decoding to `out`.
     pub fn finish(self, out: &mut Vec<u8>) {
         match self.state {
@@ -269,6 +499,27 @@ mod tests {
         }
         decoder.finish(&mut out);
         out
+    }
+
+    fn chunked_bounded(part: &PartRef, pieces: &[&[u8]], max_out: usize) -> Vec<u8> {
+        let mut decoder = PartDecoder::new(part);
+        let mut all = Vec::new();
+        let mut step = Vec::new();
+        for piece in pieces {
+            let mut rest = *piece;
+            while !rest.is_empty() {
+                step.clear();
+                let consumed = decoder.feed_bounded(rest, &mut step, max_out);
+                assert!(
+                    consumed > 0 || !step.is_empty(),
+                    "feed_bounded must always make progress"
+                );
+                all.extend_from_slice(&step);
+                rest = &rest[consumed..];
+            }
+        }
+        decoder.finish(&mut all);
+        all
     }
 
     /// splitmix64.
@@ -329,6 +580,16 @@ mod tests {
                 rest = tail;
             }
             assert_eq!(chunked(&part, &pieces), expected, "{encoding:?} {body:?}");
+            assert_eq!(
+                chunked_bounded(&part, &pieces, 1),
+                expected,
+                "bounded(1) {encoding:?} {body:?}"
+            );
+            assert_eq!(
+                chunked_bounded(&part, &pieces, 3),
+                expected,
+                "bounded(3) {encoding:?} {body:?}"
+            );
         }
     }
 
@@ -422,5 +683,84 @@ mod tests {
         }
         decoder.finish(&mut out);
         assert_eq!(out, b"ab");
+    }
+
+    #[test]
+    fn qp_alternating_blanks_stay_compact_and_drain_bounded() {
+        const PAIRS: usize = 1_000_000;
+        const CHUNK: usize = 4096;
+        let mut body = Vec::with_capacity(PAIRS * 2 + 1);
+        for _ in 0..PAIRS {
+            body.extend_from_slice(b" \t");
+        }
+        body.push(b'x');
+
+        let part = PartRef {
+            offset: 0,
+            length: u64::try_from(body.len()).expect("len"),
+            encoding: TransferEncoding::QuotedPrintable,
+            irregular: false,
+            size: u64::try_from(body.len()).expect("size"),
+            total: u64::try_from(body.len()).expect("total"),
+        };
+        let mut decoder = PartDecoder::new(&part);
+        let mut output = Vec::with_capacity(body.len());
+        let mut peak_blank_bytes = 0usize;
+        let mut max_step_out = 0usize;
+        let mut step = Vec::new();
+
+        for piece in body.chunks(CHUNK) {
+            let mut rest = piece;
+            while !rest.is_empty() {
+                step.clear();
+                let consumed = decoder.feed_bounded(rest, &mut step, CHUNK);
+                peak_blank_bytes = peak_blank_bytes.max(decoder.qp_blanks_allocated_bytes());
+                max_step_out = max_step_out.max(step.len());
+                assert!(
+                    consumed > 0 || !step.is_empty(),
+                    "bounded decode must make progress"
+                );
+                output.extend_from_slice(&step);
+                rest = &rest[consumed..];
+            }
+        }
+        decoder.finish(&mut output);
+
+        assert_eq!(output, body);
+        assert!(
+            peak_blank_bytes <= PAIRS * 2,
+            "pending blank storage ({peak_blank_bytes} bytes) must stay <= 1 byte/blank"
+        );
+        assert!(
+            peak_blank_bytes <= PAIRS / 2,
+            "1-bit bitset should use ~0.125 bytes/blank, got {peak_blank_bytes}"
+        );
+        assert!(
+            max_step_out <= CHUNK,
+            "per-call output ({max_step_out}) must stay bounded to {CHUNK}"
+        );
+
+        // Also exercise flushing alternating blanks triggered by bare CR + non-blank and `=`.
+        let mut cr_body = Vec::with_capacity(40_002);
+        for _ in 0..20_000 {
+            cr_body.extend_from_slice(b" \t");
+        }
+        cr_body.extend_from_slice(b"\rx");
+        let cr_part = reference(TransferEncoding::QuotedPrintable, false, &cr_body);
+        assert_eq!(
+            chunked_bounded(&cr_part, &[&cr_body], 1024),
+            whole(&cr_part, &cr_body)
+        );
+
+        let mut eq_body = Vec::with_capacity(40_003);
+        for _ in 0..20_000 {
+            eq_body.extend_from_slice(b" \t");
+        }
+        eq_body.extend_from_slice(b"=3D");
+        let eq_part = reference(TransferEncoding::QuotedPrintable, false, &eq_body);
+        assert_eq!(
+            chunked_bounded(&eq_part, &[&eq_body], 1024),
+            whole(&eq_part, &eq_body)
+        );
     }
 }

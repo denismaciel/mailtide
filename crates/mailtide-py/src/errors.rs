@@ -3,6 +3,7 @@
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyList;
 
 use mailtide::gmail::PartRef;
 use mailtide::retry::{AccountProblem, Blocking, BlockingFailure};
@@ -295,9 +296,32 @@ create_exception!(
     "The raw message exceeds the configured size limit."
 );
 
+/// Non-data descriptor attached to `MailtideError` so accessing `.done` on
+/// shared exceptions raised by non-label calls returns an empty `list[str]`
+/// instead of `AttributeError`, while label writes override `.done` on the
+/// instance with the ids already changed.
+#[pyclass(frozen, module = "mailtide._core")]
+struct DefaultEmptyList;
+
+#[pymethods]
+impl DefaultEmptyList {
+    fn __get__<'py>(
+        slf: &Bound<'py, Self>,
+        instance: &Bound<'py, PyAny>,
+        _owner: Option<&Bound<'py, PyAny>>,
+    ) -> Bound<'py, PyAny> {
+        if instance.is_none() {
+            return slf.clone().into_any();
+        }
+        PyList::empty(slf.py()).into_any()
+    }
+}
+
 pub(crate) fn register_exceptions(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
-    m.add("MailtideError", py.get_type::<MailtideError>())?;
+    let mailtide_error = py.get_type::<MailtideError>();
+    mailtide_error.setattr("done", Py::new(py, DefaultEmptyList)?)?;
+    m.add("MailtideError", mailtide_error)?;
     m.add("DelegationRevoked", py.get_type::<DelegationRevoked>())?;
     m.add("InvalidPush", py.get_type::<InvalidPush>())?;
     m.add("StoreUnavailable", py.get_type::<StoreUnavailable>())?;

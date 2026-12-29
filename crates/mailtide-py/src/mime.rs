@@ -454,21 +454,26 @@ pub(crate) fn compose_message(
 #[pyfunction]
 #[pyo3(signature = (raw, own_addresses=None, *, all=false))]
 pub(crate) fn reply_plan(
+    py: Python<'_>,
     raw: &[u8],
     own_addresses: Option<Vec<String>>,
     all: bool,
 ) -> PyResult<ReplyPlan> {
     let own_addresses = own_addresses.unwrap_or_default();
-    let addresses: Vec<_> = own_addresses.iter().map(String::as_str).collect();
-    mailtide_mime::reply_plan(raw, &addresses, all)
-        .map(ReplyPlan::from)
-        .map_err(|error| original_unavailable(error.0, "unreadable_part"))
+    let plan = py
+        .detach(|| {
+            let addresses: Vec<_> = own_addresses.iter().map(String::as_str).collect();
+            mailtide_mime::reply_plan(raw, &addresses, all)
+        })
+        .map_err(|error| original_unavailable(error.0, "unreadable_part"))?;
+    Ok(ReplyPlan::from(plan))
 }
 
 /// Derive a forward plan directly from the original RFC 5322 bytes.
 #[pyfunction]
 pub(crate) fn forward_plan(py: Python<'_>, raw: &[u8]) -> PyResult<ForwardPlan> {
-    let plan = mailtide_mime::forward_plan(raw)
+    let plan = py
+        .detach(|| mailtide_mime::forward_plan(raw))
         .map_err(|error| original_unavailable(error.0, "unreadable_part"))?;
     forward_view(py, plan)
 }

@@ -103,6 +103,7 @@ mod _core {
     #[pyfunction]
     #[pyo3(signature = (authorization, body, jwks, audience, service_account, now_ms=None))]
     fn verify_push(
+        py: Python<'_>,
         authorization: &str,
         body: &[u8],
         jwks: &[u8],
@@ -110,13 +111,16 @@ mod _core {
         service_account: &str,
         now_ms: Option<i64>,
     ) -> PyResult<Notification> {
-        let jwks = Jwks::parse(jwks).map_err(|e| InvalidPush::new_err(format!("{e:?}")))?;
         let expect = PushExpectations {
             audience: audience.to_owned(),
             service_account: service_account.to_owned(),
         };
         let now = now_ms.map_or_else(mailtide_io::now, Timestamp);
-        let notification = push::verify(authorization, body, &jwks, &expect, now)
+        let notification = py
+            .detach(|| {
+                let jwks = Jwks::parse(jwks)?;
+                push::verify(authorization, body, &jwks, &expect, now)
+            })
             .map_err(|e| InvalidPush::new_err(format!("{e:?}")))?;
         Ok(Notification {
             account: notification.account.as_str().to_owned(),

@@ -4,7 +4,7 @@
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::stream::{BoxStream, Stream, StreamExt as _};
@@ -150,8 +150,9 @@ pub struct PartStream {
     current: Bytes,
     at: usize,
     decoder: Option<PartDecoder>,
-    /// Decoded bytes not yet yielded.
+    /// Decoded bytes not yet yielded (slice `out[out_pos..]`).
     out: Vec<u8>,
+    out_pos: usize,
     yielded: u64,
     done: bool,
 }
@@ -178,18 +179,55 @@ impl PartStream {
         self.next().await
     }
 
+    /// Unyielded decoded bytes currently buffered.
+    fn buffered_len(&self) -> usize {
+        self.out.len().saturating_sub(self.out_pos)
+    }
+
+    /// Shift any unyielded tail back to index 0 before appending more decoded
+    /// bytes. Called only when `buffered_len() < chunk_size`, so at most
+    /// `chunk_size - 1` bytes are ever moved.
+    fn compact_out(&mut self) {
+        if self.out_pos == 0 {
+            return;
+        }
+        let remaining = self.buffered_len();
+        if remaining == 0 {
+            self.out.clear();
+        } else {
+            self.out.copy_within(self.out_pos.., 0);
+            self.out.truncate(remaining);
+        }
+        self.out_pos = 0;
+    }
+
     /// End the stream with `error`.
     fn fail(&mut self, error: PartError) -> Poll<Option<Result<Vec<u8>, PartError>>> {
         self.done = true;
         self.out = Vec::new();
+        self.out_pos = 0;
         self.decoder = None;
         Poll::Ready(Some(Err(error)))
     }
 
-    /// Yield up to `chunk_size` decoded bytes.
+    /// Yield up to `chunk_size` decoded bytes in `O(chunk_size)` time.
     fn emit(&mut self) -> Poll<Option<Result<Vec<u8>, PartError>>> {
-        let rest = self.out.split_off(self.out.len().min(self.chunk_size));
-        let chunk = std::mem::replace(&mut self.out, rest);
+        let end = self.out.len().min(self.out_pos + self.chunk_size);
+        let chunk = if self.out_pos == 0 && end == self.out.len() {
+            std::mem::take(&mut self.out)
+        } else {
+            let chunk = self.out[self.out_pos..end].to_vec();
+            self.out_pos = end;
+            if self.out_pos == self.out.len() {
+                if self.decoder.is_none() {
+                    self.out = Vec::new();
+                } else {
+                    self.out.clear();
+                }
+                self.out_pos = 0;
+            }
+            chunk
+        };
         self.yielded += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
         Poll::Ready(Some(Ok(chunk)))
     }
@@ -201,13 +239,14 @@ impl Stream for PartStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
         loop {
-            let decoded = this.yielded + u64::try_from(this.out.len()).unwrap_or(u64::MAX);
+            let decoded = this.yielded + u64::try_from(this.buffered_len()).unwrap_or(u64::MAX);
             if decoded > this.part.size {
                 return this.fail(PartError::InvalidPart(
                     "the bytes decode to more than the size the reference names".into(),
                 ));
             }
-            if this.out.len() >= this.chunk_size || (this.decoder.is_none() && !this.out.is_empty())
+            if this.buffered_len() >= this.chunk_size
+                || (this.decoder.is_none() && this.buffered_len() > 0)
             {
                 return this.emit();
             }
@@ -215,16 +254,18 @@ impl Stream for PartStream {
                 this.done = true;
                 return Poll::Ready(None);
             }
-            // Decode the store's chunk a slice at a time, so the decoded
-            // bytes waiting never exceed about one chunk.
+            // Decode the store's chunk a bounded slice at a time, so the
+            // decoded bytes waiting never exceed about one chunk.
             if this.at < this.current.len() {
+                this.compact_out();
                 let end = this.current.len().min(this.at + this.chunk_size);
+                let needed = this.chunk_size.saturating_sub(this.buffered_len()).max(1);
                 if let (Some(decoder), Some(slice)) =
                     (this.decoder.as_mut(), this.current.get(this.at..end))
                 {
-                    decoder.feed(slice, &mut this.out);
+                    let consumed = decoder.feed_bounded(slice, &mut this.out, needed);
+                    this.at += consumed;
                 }
-                this.at = end;
                 continue;
             }
             match this.source.poll_next_unpin(cx) {
@@ -235,10 +276,12 @@ impl Stream for PartStream {
                 }
                 Poll::Ready(Some(Err(error))) => return this.fail(error.into()),
                 Poll::Ready(None) => {
+                    this.compact_out();
                     if let Some(decoder) = this.decoder.take() {
                         decoder.finish(&mut this.out);
                     }
-                    let decoded = this.yielded + u64::try_from(this.out.len()).unwrap_or(u64::MAX);
+                    let decoded =
+                        this.yielded + u64::try_from(this.buffered_len()).unwrap_or(u64::MAX);
                     if let Err(error) = check_size(&this.part, decoded) {
                         return this.fail(error);
                     }
@@ -396,7 +439,7 @@ where
                 done.next = None;
                 return Ok(done);
             }
-            if Instant::now() >= deadline {
+            if crate::monotonic_now() >= deadline {
                 break;
             }
         }
@@ -468,6 +511,7 @@ where
             at: 0,
             decoder: Some(PartDecoder::new(part)),
             out: Vec::new(),
+            out_pos: 0,
             yielded: 0,
             done: false,
         })
