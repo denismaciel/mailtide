@@ -4922,6 +4922,10 @@ fn parity_cases<S: Store>() -> Vec<(&'static str, CaseFn<S>)> {
             |s| Box::pin(submission_complete_expire_prune_release(s)),
         ),
         (
+            "submission DeferPrune defers expired cleanup without HOL blocking",
+            |s| Box::pin(submission_defer_prune_and_guards(s)),
+        ),
+        (
             "draft send reserves token against raw submission; EndSend and Stale apply",
             |s| Box::pin(reverse_token_conflict_and_draft_end_send_stale(s)),
         ),
@@ -5417,6 +5421,248 @@ async fn submission_complete_expire_prune_release<S: Store>(store: &S) -> Result
     expect(
         matches!(pruned, SubmissionWritten::Row(ref r) if r.blob.is_none() && r.due_at.is_none()),
         &format!("Prune must clear blob and due_at: {pruned:?}"),
+    )
+}
+
+async fn submission_defer_prune_and_guards<S: Store>(store: &S) -> Result<(), String> {
+    use mailtide::submission::{SubmissionKey, SubmissionWrite, SubmissionWritten};
+    let debug = |e| format!("{e:?}");
+    let snapshot = claim(store).await?;
+    let (account, generation) = (snapshot.account.clone(), snapshot.account_generation);
+    let t0 = Timestamp(1_000);
+    let (k1, k2) = (SubmissionKey("dp-1".into()), SubmissionKey("dp-2".into()));
+
+    write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Admit(Box::new(submission_candidate(&k1, "tok-dp-1", t0))),
+        t0,
+    )
+    .await?;
+    let canceled = write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Cancel(k1.clone()),
+        t0,
+    )
+    .await?;
+    let SubmissionWritten::Row(k1_row) = canceled else {
+        return Err(format!("expected Row after Cancel: {canceled:?}"));
+    };
+    let prune_at = k1_row.due_at.ok_or("missing prune due_at")?;
+    write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Admit(Box::new(submission_candidate(&k2, "tok-dp-2", prune_at))),
+        prune_at,
+    )
+    .await?;
+    let feed_before = store
+        .changes(&account, FeedCursor::from(StateSeq(0)), 500)
+        .await
+        .map_err(debug)?;
+
+    let a1 = AttemptId(40);
+    let _ = claim_send_submissions(store, &snapshot, a1, prune_at).await?;
+    let taken1 = write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Take(a1),
+        prune_at,
+    )
+    .await?;
+    expect(
+        matches!(taken1, SubmissionWritten::Row(ref r) if r.view.key == k1),
+        &format!("Take must pick expired k1 first: {taken1:?}"),
+    )?;
+    let retry_at = prune_at.plus(std::time::Duration::from_mins(5));
+    let deferred = write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::DeferPrune(a1, k1.clone(), retry_at),
+        prune_at,
+    )
+    .await?;
+    let stored_k1 = store
+        .submission(&account, &k1)
+        .await
+        .map_err(debug)?
+        .ok_or("k1 missing")?;
+    expect(
+        matches!(deferred, SubmissionWritten::Row(ref r) if r.due_at == Some(retry_at) && r.blob.is_some())
+            && stored_k1.due_at == Some(retry_at)
+            && stored_k1.blob.is_some(),
+        &format!("DeferPrune must update due_at and keep blob: {deferred:?} / {stored_k1:?}"),
+    )?;
+    let feed_after = store
+        .changes(&account, FeedCursor::from(StateSeq(0)), 500)
+        .await
+        .map_err(debug)?;
+    expect(feed_after == feed_before, "DeferPrune emits no feed entry")?;
+    write_sub(
+        store,
+        &account,
+        generation,
+        &SubmissionWrite::Release(a1),
+        prune_at,
+    )
+    .await?;
+    check_defer_prune_take_and_guards(store, &snapshot, &k1, &k2, prune_at, retry_at).await?;
+    check_defer_prune_resume_and_clamp(
+        store,
+        &snapshot,
+        AttemptId(41),
+        &k1,
+        &k2,
+        prune_at,
+        retry_at,
+    )
+    .await
+}
+
+async fn check_defer_prune_take_and_guards<S: Store>(
+    store: &S,
+    snapshot: &StoreSnapshot,
+    k1: &mailtide::submission::SubmissionKey,
+    k2: &mailtide::submission::SubmissionKey,
+    prune_at: Timestamp,
+    retry_at: Timestamp,
+) -> Result<(), String> {
+    use mailtide::submission::{SubmissionState, SubmissionWrite, SubmissionWritten};
+    let (account, generation) = (&snapshot.account, snapshot.account_generation);
+    let a2 = AttemptId(41);
+    let _ = claim_send_submissions(store, snapshot, a2, prune_at).await?;
+    let taken2 = write_sub(
+        store,
+        account,
+        generation,
+        &SubmissionWrite::Take(a2),
+        prune_at,
+    )
+    .await?;
+    expect(
+        matches!(taken2, SubmissionWritten::Row(ref r) if &r.view.key == k2 && r.view.state == SubmissionState::Claimed),
+        &format!("Take must pick pending k2 after k1 was deferred: {taken2:?}"),
+    )?;
+    for (label, op, at) in [
+        (
+            "wrong AttemptId",
+            SubmissionWrite::DeferPrune(AttemptId(999), k1.clone(), retry_at),
+            retry_at,
+        ),
+        (
+            "non-terminal row",
+            SubmissionWrite::DeferPrune(a2, k2.clone(), retry_at),
+            prune_at,
+        ),
+        (
+            "due_at > now",
+            SubmissionWrite::DeferPrune(a2, k1.clone(), retry_at),
+            retry_at.minus(std::time::Duration::from_secs(1)),
+        ),
+    ] {
+        expect(
+            write_sub(store, account, generation, &op, at).await? == SubmissionWritten::Stale,
+            &format!("DeferPrune ({label}) must be Stale"),
+        )?;
+    }
+    Ok(())
+}
+
+async fn check_defer_prune_resume_and_clamp<S: Store>(
+    store: &S,
+    snapshot: &StoreSnapshot,
+    a2: AttemptId,
+    k1: &mailtide::submission::SubmissionKey,
+    k2: &mailtide::submission::SubmissionKey,
+    prune_at: Timestamp,
+    retry_at: Timestamp,
+) -> Result<(), String> {
+    use mailtide::submission::{Disposition, SubmissionWrite, SubmissionWritten};
+    let (account, generation) = (&snapshot.account, snapshot.account_generation);
+    write_sub(
+        store,
+        account,
+        generation,
+        &SubmissionWrite::Complete(
+            a2,
+            k2.clone(),
+            Disposition::Refused {
+                reason: "done".into(),
+                retry_at: None,
+            },
+        ),
+        prune_at,
+    )
+    .await?;
+    write_sub(
+        store,
+        account,
+        generation,
+        &SubmissionWrite::Release(a2),
+        prune_at,
+    )
+    .await?;
+
+    let a3 = AttemptId(42);
+    let _ = claim_send_submissions(store, snapshot, a3, retry_at).await?;
+    let taken3 = write_sub(
+        store,
+        account,
+        generation,
+        &SubmissionWrite::Take(a3),
+        retry_at,
+    )
+    .await?;
+    expect(
+        matches!(taken3, SubmissionWritten::Row(ref r) if &r.view.key == k1),
+        &format!("Take at retry_at must pick deferred k1: {taken3:?}"),
+    )?;
+
+    // retry_at < now clamps to now without moving due_at backwards.
+    let earlier = retry_at.minus(std::time::Duration::from_secs(60));
+    let clamped = write_sub(
+        store,
+        account,
+        generation,
+        &SubmissionWrite::DeferPrune(a3, k1.clone(), earlier),
+        retry_at,
+    )
+    .await?;
+    expect(
+        matches!(clamped, SubmissionWritten::Row(ref r) if r.due_at == Some(retry_at)),
+        &format!("DeferPrune with retry_at < now must clamp to now: {clamped:?}"),
+    )?;
+
+    // After Prune clears blob, DeferPrune returns Stale.
+    write_sub(
+        store,
+        account,
+        generation,
+        &SubmissionWrite::Prune(a3, k1.clone()),
+        retry_at,
+    )
+    .await?;
+    let after_prune = write_sub(
+        store,
+        account,
+        generation,
+        &SubmissionWrite::DeferPrune(
+            a3,
+            k1.clone(),
+            retry_at.plus(std::time::Duration::from_mins(1)),
+        ),
+        retry_at,
+    )
+    .await?;
+    expect(
+        after_prune == SubmissionWritten::Stale,
+        "DeferPrune after Prune (blob: None) must be Stale",
     )
 }
 

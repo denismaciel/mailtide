@@ -47,6 +47,23 @@ fn main() {
         totals.purge_release_failures += result.stats.purge_release_failures;
         totals.purge_partial_refusals += result.stats.purge_partial_refusals;
         totals.purge_late_confirmations += result.stats.purge_late_confirmations;
+        totals.raw_submissions_admitted += result.stats.raw_submissions_admitted;
+        totals.raw_sends += result.stats.raw_sends;
+        totals.raw_not_sent += result.stats.raw_not_sent;
+        totals.raw_lost_answers += result.stats.raw_lost_answers;
+        totals.raw_refusals += result.stats.raw_refusals;
+        totals.raw_token_conflicts += result.stats.raw_token_conflicts;
+        totals.raw_submissions_canceled += result.stats.raw_submissions_canceled;
+        totals.raw_pruned += result.stats.raw_pruned;
+        totals.raw_prune_deferrals += result.stats.raw_prune_deferrals;
+        totals.request_deferrals += result.stats.request_deferrals;
+        totals.project_rate_limits += result.stats.project_rate_limits;
+        totals.bandwidth_limits += result.stats.bandwidth_limits;
+        totals.empty_history_pages += result.stats.empty_history_pages;
+        totals.shared_history_id_records += result.stats.shared_history_id_records;
+        totals.audit_faults += result.stats.audit_faults;
+        totals.audit_malformed_pages += result.stats.audit_malformed_pages;
+        totals.audit_reconcile_races += result.stats.audit_reconcile_races;
         if !result.passed() {
             failed += 1;
             println!(

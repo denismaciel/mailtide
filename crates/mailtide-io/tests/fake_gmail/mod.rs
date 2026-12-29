@@ -67,6 +67,9 @@ pub enum Fault {
     /// Act and compute the answer, then hold it until the test releases
     /// it: the request reached Gmail, its answer is still on the way.
     Held(Hold),
+    /// Hold the request BEFORE Gmail acts on it: the request is in flight
+    /// on the wire, and only applies in Gmail once released.
+    HoldBeforeApply(Hold),
     /// No connection was made: the request never reached Gmail.
     NotSent,
     /// Act, then answer 200 with a body that does not decode.
@@ -496,13 +499,25 @@ fn written(mailbox: &Mailbox, draft: &str, ids_only: bool) -> HttpResponse {
     answer(200, &body)
 }
 
+enum HoldStage {
+    AfterApply(Result<HttpResponse, TransportError>, Hold),
+    BeforeApply {
+        hold: Hold,
+        method: Method,
+        path: String,
+        query: BTreeMap<String, String>,
+        body: Value,
+    },
+    Immediate(Result<HttpResponse, TransportError>),
+}
+
 impl GmailTransport for FakeGmail {
     async fn send(
         &self,
         request: HttpRequest,
         token: &AccessToken,
     ) -> Result<HttpResponse, TransportError> {
-        let (answer, held) = {
+        let stage = {
             let mut mailbox = if token.secret == OTHER_TOKEN {
                 self.lock_other()
             } else {
@@ -510,20 +525,43 @@ impl GmailTransport for FakeGmail {
             };
             Self::serve(&mut mailbox, &request)
         };
-        if let Some(hold) = held {
-            hold.reached.notify_one();
-            hold.release.notified().await;
+        match stage {
+            HoldStage::Immediate(answer) => answer,
+            HoldStage::AfterApply(answer, hold) => {
+                hold.reached.notify_one();
+                hold.release.notified().await;
+                answer
+            }
+            HoldStage::BeforeApply {
+                hold,
+                method,
+                path,
+                query,
+                body,
+            } => {
+                hold.reached.notify_one();
+                hold.release.notified().await;
+                let mut mailbox = if token.secret == OTHER_TOKEN {
+                    self.lock_other()
+                } else {
+                    self.lock()
+                };
+                Ok(Self::respond(
+                    &mut mailbox,
+                    method,
+                    &path,
+                    &query,
+                    &body,
+                    None,
+                ))
+            }
         }
-        answer
     }
 }
 
 impl FakeGmail {
-    /// Answer one request, and say whether the answer is held.
-    fn serve(
-        mailbox: &mut Mailbox,
-        request: &HttpRequest,
-    ) -> (Result<HttpResponse, TransportError>, Option<Hold>) {
+    /// Answer one request, and say whether it is held before or after Gmail applies it.
+    fn serve(mailbox: &mut Mailbox, request: &HttpRequest) -> HoldStage {
         let query: BTreeMap<String, String> = request.query.iter().cloned().collect();
         let path = request
             .path
@@ -548,38 +586,28 @@ impl FakeGmail {
                 if applied {
                     let _ = Self::respond(mailbox, request.method, &path, &query, &body, None);
                 }
-                (
-                    Err(TransportError::OutcomeUnknown("timed out".into())),
-                    None,
-                )
+                HoldStage::Immediate(Err(TransportError::OutcomeUnknown("timed out".into())))
             }
-            Some(Fault::Status(status)) => (
-                Ok(answer(
-                    status,
-                    &json!({"error": {"code": status, "message": "refused", "errors": [{"reason": if status == 403 { "insufficientPermissions" } else { "badRequest" }}]}}),
-                )),
-                None,
-            ),
+            Some(Fault::Status(status)) => HoldStage::Immediate(Ok(answer(
+                status,
+                &json!({"error": {"code": status, "message": "refused", "errors": [{"reason": if status == 403 { "insufficientPermissions" } else { "badRequest" }}]}}),
+            ))),
             Some(Fault::JsonError {
                 status,
                 reason,
                 message,
-            }) => (
-                Ok(answer(
-                    status,
-                    &json!({"error": {"code": status, "message": message, "errors": [{"reason": reason}]}}),
-                )),
-                None,
-            ),
-            Some(Fault::NotSent) => (
-                Err(TransportError::NotSent("connection refused".into())),
-                None,
-            ),
+            }) => HoldStage::Immediate(Ok(answer(
+                status,
+                &json!({"error": {"code": status, "message": message, "errors": [{"reason": reason}]}}),
+            ))),
+            Some(Fault::NotSent) => {
+                HoldStage::Immediate(Err(TransportError::NotSent("connection refused".into())))
+            }
             Some(Fault::Undecodable) => {
                 let _ = Self::respond(mailbox, request.method, &path, &query, &body, None);
-                (Ok(answer(200, &json!({"unexpected": true}))), None)
+                HoldStage::Immediate(Ok(answer(200, &json!({"unexpected": true}))))
             }
-            Some(Fault::Held(hold)) => (
+            Some(Fault::Held(hold)) => HoldStage::AfterApply(
                 Ok(Self::respond(
                     mailbox,
                     request.method,
@@ -588,19 +616,23 @@ impl FakeGmail {
                     &body,
                     None,
                 )),
-                Some(hold),
+                hold,
             ),
-            fault => (
-                Ok(Self::respond(
-                    mailbox,
-                    request.method,
-                    &path,
-                    &query,
-                    &body,
-                    fault.as_ref(),
-                )),
-                None,
-            ),
+            Some(Fault::HoldBeforeApply(hold)) => HoldStage::BeforeApply {
+                hold,
+                method: request.method,
+                path,
+                query,
+                body,
+            },
+            fault => HoldStage::Immediate(Ok(Self::respond(
+                mailbox,
+                request.method,
+                &path,
+                &query,
+                &body,
+                fault.as_ref(),
+            ))),
         }
     }
 }

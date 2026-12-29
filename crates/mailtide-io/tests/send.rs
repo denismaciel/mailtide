@@ -1168,3 +1168,354 @@ fn original_content_propagates_blob_unavailable_and_maps_not_found() {
         );
     });
 }
+
+#[derive(Clone)]
+struct ToggleDeleteBlobs {
+    inner: mailtide_io::blobs::ObjectBlobs,
+    fail_delete: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    delete_attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ToggleDeleteBlobs {
+    fn new() -> Self {
+        Self {
+            inner: mailtide_io::blobs::ObjectBlobs::memory(),
+            fail_delete: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            delete_attempts: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl mailtide_io::blobs::BlobStore for ToggleDeleteBlobs {
+    async fn put(
+        &self,
+        key: &mailtide::ids::BlobRef,
+        bytes: Vec<u8>,
+    ) -> Result<(), mailtide_io::blobs::BlobError> {
+        self.inner.put(key, bytes).await
+    }
+
+    async fn get(
+        &self,
+        key: &mailtide::ids::BlobRef,
+    ) -> Result<Vec<u8>, mailtide_io::blobs::BlobError> {
+        self.inner.get(key).await
+    }
+
+    async fn delete(
+        &self,
+        key: &mailtide::ids::BlobRef,
+    ) -> Result<(), mailtide_io::blobs::BlobError> {
+        use std::sync::atomic::Ordering;
+        self.delete_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.fail_delete.load(Ordering::SeqCst) {
+            return Err(mailtide_io::blobs::BlobError::Unavailable(
+                "transient blob outage".into(),
+            ));
+        }
+        self.inner.delete(key).await
+    }
+
+    async fn delete_account(
+        &self,
+        account: &mailtide::ids::AccountId,
+    ) -> Result<u64, mailtide_io::blobs::BlobError> {
+        self.inner.delete_account(account).await
+    }
+}
+
+fn runner_with_toggle_blobs() -> (
+    mailtide_io::runner::Runner<
+        mailtide_store::memory::MemoryStore,
+        ToggleDeleteBlobs,
+        fake_gmail::FakeGmail,
+        mailtide_io::quota_gate::LocalGate,
+        mailtide_io::auth::StaticTokens,
+    >,
+    fake_gmail::FakeGmail,
+    fake_gmail::TestClock,
+    ToggleDeleteBlobs,
+) {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use fake_gmail::{FakeGmail, TestClock};
+    use mailtide::ids::Timestamp;
+    use mailtide_io::auth::{AccessToken, StaticTokens};
+    use mailtide_io::quota_gate::LocalGate;
+    use mailtide_io::runner::{LogAccounts, Runner, RunnerConfig, WatchMode};
+    use mailtide_store::memory::MemoryStore;
+
+    let gmail = FakeGmail::default();
+    let clock = TestClock(Arc::new(AtomicI64::new(1_700_000_000_000)));
+    let blobs = ToggleDeleteBlobs::new();
+    let tokens = StaticTokens(BTreeMap::from([(
+        account(),
+        AccessToken {
+            secret: "test-token".into(),
+            expires_at: Timestamp(i64::MAX),
+        },
+    )]));
+    let shared = clock.clone();
+    let r = Runner::new(
+        MemoryStore::new(),
+        blobs.clone(),
+        gmail.clone(),
+        LocalGate::new(Budget::GMAIL_DEFAULT),
+        tokens,
+        RunnerConfig {
+            access: Access::ReadWrite,
+            engine: mailtide::EngineConfig::default(),
+            watch: WatchMode::Disabled,
+            log_accounts: LogAccounts::Hashed,
+            writes: WriteSettings::default(),
+        },
+    )
+    .with_clock(mailtide_io::Clock::from_fn(move || shared.now()));
+    (r, gmail, clock, blobs)
+}
+
+#[test]
+fn failing_blob_delete_on_expired_prune_does_not_head_of_line_block_pending_sends() {
+    use std::sync::atomic::Ordering;
+
+    block_on(async {
+        let (r, gmail, clock, blobs) = runner_with_toggle_blobs();
+        r.track(&account()).await.unwrap();
+        r.run(&account(), BUDGET).await.unwrap();
+
+        // Submission A sends and confirms; its staged blob becomes due for prune in 168h.
+        let sub_a = r
+            .submit(
+                &account(),
+                Some(SubmissionKey("sub-a".into())),
+                bytes(1),
+                SendOptions::default(),
+            )
+            .await
+            .unwrap();
+        r.run(&account(), BUDGET).await.unwrap();
+        assert_eq!(
+            r.submission(&account(), &sub_a.key)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            SubmissionState::Sent
+        );
+
+        // Advance past retention so A has the smallest due_at, then break blob deletes.
+        clock.advance(Duration::from_hours(168));
+        let now_after_expiry = clock.now();
+        blobs.fail_delete.store(true, Ordering::SeqCst);
+
+        // Queue newer pending submission B (due_at == now >= A.due_at).
+        let sub_b = r
+            .submit(
+                &account(),
+                Some(SubmissionKey("sub-b".into())),
+                bytes(2),
+                SendOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        // A single run must defer A's cleanup and immediately deliver & confirm B.
+        let outcome = r.run(&account(), BUDGET).await.unwrap();
+        assert!(
+            !matches!(outcome.stop, StopReason::Blocked(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            r.submission(&account(), &sub_b.key)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            SubmissionState::Sent,
+            "pending submission B must not be head-of-line blocked by A's failed prune"
+        );
+        assert_eq!(gmail.sent("POST messages/send").len(), 2);
+
+        // A's staged blob must still be retained with due_at pushed into the future.
+        let row_a = r
+            .store()
+            .submission(&account(), &sub_a.key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row_a.view.state, SubmissionState::Sent);
+        assert!(row_a.blob.is_some(), "staged blob must not be leaked");
+        let deferred_due = row_a.due_at.expect("deferred cleanup due_at");
+        assert!(deferred_due > now_after_expiry);
+
+        // Persistent outage must not tight-loop on an immediate follow-up run.
+        let attempts_before = blobs.delete_attempts.load(Ordering::SeqCst);
+        let idle = r.run(&account(), BUDGET).await.unwrap();
+        assert!(
+            matches!(idle.stop, StopReason::Idle { next: Some(next) } if next > now_after_expiry),
+            "{idle:?}"
+        );
+        assert_eq!(
+            blobs.delete_attempts.load(Ordering::SeqCst),
+            attempts_before
+        );
+
+        // Once the blob store recovers and the backoff elapses, A prunes cleanly.
+        blobs.fail_delete.store(false, Ordering::SeqCst);
+        clock.advance(deferred_due.since(clock.now()));
+        r.run(&account(), BUDGET).await.unwrap();
+        let pruned_a = r
+            .store()
+            .submission(&account(), &sub_a.key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pruned_a.blob.is_none());
+        assert!(pruned_a.due_at.is_none());
+        assert_eq!(
+            r.submission_content(&account(), &sub_a.key).await.unwrap(),
+            None
+        );
+    });
+}
+
+#[test]
+fn multiple_submissions_deliver_in_due_at_then_key_order() {
+    block_on(async {
+        let (r, setup) = runner();
+        synced(&r).await;
+        let base = setup.clock.now();
+        let late = r
+            .submit(
+                &account(),
+                Some(SubmissionKey("k-late".into())),
+                bytes(1),
+                SendOptions {
+                    send_at: Some(base.plus(Duration::from_secs(20))),
+                    ..SendOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        let second = r
+            .submit(
+                &account(),
+                Some(SubmissionKey("k-b".into())),
+                bytes(2),
+                SendOptions {
+                    send_at: Some(base.plus(Duration::from_secs(10))),
+                    ..SendOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        let first = r
+            .submit(
+                &account(),
+                Some(SubmissionKey("k-a".into())),
+                bytes(3),
+                SendOptions {
+                    send_at: Some(base.plus(Duration::from_secs(10))),
+                    ..SendOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        sync(&r).await;
+        assert_eq!(sends(&setup), 0);
+
+        setup.clock.advance(Duration::from_secs(10));
+        sync(&r).await;
+        let first_done = state(&r, &first).await;
+        let second_done = state(&r, &second).await;
+        assert_eq!(first_done.state, SubmissionState::Sent);
+        assert_eq!(second_done.state, SubmissionState::Sent);
+        assert_eq!(state(&r, &late).await.state, SubmissionState::Pending);
+        // k-a had the smaller key on the tied send_at, so it was sent before k-b.
+        assert!(first_done.message_id.unwrap().0 < second_done.message_id.unwrap().0);
+        assert_eq!(sends(&setup), 2);
+
+        setup.clock.advance(Duration::from_secs(10));
+        sync(&r).await;
+        assert_eq!(state(&r, &late).await.state, SubmissionState::Sent);
+        assert_eq!(sends(&setup), 3);
+    });
+}
+
+#[test]
+fn pre_apply_hold_supersession_recovers_without_redispatch_and_confirms() {
+    block_on(async {
+        let (r, setup) = runner();
+        synced(&r).await;
+        let sub = queue(&r, 1, SendOptions::default()).await;
+        let hold = Hold::default();
+        setup
+            .gmail
+            .fail_next("POST messages/send", Fault::HoldBeforeApply(hold.clone()));
+        let acc = account();
+        let mut first = std::pin::pin!(r.run(&acc, BUDGET));
+        tokio::select! {
+            () = hold.reached() => (),
+            other = &mut first => panic!("expected pre-apply hold: {other:?}"),
+        }
+        // Marker is durable (Sending), request is on the wire, Gmail has not applied yet.
+        assert_eq!(state(&r, &sub).await.state, SubmissionState::Sending);
+        assert!(setup.gmail.lock().labelled("SENT").is_empty());
+
+        // A successor supersedes the first runner: recovers Sending -> Confirming
+        // without issuing a second send.
+        sync(&r).await;
+        assert_eq!(state(&r, &sub).await.state, SubmissionState::Confirming);
+        assert_eq!(sends(&setup), 1);
+
+        // Now the original wire request applies in Gmail; the superseded runner's
+        // Complete is Stale, and the next sync confirms by imported tracking token.
+        hold.release();
+        let _ = first.await;
+        sync(&r).await;
+        assert_eq!(state(&r, &sub).await.state, SubmissionState::Sent);
+        assert_eq!(sends(&setup), 1);
+    });
+}
+
+#[test]
+fn confirmation_deadline_settles_to_unknown_and_late_import_settles_to_sent() {
+    block_on(async {
+        let (r, setup) = runner();
+        synced(&r).await;
+        let sub = queue(&r, 1, SendOptions::default()).await;
+        let hold = Hold::default();
+        setup
+            .gmail
+            .fail_next("POST messages/send", Fault::HoldBeforeApply(hold.clone()));
+        let acc = account();
+        let mut first = std::pin::pin!(r.run(&acc, BUDGET));
+        tokio::select! {
+            () = hold.reached() => (),
+            other = &mut first => panic!("expected pre-apply hold: {other:?}"),
+        }
+
+        // Supersede before Gmail applies: moves to Confirming with a 10m deadline.
+        sync(&r).await;
+        let confirming = state(&r, &sub).await;
+        assert_eq!(confirming.state, SubmissionState::Confirming);
+        let deadline = confirming.confirmation_deadline.expect("deadline");
+
+        // Advance past confirmation_deadline while Gmail still hasn't applied.
+        setup.clock.advance(deadline.since(setup.clock.now()));
+        sync(&r).await;
+        assert_eq!(state(&r, &sub).await.state, SubmissionState::Unknown);
+        assert_eq!(sends(&setup), 1);
+
+        // Late wire delivery arrives after deadline; next sync imports the SENT
+        // message and settles Unknown -> Sent without ever redispatching.
+        hold.release();
+        let _ = first.await;
+        sync(&r).await;
+        assert_eq!(state(&r, &sub).await.state, SubmissionState::Sent);
+        assert_eq!(sends(&setup), 1);
+    });
+}

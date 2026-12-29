@@ -25,6 +25,12 @@ use crate::transport::GmailTransport;
 const LOCAL_RETRY: Duration = Duration::from_secs(5);
 /// How long a send waits for Gmail's cooldown before it is refused instead.
 const RATE_LIMIT_PATIENCE: Duration = Duration::from_mins(10);
+/// Minimum delay before retrying a failed outbox blob cleanup.
+const PRUNE_RETRY_BASE: Duration = Duration::from_mins(1);
+/// Maximum delay between retries of a failed outbox blob cleanup.
+const PRUNE_RETRY_MAX: Duration = Duration::from_hours(1);
+/// Staged outbox blob retention duration after a submission becomes terminal.
+const PRUNE_RETENTION: Duration = Duration::from_hours(168);
 
 /// Settings for a raw submission.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -546,25 +552,8 @@ where
                 | SubmissionState::Canceled
                     if row.due_at.is_some_and(|at| at <= now) =>
                 {
-                    if let Some(blob) = &row.blob {
-                        // A cleanup failure ends this run. The next claim
-                        // retries the idempotent delete, without a busy loop.
-                        tokio::time::timeout_at(deadline.into(), self.blobs().delete(blob))
-                            .await
-                            .map_err(|_| {
-                                RunError::Blobs("outbox cleanup exceeded the budget".into())
-                            })?
-                            .map_err(|e| RunError::Blobs(format!("{e:?}")))?;
-                        self.store()
-                            .write_submission(
-                                account,
-                                generation,
-                                &SubmissionWrite::Prune(attempt, row.view.key),
-                                now,
-                            )
-                            .await
-                            .map_err(RunError::Store)?;
-                    }
+                    self.prune_submission(account, generation, attempt, &row, now, deadline)
+                        .await?;
                 }
                 _ => {}
             }
@@ -582,6 +571,58 @@ where
             return Err(error);
         }
         Ok(refresh)
+    }
+
+    async fn prune_submission(
+        &self,
+        account: &AccountId,
+        generation: u64,
+        attempt: AttemptId,
+        row: &SubmissionRow,
+        now: Timestamp,
+        deadline: Instant,
+    ) -> Result<(), RunError> {
+        let deleted = match &row.blob {
+            Some(blob) => {
+                match tokio::time::timeout_at(deadline.into(), self.blobs().delete(blob)).await {
+                    Ok(Ok(()) | Err(BlobError::NotFound)) => Ok(()),
+                    Ok(Err(error)) => Err(format!("{error:?}")),
+                    Err(_) => Err("outbox cleanup exceeded the budget".into()),
+                }
+            }
+            None => Ok(()),
+        };
+        match deleted {
+            Ok(()) => {
+                self.store()
+                    .write_submission(
+                        account,
+                        generation,
+                        &SubmissionWrite::Prune(attempt, row.view.key.clone()),
+                        now,
+                    )
+                    .await
+                    .map_err(RunError::Store)?;
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    error = %reason,
+                    "outbox cleanup failed; deferring prune"
+                );
+                let retry_now = self.clock.now().max(now);
+                let retry_at = prune_retry_at(row, retry_now);
+                self.store()
+                    .write_submission(
+                        account,
+                        generation,
+                        &SubmissionWrite::DeferPrune(attempt, row.view.key.clone(), retry_at),
+                        retry_now,
+                    )
+                    .await
+                    .map_err(RunError::Store)?;
+            }
+        }
+        Ok(())
     }
 
     async fn deliver_submission(
@@ -758,9 +799,59 @@ fn local_refusal(reason: &str) -> Disposition {
     }
 }
 
+/// Bounded backoff for retrying a failed staged-blob deletion on an expired
+/// terminal submission, so persistent blob outages neither tight-loop nor
+/// permanently leak staged blobs.
+fn prune_retry_at(row: &SubmissionRow, now: Timestamp) -> Timestamp {
+    let retention_end = row.terminal_at.map_or(now, |at| at.plus(PRUNE_RETENTION));
+    let overdue = now.since(retention_end);
+    let delay = overdue.clamp(PRUNE_RETRY_BASE, PRUNE_RETRY_MAX);
+    now.plus(delay)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_retry_backoff_is_bounded_and_never_tight_loops() {
+        let terminal = Timestamp(1_000_000);
+        let first_due = terminal.plus(PRUNE_RETENTION);
+        let row = SubmissionRow {
+            view: Submission {
+                key: SubmissionKey("k".into()),
+                tracking_id: "tok".into(),
+                state: SubmissionState::Sent,
+                send_at: terminal,
+                confirmation_deadline: None,
+                message_id: None,
+                thread_id: None,
+                refusal: None,
+                retry_at: None,
+            },
+            fingerprint: String::new(),
+            content_digest: String::new(),
+            target_thread: None,
+            blob: Some(mailtide::ids::BlobRef("b".into())),
+            due_at: Some(first_due),
+            dispatch: None,
+            terminal_at: Some(terminal),
+        };
+        assert_eq!(
+            prune_retry_at(&row, first_due),
+            first_due.plus(PRUNE_RETRY_BASE)
+        );
+        assert_eq!(
+            prune_retry_at(&row, first_due.plus(Duration::from_mins(10))),
+            first_due.plus(Duration::from_mins(20))
+        );
+        assert_eq!(
+            prune_retry_at(&row, first_due.plus(Duration::from_hours(5))),
+            first_due
+                .plus(Duration::from_hours(5))
+                .plus(PRUNE_RETRY_MAX)
+        );
+    }
 
     #[test]
     fn a_short_cooldown_is_waited_out_and_a_long_one_is_refused() {

@@ -137,6 +137,9 @@ pub enum SubmissionWrite {
     Complete(AttemptId, SubmissionKey, Disposition),
     /// Drop a staged blob reference after idempotent cleanup.
     Prune(AttemptId, SubmissionKey),
+    /// Defer staged-blob cleanup on an expired terminal row after a transient
+    /// delete failure so newer pending submissions are not head-of-line blocked.
+    DeferPrune(AttemptId, SubmissionKey, Timestamp),
     /// Release the account job and schedule the next due row.
     Release(AttemptId),
     /// Apply elapsed confirmation deadlines even when sync is blocked.
@@ -152,6 +155,7 @@ impl SubmissionWrite {
             | Self::Begin(attempt, _)
             | Self::Complete(attempt, _, _)
             | Self::Prune(attempt, _)
+            | Self::DeferPrune(attempt, _, _)
             | Self::Release(attempt) => Some(*attempt),
             Self::Admit(_) | Self::Cancel(_) | Self::Expire => None,
         }
@@ -348,6 +352,16 @@ impl AccountMirror {
                 }
                 row.blob = None;
                 row.due_at = None;
+                true
+            }),
+            SubmissionWrite::DeferPrune(_, key, retry_at) => self.change_submission(key, |row| {
+                if row.terminal_at.is_none()
+                    || row.blob.is_none()
+                    || row.due_at.is_none_or(|at| at > now)
+                {
+                    return false;
+                }
+                row.due_at = Some((*retry_at).max(now));
                 true
             }),
             SubmissionWrite::Release(_) => {
@@ -722,6 +736,25 @@ mod tests {
         assert_eq!(view.state, SubmissionState::Refused);
         assert_eq!(view.refusal.as_deref(), Some("429 rate limited"));
         assert_eq!(view.retry_at, Some(Timestamp(900)));
+    }
+
+    #[test]
+    fn defer_prune_pushes_due_at_without_leaking_blob_or_emitting_feed_entry() {
+        let (mut mirror, key) = admitted();
+        write(&mut mirror, &SubmissionWrite::Cancel(key.clone()));
+        claim(&mut mirror, ATTEMPT);
+        let at = mirror.submissions[&key].due_at.unwrap();
+        let log_before = mirror.log.len();
+        let retry_at = at.plus(Duration::from_mins(5));
+        let deferred = mirror.write_submission(
+            GENERATION,
+            &SubmissionWrite::DeferPrune(ATTEMPT, key.clone(), retry_at),
+            at,
+        );
+        assert!(matches!(deferred, SubmissionWritten::Row(_)));
+        assert_eq!(mirror.submissions[&key].due_at, Some(retry_at));
+        assert!(mirror.submissions[&key].blob.is_some());
+        assert_eq!(mirror.log.len(), log_before);
     }
 
     #[test]

@@ -143,7 +143,8 @@ impl SqlStore {
             SubmissionWrite::Cancel(key)
             | SubmissionWrite::Begin(_, key)
             | SubmissionWrite::Complete(_, key, _)
-            | SubmissionWrite::Prune(_, key) => Some(key),
+            | SubmissionWrite::Prune(_, key)
+            | SubmissionWrite::DeferPrune(_, key, _) => Some(key),
             SubmissionWrite::Take(_) | SubmissionWrite::Release(_) | SubmissionWrite::Expire => {
                 None
             }

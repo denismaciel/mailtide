@@ -48,7 +48,7 @@ use mailtide::ids::{
     PageToken, ThreadId, Timestamp, splitmix64, stable_hash,
 };
 use mailtide::invariants::{self, Violation};
-use mailtide::jobs::{JobKind, JobState};
+use mailtide::jobs::{AttemptId, JobKind, JobState};
 use mailtide::labels::{self, LabelSet};
 use mailtide::mirror::{AccountMirror, Content, FactsUpdate};
 use mailtide::outbox::{
@@ -62,6 +62,11 @@ use mailtide::revision::{
     AckOutcome, Change, ChangeFeed, ConsumerName, FeedCursor, FeedPosition, Retention, StateSeq,
 };
 use mailtide::schedule::TimerKind;
+use mailtide::state::SyncState;
+use mailtide::submission::{
+    Disposition, Submission, SubmissionKey, SubmissionRow, SubmissionState, SubmissionWrite,
+    SubmissionWritten,
+};
 
 // ------------------------------------------------------------ randomness
 
@@ -143,8 +148,15 @@ pub struct Faults {
     pub push_duplicated: Probability,
     /// A Gmail request fails transiently.
     pub transient: Probability,
-    /// A Gmail request is rate limited.
+    /// A Gmail request is rate limited (account, project, concurrency, or bandwidth).
     pub rate_limited: Probability,
+    /// The quota gate defers a Gmail request (`RequestDeferred`).
+    pub deferred: Probability,
+    /// Gmail answers `history.list` with an empty page carrying a `nextPageToken`.
+    pub empty_history_page: Probability,
+    /// Gmail answers `AuditMessages` with a malformed/stalled/repeated-token page
+    /// or races an active audit with history expiry.
+    pub audit_fault: Probability,
     /// A commit applies but its acknowledgement is lost (the host rebuilds).
     pub lost_commit_ack: Probability,
     /// The host crashes and rebuilds the engine from the store.
@@ -176,6 +188,9 @@ impl Faults {
             push_duplicated: Probability::NEVER,
             transient: Probability::NEVER,
             rate_limited: Probability::NEVER,
+            deferred: Probability::NEVER,
+            empty_history_page: Probability::NEVER,
+            audit_fault: Probability::NEVER,
             lost_commit_ack: Probability::NEVER,
             crash: Probability::NEVER,
             facts_refresh: Probability::NEVER,
@@ -197,6 +212,9 @@ impl Faults {
             push_duplicated: rng.probability(0.3),
             transient: rng.probability(0.1),
             rate_limited: rng.probability(0.03),
+            deferred: rng.probability(0.08),
+            empty_history_page: rng.probability(0.15),
+            audit_fault: rng.probability(0.25),
             lost_commit_ack: rng.probability(0.02),
             crash: rng.probability(0.01),
             facts_refresh: rng.probability(0.05),
@@ -335,6 +353,20 @@ pub enum UserOp {
         /// Spam rather than trash.
         spam: bool,
     },
+    /// The host admits a raw submission through `write_submission(Admit)`.
+    HostSubmitRaw {
+        /// Thread / replay selector.
+        pick: usize,
+        /// Schedule slightly in the future instead of immediately.
+        delayed: bool,
+        /// Attempt a key replay/conflict or duplicate tracking token.
+        conflict: bool,
+    },
+    /// The host attempts to cancel an existing raw submission.
+    HostCancelSubmission {
+        /// Which submission in the mirror.
+        pick: usize,
+    },
 }
 
 /// Whether the mirror converged once faults healed.
@@ -443,6 +475,40 @@ pub struct Stats {
     pub purge_partial_refusals: u64,
     /// Purge confirmations with withheld deletion records.
     pub purge_late_confirmations: u64,
+    /// Raw submissions admitted.
+    pub raw_submissions_admitted: u64,
+    /// Raw submissions applied by fake Gmail (`messages.send`).
+    pub raw_sends: u64,
+    /// Raw submission pre-wire deferrals / `NotSent` outcomes.
+    pub raw_not_sent: u64,
+    /// Raw submission lost-answer outcomes (`applied: true/false`).
+    pub raw_lost_answers: u64,
+    /// Raw submission permanent refusals.
+    pub raw_refusals: u64,
+    /// Raw submission key or tracking-token conflicts caught at admission.
+    pub raw_token_conflicts: u64,
+    /// Raw submissions canceled while still pending.
+    pub raw_submissions_canceled: u64,
+    /// Expired terminal raw submissions whose staged blob was pruned.
+    pub raw_pruned: u64,
+    /// Expired terminal raw submissions whose prune was deferred on blob error.
+    pub raw_prune_deferrals: u64,
+    /// Requests deferred by the quota gate (`RequestDeferred`).
+    pub request_deferrals: u64,
+    /// `ProjectRateLimited` responses injected.
+    pub project_rate_limits: u64,
+    /// `AccountBandwidth` responses injected.
+    pub bandwidth_limits: u64,
+    /// Empty `history.list` pages carrying a `nextPageToken`.
+    pub empty_history_pages: u64,
+    /// History pages delivered containing multiple records with a shared `HistoryId`.
+    pub shared_history_id_records: u64,
+    /// Audit faults injected (malformed, repeated token, stalled, or reconcile race).
+    pub audit_faults: u64,
+    /// Malformed audit pages injected (`AuditAbandonment::MalformedPage`).
+    pub audit_malformed_pages: u64,
+    /// Active audits raced against history expiry / reconciliation.
+    pub audit_reconcile_races: u64,
 }
 
 /// The outcome of one run.
@@ -541,9 +607,15 @@ struct Gmail {
     tracking: BTreeMap<MessageId, String>,
     /// The draft each sent message was sent from (by any client).
     sent_from: BTreeMap<MessageId, DraftId>,
+    /// Raw submissions Gmail accepted: tracking token to sent message id.
+    raw_sent: BTreeMap<String, MessageId>,
     /// User label definitions: id to name.
     user_labels: BTreeMap<LabelId, String>,
     next_label: u64,
+    /// Label snapshots recorded at every `(MessageId, HistoryId)` for I3 checks.
+    label_snapshots: BTreeMap<(MessageId, HistoryId), Vec<LabelSet>>,
+    /// Labels deleted without history records (`DeleteLabelQuietly`).
+    quietly_deleted: BTreeSet<LabelId>,
 }
 
 impl Default for Gmail {
@@ -559,8 +631,11 @@ impl Default for Gmail {
             next_draft: 0,
             tracking: BTreeMap::new(),
             sent_from: BTreeMap::new(),
+            raw_sent: BTreeMap::new(),
             user_labels: BTreeMap::from([(LabelId("Label_1".into()), "Label_1".into())]),
             next_label: 1,
+            label_snapshots: BTreeMap::new(),
+            quietly_deleted: BTreeSet::new(),
         }
     }
 }
@@ -575,6 +650,13 @@ impl Gmail {
         HistoryId(self.last_history)
     }
 
+    fn record_snapshot(&mut self, id: &MessageId, at: HistoryId, labels: &LabelSet) {
+        self.label_snapshots
+            .entry((id.clone(), at))
+            .or_default()
+            .push(labels.clone());
+    }
+
     fn add(&mut self, thread: ThreadId, labels: LabelSet) -> MessageId {
         self.next_message += 1;
         let id = MessageId(format!("m{:06}", self.next_message));
@@ -587,6 +669,7 @@ impl Gmail {
                 labels: labels.clone(),
             },
         });
+        self.record_snapshot(&id, at, &labels);
         self.messages.insert(
             id.clone(),
             GmailMessage {
@@ -602,6 +685,8 @@ impl Gmail {
     /// `messages.modify`. Gmail refuses the whole request when an add names
     /// a label it does not have (400 `labelId not found`); removing one is
     /// accepted and changes nothing (`label-edit-modify-deleted-label`).
+    /// All records produced by one modify call share a single `HistoryId`, as
+    /// in Gmail's `history.list`.
     fn modify(&mut self, group: &ModifyGroup) -> Modified {
         if group
             .messages
@@ -613,6 +698,7 @@ impl Gmail {
         if group.add.iter().any(|label| !self.defines(label)) {
             return Modified::UnknownLabel;
         }
+        let mut shared_at: Option<HistoryId> = None;
         for id in &group.messages {
             let current = self.messages[id].labels.clone();
             let added: LabelSet = group
@@ -627,8 +713,11 @@ impl Gmail {
                 .filter(|l| current.contains(*l))
                 .cloned()
                 .collect();
+            if added.is_empty() && removed.is_empty() {
+                continue;
+            }
+            let at = *shared_at.get_or_insert_with(|| self.next_id());
             if !added.is_empty() {
-                let at = self.next_id();
                 self.history.push(HistoryRecord::LabelsAdded {
                     id: at,
                     message_id: id.clone(),
@@ -636,20 +725,44 @@ impl Gmail {
                 });
             }
             if !removed.is_empty() {
-                let at = self.next_id();
                 self.history.push(HistoryRecord::LabelsRemoved {
                     id: at,
                     message_id: id.clone(),
                     labels: removed.clone(),
                 });
             }
-            if let Some(message) = self.messages.get_mut(id) {
+            let next_labels = if let Some(message) = self.messages.get_mut(id) {
                 message.labels.extend(added);
                 message.labels.retain(|l| !removed.contains(l));
-                message.modified = HistoryId(self.last_history);
+                message.modified = at;
+                Some(message.labels.clone())
+            } else {
+                None
+            };
+            if let Some(labels) = next_labels {
+                self.record_snapshot(id, at, &labels);
             }
         }
         Modified::Done
+    }
+
+    /// `messages.send` for a raw submission. Returns `None` if `thread` names
+    /// a thread absent from the mailbox (404 `notFound`).
+    fn send_raw(
+        &mut self,
+        thread: Option<ThreadId>,
+        tracking: String,
+    ) -> Option<(MessageId, ThreadId)> {
+        if let Some(ref target) = thread
+            && !self.messages.values().any(|m| &m.thread == target)
+        {
+            return None;
+        }
+        let thread = thread.unwrap_or_else(|| self.new_thread());
+        let id = self.add(thread.clone(), labels::set(["SENT"]));
+        self.tracking.insert(id.clone(), tracking.clone());
+        self.raw_sent.insert(tracking, id.clone());
+        Some((id, thread))
     }
 
     /// Whether the mailbox has the label `id`.
@@ -782,11 +895,13 @@ impl Gmail {
                 }
             }
             UserOp::Relabel { pick, label } => self.relabel(*pick, label),
-            // Goes through the engine or the host's draft calls.
+            // Goes through the engine or the host's draft/submission calls.
             UserOp::HostAction { .. }
             | UserOp::HostOpen { .. }
             | UserOp::HostPurge { .. }
             | UserOp::HostEmpty { .. }
+            | UserOp::HostSubmitRaw { .. }
+            | UserOp::HostCancelSubmission { .. }
             | UserOp::MonthPasses
             | UserOp::MonthPassesKeepHistory
             | UserOp::HostSaveDraft { .. }
@@ -859,6 +974,7 @@ impl Gmail {
     fn delete_label(&mut self, label: &LabelId, recorded: bool) {
         self.user_labels.remove(label);
         if !recorded {
+            self.quietly_deleted.insert(label.clone());
             for message in self.messages.values_mut() {
                 message.labels.remove(label);
             }
@@ -870,11 +986,20 @@ impl Gmail {
             .filter(|(_, m)| m.labels.contains(label))
             .map(|(id, _)| id.clone())
             .collect();
+        if carrying.is_empty() {
+            return;
+        }
+        let at = self.next_id();
         for id in carrying {
-            let at = self.next_id();
-            if let Some(message) = self.messages.get_mut(&id) {
+            let next_labels = if let Some(message) = self.messages.get_mut(&id) {
                 message.labels.remove(label);
                 message.modified = at;
+                Some(message.labels.clone())
+            } else {
+                None
+            };
+            if let Some(labels) = next_labels {
+                self.record_snapshot(&id, at, &labels);
             }
             self.history.push(HistoryRecord::LabelsRemoved {
                 id: at,
@@ -911,26 +1036,30 @@ impl Gmail {
             return;
         }
         let at = self.next_id();
-        let Some(message) = self.messages.get_mut(&id) else {
-            return;
+        let next_labels = {
+            let Some(message) = self.messages.get_mut(&id) else {
+                return;
+            };
+            let change = LabelSet::from([label.clone()]);
+            if message.labels.contains(label) {
+                message.labels.remove(label);
+                self.history.push(HistoryRecord::LabelsRemoved {
+                    id: at,
+                    message_id: id.clone(),
+                    labels: change,
+                });
+            } else {
+                message.labels.insert(label.clone());
+                self.history.push(HistoryRecord::LabelsAdded {
+                    id: at,
+                    message_id: id.clone(),
+                    labels: change,
+                });
+            }
+            message.modified = at;
+            message.labels.clone()
         };
-        let change = LabelSet::from([label.clone()]);
-        if message.labels.contains(label) {
-            message.labels.remove(label);
-            self.history.push(HistoryRecord::LabelsRemoved {
-                id: at,
-                message_id: id,
-                labels: change,
-            });
-        } else {
-            message.labels.insert(label.clone());
-            self.history.push(HistoryRecord::LabelsAdded {
-                id: at,
-                message_id: id,
-                labels: change,
-            });
-        }
-        message.modified = at;
+        self.record_snapshot(&id, at, &next_labels);
     }
 
     fn history_page(&self, start: HistoryId, token: Option<&PageToken>) -> Option<HistoryPage> {
@@ -942,18 +1071,34 @@ impl Gmail {
             .iter()
             .filter(|record| mailtide::history::record_id(record) > start)
             .collect();
-        let offset = token.and_then(|t| t.0.parse::<usize>().ok()).unwrap_or(0);
+        let offset = token
+            .and_then(|t| {
+                t.0.strip_prefix("empty-")
+                    .unwrap_or(&t.0)
+                    .parse::<usize>()
+                    .ok()
+            })
+            .unwrap_or(0);
+        // Never split records sharing a HistoryId across page boundaries,
+        // matching Gmail's history.list entry grouping.
+        let mut end = (offset + HISTORY_PAGE).min(records.len());
+        if end > offset {
+            let boundary_id = mailtide::history::record_id(records[end - 1]);
+            while end < records.len() && mailtide::history::record_id(records[end]) == boundary_id {
+                end += 1;
+            }
+        }
         let page: Vec<HistoryRecord> = records
+            .get(offset..end)
+            .unwrap_or(&[])
             .iter()
-            .skip(offset)
-            .take(HISTORY_PAGE)
             .map(|record| (*record).clone())
             .collect();
-        let more = offset + HISTORY_PAGE < records.len();
+        let more = end < records.len();
         Some(HistoryPage {
             records: page,
             history_id: self.current(),
-            next_page_token: more.then(|| PageToken((offset + HISTORY_PAGE).to_string())),
+            next_page_token: more.then(|| PageToken(end.to_string())),
         })
     }
 
@@ -1273,6 +1418,13 @@ struct Sim {
     sent_by_host: BTreeSet<DraftId>,
     /// The feed's draft entries are checked up to here.
     feed_checked: StateSeq,
+    /// Staged raw-submission blobs currently held in the blob store.
+    submission_blobs: BTreeSet<String>,
+    /// Raw submissions whose wire dispatch already applied or entered an
+    /// unknown-outcome state (must never be dispatched on the wire again).
+    raw_applied_or_unknown: BTreeSet<SubmissionKey>,
+    /// Counter for generating raw submission keys and tracking tokens.
+    next_raw: u64,
 }
 
 /// A `drafts.send` the host issued, which Gmail applies at `act_at` (never
@@ -1360,6 +1512,9 @@ impl Sim {
             records: Vec::new(),
             sent_by_host: BTreeSet::new(),
             feed_checked: StateSeq(0),
+            submission_blobs: BTreeSet::new(),
+            raw_applied_or_unknown: BTreeSet::new(),
+            next_raw: 0,
         }
     }
 
@@ -1418,6 +1573,10 @@ impl Sim {
         if self.rng.chance(self.faults.facts_refresh) {
             self.refresh_facts();
         }
+        // Expire any raw submissions whose confirmation deadline has passed.
+        let generation = self.mirror.record.generation;
+        self.mirror
+            .write_submission(generation, &SubmissionWrite::Expire, self.now);
         self.advance();
         self.read_feed();
         self.compact();
@@ -1550,34 +1709,30 @@ impl Sim {
             None => self.random_op(),
         };
         self.stats.user_ops += 1;
-        if let UserOp::HostAction {
-            pick,
-            action,
-            whole_thread,
-        } = op
-        {
-            self.host_action(pick, action, whole_thread);
-            return;
-        }
-        if let UserOp::HostOpen { pick } = op {
-            self.host_open(pick);
-            return;
-        }
-        if let UserOp::HostPurge { pick, whole_thread } = op {
-            self.host_purge(pick, whole_thread);
-            return;
-        }
-        if let UserOp::HostEmpty { spam } = op {
-            self.host_empty(spam);
-            return;
-        }
-        if matches!(op, UserOp::MonthPasses | UserOp::MonthPassesKeepHistory) {
-            self.now = self.now.plus(Duration::from_hours(31 * 24));
-            if op == UserOp::MonthPasses {
-                self.gmail.expired_before = self.gmail.last_history;
-                self.stats.expiries += 1;
+        match op {
+            UserOp::HostAction {
+                pick,
+                action,
+                whole_thread,
+            } => return self.host_action(pick, action, whole_thread),
+            UserOp::HostOpen { pick } => return self.host_open(pick),
+            UserOp::HostPurge { pick, whole_thread } => return self.host_purge(pick, whole_thread),
+            UserOp::HostEmpty { spam } => return self.host_empty(spam),
+            UserOp::HostSubmitRaw {
+                pick,
+                delayed,
+                conflict,
+            } => return self.host_submit_raw(pick, delayed, conflict),
+            UserOp::HostCancelSubmission { pick } => return self.host_cancel_submission(pick),
+            UserOp::MonthPasses | UserOp::MonthPassesKeepHistory => {
+                self.now = self.now.plus(Duration::from_hours(31 * 24));
+                if op == UserOp::MonthPasses {
+                    self.gmail.expired_before = self.gmail.last_history;
+                    self.stats.expiries += 1;
+                }
+                return;
             }
-            return;
+            _ => {}
         }
         let op = match op {
             // Only a label the mirror defined is deleted without a record.
@@ -1671,6 +1826,429 @@ impl Sim {
                 step: self.step,
                 violation,
             });
+        }
+        self.check_i3();
+    }
+
+    /// I3 per-step check: every trusted (non-unverified) row's labels must
+    /// match Gmail's snapshot at its checkpoint (modulo deleted labels), and
+    /// when Live at `cursor`, every trusted row whose Gmail message has not
+    /// changed after `cursor` must match Gmail's live labels.
+    fn check_i3(&mut self) {
+        let mut found = Vec::new();
+        let live_cursor = (self.mirror.record.sync == SyncState::Live)
+            .then_some(self.mirror.record.cursor)
+            .flatten();
+        for (id, record) in &self.mirror.messages {
+            if record.unverified.is_some() {
+                continue;
+            }
+            let Some(cp) = record.checkpoint else {
+                found.push(Violation::TrustedLabelsDiverged {
+                    message: id.clone(),
+                    checkpoint: None,
+                    difference: "trusted (non-unverified) row has no checkpoint".into(),
+                });
+                continue;
+            };
+            let snapshots = self.gmail.label_snapshots.get(&(id.clone(), cp));
+            let visible_row: LabelSet = record
+                .labels
+                .iter()
+                .filter(|l| !self.gmail.quietly_deleted.contains(*l))
+                .cloned()
+                .collect();
+            let matches_snapshot = snapshots.is_some_and(|snaps| {
+                snaps.iter().any(|snap| {
+                    let visible_snap: LabelSet = snap
+                        .iter()
+                        .filter(|l| !self.gmail.quietly_deleted.contains(*l))
+                        .cloned()
+                        .collect();
+                    visible_row.is_subset(&visible_snap)
+                        && visible_snap.difference(&visible_row).all(|missing| {
+                            self.mirror.record.deleted_labels.contains_key(missing)
+                                || !self.gmail.defines(missing)
+                        })
+                })
+            });
+            if !matches_snapshot {
+                found.push(Violation::TrustedLabelsDiverged {
+                    message: id.clone(),
+                    checkpoint: Some(cp),
+                    difference: format!(
+                        "row labels {:?} disagree with Gmail snapshots {:?} at checkpoint {:?}",
+                        record.labels, snapshots, cp
+                    ),
+                });
+                continue;
+            }
+            if let Some(cursor) = live_cursor
+                && let Some(gmail_msg) = self.gmail.messages.get(id)
+                && gmail_msg.modified <= cursor
+            {
+                let live_row: LabelSet = record
+                    .labels
+                    .iter()
+                    .filter(|l| self.gmail.defines(l))
+                    .cloned()
+                    .collect();
+                let live_gmail: LabelSet = gmail_msg
+                    .labels
+                    .iter()
+                    .filter(|l| self.gmail.defines(l))
+                    .cloned()
+                    .collect();
+                if live_row != live_gmail {
+                    found.push(Violation::TrustedLabelsDiverged {
+                        message: id.clone(),
+                        checkpoint: Some(cp),
+                        difference: format!(
+                            "live trusted row labels {live_row:?} != Gmail {live_gmail:?} \
+                             at cursor {:?} (gmail.modified {:?})",
+                            cursor, gmail_msg.modified
+                        ),
+                    });
+                }
+            }
+        }
+        for violation in found {
+            self.violations.push(ObservedViolation {
+                step: self.step,
+                violation,
+            });
+        }
+    }
+
+    fn pick_raw_identity(
+        &self,
+        seq: u64,
+        pick: usize,
+        conflict: bool,
+    ) -> (SubmissionKey, String, String) {
+        let mut key = SubmissionKey(format!("raw-{seq:06}"));
+        let mut tracking_id = format!("raw-tracking-{seq:06}");
+        let mut fingerprint = format!("fp-{seq:06}");
+        if conflict {
+            match pick % 3 {
+                0 => {
+                    let keys: Vec<SubmissionKey> =
+                        self.mirror.submissions.keys().cloned().collect();
+                    if !keys.is_empty() {
+                        key = keys[pick % keys.len()].clone();
+                        if pick.is_multiple_of(2) {
+                            fingerprint.clone_from(&self.mirror.submissions[&key].fingerprint);
+                            tracking_id.clone_from(&self.mirror.submissions[&key].view.tracking_id);
+                        }
+                    }
+                }
+                1 => {
+                    let tokens: Vec<String> = self
+                        .mirror
+                        .submissions
+                        .values()
+                        .map(|r| r.view.tracking_id.clone())
+                        .collect();
+                    if !tokens.is_empty() {
+                        tracking_id.clone_from(&tokens[pick % tokens.len()]);
+                    }
+                }
+                _ => {
+                    let tokens: Vec<String> = self.mirror.send_tokens.keys().cloned().collect();
+                    if !tokens.is_empty() {
+                        tracking_id.clone_from(&tokens[pick % tokens.len()]);
+                    }
+                }
+            }
+        }
+        (key, tracking_id, fingerprint)
+    }
+
+    /// Admit a raw submission (or exercise replay, key conflict, or duplicate
+    /// tracking-token refusal).
+    fn host_submit_raw(&mut self, pick: usize, delayed: bool, conflict: bool) {
+        let generation = self.mirror.record.generation;
+        self.next_raw += 1;
+        let seq = self.next_raw;
+        let (key, tracking_id, fingerprint) = self.pick_raw_identity(seq, pick, conflict);
+        let target_thread = match pick % 5 {
+            0 => {
+                let threads: Vec<ThreadId> = self
+                    .mirror
+                    .messages
+                    .values()
+                    .filter(|r| !labels::is_draft(&r.labels))
+                    .map(|r| r.thread_id.clone())
+                    .collect();
+                (!threads.is_empty()).then(|| threads[pick % threads.len()].clone())
+            }
+            1 => Some(ThreadId("t-gone".into())),
+            _ => None,
+        };
+        let send_at = if delayed {
+            self.now.plus(Duration::from_secs(30))
+        } else {
+            self.now
+        };
+        let blob = BlobRef(format!("{}/outbox/{seq:06}.eml", self.account.as_str()));
+        self.submission_blobs.insert(blob.0.clone());
+        let row = SubmissionRow {
+            view: Submission {
+                key: key.clone(),
+                tracking_id,
+                state: SubmissionState::Pending,
+                send_at,
+                confirmation_deadline: None,
+                message_id: None,
+                thread_id: None,
+                refusal: None,
+                retry_at: None,
+            },
+            content_digest: format!("digest-{seq:06}"),
+            fingerprint,
+            target_thread,
+            blob: Some(blob.clone()),
+            due_at: Some(send_at),
+            dispatch: None,
+            terminal_at: None,
+        };
+        let written = self.mirror.write_submission(
+            generation,
+            &SubmissionWrite::Admit(Box::new(row)),
+            self.now,
+        );
+        let kept = matches!(&written, SubmissionWritten::Row(r) if r.blob.as_ref() == Some(&blob));
+        if !kept {
+            self.submission_blobs.remove(&blob.0);
+        }
+        match written {
+            SubmissionWritten::Row(_) if kept => self.stats.raw_submissions_admitted += 1,
+            SubmissionWritten::KeyConflict | SubmissionWritten::DuplicateTrackingId => {
+                self.stats.raw_token_conflicts += 1;
+            }
+            _ => {}
+        }
+        self.note(&format!("raw admit {} -> {written:?}", key.0));
+        for violation in invariants::check_state(&self.mirror) {
+            self.violations.push(ObservedViolation {
+                step: self.step,
+                violation,
+            });
+        }
+    }
+
+    /// Attempt to cancel an existing raw submission.
+    fn host_cancel_submission(&mut self, pick: usize) {
+        let keys: Vec<SubmissionKey> = self.mirror.submissions.keys().cloned().collect();
+        if keys.is_empty() {
+            return;
+        }
+        let key = keys[pick % keys.len()].clone();
+        let was_pending = self.mirror.submissions[&key].view.state == SubmissionState::Pending;
+        let generation = self.mirror.record.generation;
+        let written = self.mirror.write_submission(
+            generation,
+            &SubmissionWrite::Cancel(key.clone()),
+            self.now,
+        );
+        if was_pending
+            && matches!(&written, SubmissionWritten::Row(r) if r.view.state == SubmissionState::Canceled)
+        {
+            self.stats.raw_submissions_canceled += 1;
+        }
+        self.note(&format!("raw cancel {} -> {written:?}", key.0));
+    }
+
+    /// Execute `CommandKind::RunSubmissions`, faithfully mirroring
+    /// `mailtide_io::send::Runner::run_submission_work` with fault injection
+    /// and at-most-once assertions.
+    fn run_submissions(&mut self, command: CommandId, generation: u64, attempt: AttemptId) {
+        let taken =
+            self.mirror
+                .write_submission(generation, &SubmissionWrite::Take(attempt), self.now);
+        let mut refresh = false;
+        match taken {
+            SubmissionWritten::Stale => {
+                self.deliver(EventKind::SubmissionsProcessed {
+                    command,
+                    refresh: false,
+                });
+                return;
+            }
+            SubmissionWritten::Row(row) => match row.view.state {
+                SubmissionState::Claimed => {
+                    let Some(should_refresh) =
+                        self.dispatch_raw_submission(generation, attempt, &row)
+                    else {
+                        return;
+                    };
+                    refresh = should_refresh;
+                }
+                SubmissionState::Confirming => refresh = true,
+                SubmissionState::Sent
+                | SubmissionState::Unknown
+                | SubmissionState::Refused
+                | SubmissionState::Canceled
+                    if row.due_at.is_some_and(|at| at <= self.now) =>
+                {
+                    self.prune_raw_submission(generation, attempt, &row);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        self.mirror
+            .write_submission(generation, &SubmissionWrite::Release(attempt), self.now);
+        self.deliver(EventKind::SubmissionsProcessed { command, refresh });
+    }
+
+    /// Dispatch one claimed raw submission; returns `None` if a simulated crash
+    /// rebuilt the engine mid-dispatch.
+    fn dispatch_raw_submission(
+        &mut self,
+        generation: u64,
+        attempt: AttemptId,
+        row: &SubmissionRow,
+    ) -> Option<bool> {
+        let key = row.view.key.clone();
+        if self.rng.chance(self.faults.deferred) {
+            self.stats.raw_not_sent += 1;
+            self.stats.request_deferrals += 1;
+            let retry = self.now.plus(Duration::from_secs(5));
+            self.mirror.write_submission(
+                generation,
+                &SubmissionWrite::Complete(attempt, key, Disposition::NotSent(retry)),
+                self.now,
+            );
+            return Some(false);
+        }
+        if !matches!(
+            self.mirror.write_submission(
+                generation,
+                &SubmissionWrite::Begin(attempt, key.clone()),
+                self.now,
+            ),
+            SubmissionWritten::Row(_)
+        ) {
+            return Some(false);
+        }
+        // At-most-once assertion: never send a second wire request after a prior
+        // dispatch applied or had an unknown outcome.
+        if self.raw_applied_or_unknown.contains(&key) {
+            self.violations.push(ObservedViolation {
+                step: self.step,
+                violation: Violation::SubmissionSentTwice { key: key.clone() },
+            });
+        }
+        if self.rng.chance(self.faults.crash) {
+            self.raw_applied_or_unknown.insert(key);
+            if self.rng.below(2) == 0
+                && self
+                    .gmail
+                    .send_raw(row.target_thread.clone(), row.view.tracking_id.clone())
+                    .is_some()
+            {
+                self.stats.raw_sends += 1;
+                self.notify();
+            }
+            self.rebuild();
+            return None;
+        }
+        let (disposition, refresh) = self.simulate_raw_wire_send(&key, row);
+        self.mirror.write_submission(
+            generation,
+            &SubmissionWrite::Complete(attempt, key, disposition),
+            self.now,
+        );
+        Some(refresh)
+    }
+
+    fn simulate_raw_wire_send(
+        &mut self,
+        key: &SubmissionKey,
+        row: &SubmissionRow,
+    ) -> (Disposition, bool) {
+        if self.rng.chance(self.faults.deferred) {
+            self.stats.raw_not_sent += 1;
+            self.stats.request_deferrals += 1;
+            return (
+                Disposition::NotSent(self.now.plus(Duration::from_secs(5))),
+                false,
+            );
+        }
+        if self.rng.chance(self.faults.transient) {
+            self.raw_applied_or_unknown.insert(key.clone());
+            self.stats.raw_lost_answers += 1;
+            if self.rng.below(2) == 0
+                && self
+                    .gmail
+                    .send_raw(row.target_thread.clone(), row.view.tracking_id.clone())
+                    .is_some()
+            {
+                self.stats.raw_sends += 1;
+                self.notify();
+            }
+            return (Disposition::Unanswered, true);
+        }
+        if self.rng.chance(self.faults.rate_limited) {
+            if self.rng.below(2) == 0 {
+                self.stats.raw_not_sent += 1;
+                return (
+                    Disposition::NotSent(self.now.plus(Duration::from_secs(5))),
+                    false,
+                );
+            }
+            self.raw_applied_or_unknown.insert(key.clone());
+            self.stats.raw_refusals += 1;
+            return (
+                Disposition::Refused {
+                    reason: "429 daily sending limit".into(),
+                    retry_at: Some(self.now.plus(Duration::from_hours(3))),
+                },
+                false,
+            );
+        }
+        if let Some((message_id, thread_id)) = self
+            .gmail
+            .send_raw(row.target_thread.clone(), row.view.tracking_id.clone())
+        {
+            self.raw_applied_or_unknown.insert(key.clone());
+            self.stats.raw_sends += 1;
+            self.notify();
+            (Disposition::Accepted(message_id, thread_id), true)
+        } else {
+            self.raw_applied_or_unknown.insert(key.clone());
+            self.stats.raw_refusals += 1;
+            (
+                Disposition::Refused {
+                    reason: "404 notFound".into(),
+                    retry_at: None,
+                },
+                false,
+            )
+        }
+    }
+
+    fn prune_raw_submission(&mut self, generation: u64, attempt: AttemptId, row: &SubmissionRow) {
+        let Some(blob) = &row.blob else {
+            return;
+        };
+        if self.rng.chance(self.faults.transient) {
+            self.stats.raw_prune_deferrals += 1;
+            let retry_at = self.now.plus(Duration::from_mins(1));
+            self.mirror.write_submission(
+                generation,
+                &SubmissionWrite::DeferPrune(attempt, row.view.key.clone(), retry_at),
+                self.now,
+            );
+        } else {
+            self.submission_blobs.remove(&blob.0);
+            self.mirror.write_submission(
+                generation,
+                &SubmissionWrite::Prune(attempt, row.view.key.clone()),
+                self.now,
+            );
+            self.stats.raw_pruned += 1;
         }
     }
 
@@ -2341,7 +2919,7 @@ impl Sim {
     fn random_op(&mut self) -> UserOp {
         let pick = self.rng.below(1_000);
         if self.rng.below(4) == 0 {
-            match self.rng.below(16) {
+            match self.rng.below(20) {
                 0..=3 => return UserOp::HostOpen { pick },
                 4 => {
                     return UserOp::HostPurge {
@@ -2361,6 +2939,14 @@ impl Sim {
                 }
                 8 => return UserOp::HostSendDraft { pick },
                 9 => return UserOp::HostDeleteDraft { pick },
+                10..=11 => {
+                    return UserOp::HostSubmitRaw {
+                        pick,
+                        delayed: self.rng.below(3) == 0,
+                        conflict: self.rng.below(4) == 0,
+                    };
+                }
+                12 => return UserOp::HostCancelSubmission { pick },
                 _ => {}
             }
             let action = self.random_action();
@@ -2480,6 +3066,7 @@ impl Sim {
         }
         self.check_tombstones();
         self.check_draft_feed();
+        self.check_i3();
         match &outcome {
             CommitOutcome::Applied { .. } => self.stats.commits += 1,
             CommitOutcome::Rejected(_) => self.stats.rejections += 1,
@@ -2509,10 +3096,30 @@ impl Sim {
                 if matches!(call.request, GmailRequest::GetLabel { .. }) {
                     self.stats.label_proofs += 1;
                 }
+                if self.rng.chance(self.faults.deferred) {
+                    self.stats.request_deferrals += 1;
+                    let delay = 1 + u64::try_from(self.rng.below(15)).unwrap_or(0);
+                    self.deliver(EventKind::RequestDeferred {
+                        command: id,
+                        until: self.now.plus(Duration::from_secs(delay)),
+                    });
+                    return;
+                }
                 let failure = if self.rng.chance(self.faults.transient) {
                     Some((Retryable::Transient, None))
                 } else if self.rng.chance(self.faults.rate_limited) {
-                    Some((Retryable::AccountRateLimited, Some(Duration::from_secs(5))))
+                    match self.rng.below(4) {
+                        0 => Some((Retryable::AccountRateLimited, Some(Duration::from_secs(5)))),
+                        1 => {
+                            self.stats.project_rate_limits += 1;
+                            Some((Retryable::ProjectRateLimited, Some(Duration::from_secs(5))))
+                        }
+                        2 => {
+                            self.stats.bandwidth_limits += 1;
+                            Some((Retryable::AccountBandwidth, None))
+                        }
+                        _ => Some((Retryable::AccountConcurrency, None)),
+                    }
                 } else {
                     None
                 };
@@ -2564,15 +3171,7 @@ impl Sim {
                 attempt,
                 ..
             } => {
-                self.mirror.write_submission(
-                    generation,
-                    &mailtide::submission::SubmissionWrite::Release(attempt),
-                    self.now,
-                );
-                self.deliver(EventKind::SubmissionsProcessed {
-                    command: id,
-                    refresh: false,
-                });
+                self.run_submissions(id, generation, attempt);
             }
             CommandKind::DeleteBlob { message, .. } => {
                 self.blobs.remove(&message);
@@ -2654,7 +3253,51 @@ impl Sim {
         EventKind::MessagesDeleted { command, ids }
     }
 
-    fn audit_page(&self, command: CommandId, token: Option<&PageToken>) -> EventKind {
+    fn audit_page(&mut self, command: CommandId, token: Option<&PageToken>) -> EventKind {
+        if self.rng.chance(self.faults.audit_fault) {
+            self.stats.audit_faults += 1;
+            match self.rng.below(4) {
+                0 => {
+                    // Malformed page: empty message id or empty continuation token.
+                    self.stats.audit_malformed_pages += 1;
+                    let (ids, next) = if self.rng.below(2) == 0 {
+                        (vec![MessageId(String::new())], None)
+                    } else {
+                        (Vec::new(), Some(PageToken(String::new())))
+                    };
+                    return EventKind::AuditListed { command, ids, next };
+                }
+                1 if token.is_some() => {
+                    // Repeated token triggers AuditAbandonment::RepeatedToken.
+                    let page = self
+                        .gmail
+                        .list(&ListScope::All, token, self.faults.offset_paging);
+                    return EventKind::AuditListed {
+                        command,
+                        ids: page.messages.into_iter().map(|(id, _)| id).collect(),
+                        next: token.cloned(),
+                    };
+                }
+                2 => {
+                    // Empty page with next token triggers AuditAbandonment::NoProgress.
+                    return EventKind::AuditListed {
+                        command,
+                        ids: Vec::new(),
+                        next: Some(PageToken(format!("stalled-{}", self.step))),
+                    };
+                }
+                _ => {
+                    // Audit-reconcile race: expire history and push so reconciliation
+                    // races against the active audit page/store step.
+                    self.stats.audit_reconcile_races += 1;
+                    self.gmail.expired_before = self.gmail.last_history;
+                    self.stats.expiries += 1;
+                    self.deliver(EventKind::PushReceived {
+                        history_id: self.gmail.current(),
+                    });
+                }
+            }
+        }
         let page = self
             .gmail
             .list(&ListScope::All, token, self.faults.offset_paging);
@@ -2665,6 +3308,44 @@ impl Sim {
         }
     }
 
+    fn history_result(
+        &mut self,
+        command: CommandId,
+        start: HistoryId,
+        page_token: Option<&PageToken>,
+    ) -> EventKind {
+        let Some(page) = self.gmail.history_page(start, page_token) else {
+            return EventKind::HistoryExpired { command };
+        };
+        if self.rng.chance(self.faults.empty_history_page) {
+            self.stats.empty_history_pages += 1;
+            let next = match page_token {
+                Some(tok) if self.rng.below(4) == 0 => Some(tok.clone()),
+                Some(tok) => {
+                    let base = tok.0.strip_prefix("empty-").unwrap_or(&tok.0);
+                    Some(PageToken(format!("empty-{base}")))
+                }
+                None => Some(PageToken("empty-0".into())),
+            };
+            return EventKind::HistoryFetched {
+                command,
+                page: HistoryPage {
+                    records: Vec::new(),
+                    history_id: page.history_id,
+                    next_page_token: next,
+                },
+            };
+        }
+        if page
+            .records
+            .windows(2)
+            .any(|w| mailtide::history::record_id(&w[0]) == mailtide::history::record_id(&w[1]))
+        {
+            self.stats.shared_history_id_records += 1;
+        }
+        EventKind::HistoryFetched { command, page }
+    }
+
     fn gmail_result(&mut self, command: CommandId, request: &GmailRequest) -> EventKind {
         match request {
             GmailRequest::GetProfile => EventKind::ProfileFetched {
@@ -2672,10 +3353,7 @@ impl Sim {
                 history_id: self.gmail.current(),
             },
             GmailRequest::ListHistory { start, page_token } => {
-                match self.gmail.history_page(*start, page_token.as_ref()) {
-                    Some(page) => EventKind::HistoryFetched { command, page },
-                    None => EventKind::HistoryExpired { command },
-                }
+                self.history_result(command, *start, page_token.as_ref())
             }
             GmailRequest::ListMessages { scope, page_token } => EventKind::MessagesListed {
                 command,
@@ -2705,9 +3383,11 @@ impl Sim {
                             internal_date: self.gmail.messages.get(id).map_or(self.now, |m| m.date),
                             headers: HeaderFacts::default(),
                             // Some imports come from a build without facts,
-                            // for the refresh to bring up to date. A message
-                            // mailtide wrote carries its X-Mailtide-Id in them.
-                            facts: stable_hash(id.0.as_bytes()).is_multiple_of(2).then(|| {
+                            // for the refresh to bring up to date. Messages
+                            // mailtide wrote always carry their X-Mailtide-Id.
+                            facts: (self.gmail.tracking.contains_key(id)
+                                || stable_hash(id.0.as_bytes()).is_multiple_of(2))
+                            .then(|| {
                                 Box::new(MessageFacts {
                                     tracking_id: self.gmail.tracking.get(id).cloned(),
                                     ..MessageFacts::empty()
@@ -2805,8 +3485,27 @@ impl Sim {
     /// backoff a failure before healing can leave).
     fn heal(&mut self) -> Convergence {
         const BUDGET: u64 = 50_000;
-        let labels_by = self
-            .now
+        let mut cooldown_end = self
+            .mirror
+            .record
+            .cooldown
+            .as_ref()
+            .map_or(self.now, |c| c.until.max(self.now));
+        if self.deliveries.iter().any(|event| {
+            matches!(
+                event.kind,
+                EventKind::RequestFailed {
+                    failure: Failure::Retryable(RetryableFailure {
+                        class: Retryable::AccountBandwidth,
+                        ..
+                    }),
+                    ..
+                }
+            )
+        }) {
+            cooldown_end = cooldown_end.max(self.now.plus(mailtide::engine::BANDWIDTH_COOLDOWN));
+        }
+        let labels_by = cooldown_end
             .plus(EngineConfig::default().label_refresh)
             .plus(Duration::from_mins(5));
         let mut difference = String::from("never idle");
@@ -2821,6 +3520,9 @@ impl Sim {
                 };
             }
             self.host_tick();
+            let generation = self.mirror.record.generation;
+            self.mirror
+                .write_submission(generation, &SubmissionWrite::Expire, self.now);
             if self.pending.is_empty()
                 && self.deliveries.is_empty()
                 && self.sends.is_empty()
@@ -2977,18 +3679,78 @@ impl Sim {
         if let Some(draft) = self.draft_difference() {
             return Some(draft);
         }
-        if let Some(intent) = self
-            .mirror
-            .intents
-            .values()
-            .find(|intent| !matches!(intent.state, IntentState::Blocked(_)))
-        {
-            return Some(format!("intent {intent:?} unsettled"));
+        if let Some(sub_diff) = self.submission_difference() {
+            return Some(sub_diff);
         }
-        if let Some((kind, _)) = self.mirror.jobs.iter().find(|(kind, job)| {
-            !matches!(kind, JobKind::BlobCleanup(_)) && !matches!(job.state, JobState::Blocked(_))
+        if let Some(intent) = self.mirror.intents.values().find(|intent| {
+            !matches!(intent.state, IntentState::Blocked(_))
+                || self.gmail.defines(&intent.label)
+                || intent.change != mailtide::outbox::LabelChange::Add
         }) {
-            return Some(format!("job {kind:?} still pending"));
+            return Some(format!("intent {intent:?} unsettled or spuriously blocked"));
+        }
+        let all_submissions_terminal = self
+            .mirror
+            .submissions
+            .values()
+            .all(|row| row.terminal_at.is_some());
+        if let Some((kind, job)) = self.mirror.jobs.iter().find(|(kind, job)| {
+            if matches!(job.state, JobState::Blocked(_)) {
+                return true;
+            }
+            match kind {
+                JobKind::BlobCleanup(_) => false,
+                JobKind::SendSubmissions => {
+                    !(all_submissions_terminal
+                        && matches!(job.state, JobState::Ready { due_at } if due_at > self.now))
+                }
+                _ => true,
+            }
+        }) {
+            return Some(format!("job {kind:?} still present: {:?}", job.state));
+        }
+        None
+    }
+
+    /// How raw submissions differ from terminal convergence and Gmail ground truth.
+    fn submission_difference(&self) -> Option<String> {
+        for (key, row) in &self.mirror.submissions {
+            if !matches!(
+                row.view.state,
+                SubmissionState::Sent
+                    | SubmissionState::Unknown
+                    | SubmissionState::Refused
+                    | SubmissionState::Canceled
+            ) {
+                return Some(format!(
+                    "submission {} still non-terminal: {:?}",
+                    key.0, row.view.state
+                ));
+            }
+            if row.view.state == SubmissionState::Sent {
+                let expected = self.gmail.raw_sent.get(&row.view.tracking_id);
+                if expected != row.view.message_id.as_ref() {
+                    return Some(format!(
+                        "submission {} Sent message {:?} != Gmail {:?}",
+                        key.0, row.view.message_id, expected
+                    ));
+                }
+            } else if let Some(sent_id) = self.gmail.raw_sent.get(&row.view.tracking_id)
+                && self.gmail.messages.contains_key(sent_id)
+            {
+                return Some(format!(
+                    "submission {} was sent as {} in Gmail but ended {:?}",
+                    key.0, sent_id.0, row.view.state
+                ));
+            }
+            if let Some(blob) = &row.blob
+                && !self.submission_blobs.contains(&blob.0)
+            {
+                return Some(format!(
+                    "submission {} references missing blob {}",
+                    key.0, blob.0
+                ));
+            }
         }
         None
     }
@@ -3824,6 +4586,130 @@ mod tests {
                 .any(|v| matches!(v.violation, Violation::DraftFeedUntrue { .. })),
             "{:?}",
             sim.violations
+        );
+    }
+
+    #[test]
+    fn difference_rejects_blocked_jobs_and_blocked_intents_for_live_labels() {
+        let mut sim = Sim::new(Rng(1), Faults::none(), Some(Vec::new()));
+        let start = sim.engine.start(sim.now);
+        sim.pending.extend(start);
+        assert!(matches!(sim.heal(), Convergence::Reached { .. }));
+        assert!(sim.difference().is_none());
+
+        let msg = sim.gmail.messages.keys().next().cloned().expect("message");
+        let permanent = BlockingFailure {
+            class: Blocking::Permanent,
+            detail: "synthetic".into(),
+        };
+
+        // 1. A Blocked job must fail convergence.
+        sim.mirror.jobs.insert(
+            JobKind::Verify(msg.clone()),
+            mailtide::jobs::Job {
+                kind: JobKind::Verify(msg.clone()),
+                priority: Priority::Live,
+                failed_attempts: 1,
+                state: JobState::Blocked(permanent.clone()),
+            },
+        );
+        assert!(
+            sim.difference().is_some(),
+            "Blocked job must fail I9 convergence"
+        );
+        sim.mirror.jobs.clear();
+        assert!(sim.difference().is_none());
+
+        // 2. A Blocked intent for a LIVE Gmail label must fail convergence.
+        let live_label = LabelId("Label_1".into());
+        assert!(sim.gmail.defines(&live_label));
+        sim.mirror.intents.insert(
+            (msg.clone(), live_label.clone()),
+            mailtide::outbox::Intent {
+                message: msg.clone(),
+                label: live_label,
+                change: mailtide::outbox::LabelChange::Add,
+                version: mailtide::outbox::IntentVersion(1),
+                base_checkpoint: sim.mirror.messages[&msg].checkpoint,
+                state: IntentState::Blocked(permanent.clone()),
+            },
+        );
+        assert!(
+            sim.difference().is_some(),
+            "Blocked intent for live Gmail label must fail I9 convergence"
+        );
+
+        // 3. A Blocked Remove intent for an absent label still fails convergence
+        // (Gmail never 400s removals), whereas a Blocked Add intent for an absent
+        // label is legitimately blocked and does not fail convergence.
+        sim.mirror.intents.clear();
+        let gone_label = LabelId("Label_999".into());
+        assert!(!sim.gmail.defines(&gone_label));
+        sim.mirror.intents.insert(
+            (msg.clone(), gone_label.clone()),
+            mailtide::outbox::Intent {
+                message: msg.clone(),
+                label: gone_label.clone(),
+                change: mailtide::outbox::LabelChange::Remove,
+                version: mailtide::outbox::IntentVersion(1),
+                base_checkpoint: None,
+                state: IntentState::Blocked(permanent.clone()),
+            },
+        );
+        assert!(
+            sim.difference().is_some(),
+            "Blocked Remove intent for absent label must fail I9 convergence"
+        );
+        sim.mirror.intents.insert(
+            (msg.clone(), gone_label.clone()),
+            mailtide::outbox::Intent {
+                message: msg,
+                label: gone_label,
+                change: mailtide::outbox::LabelChange::Add,
+                version: mailtide::outbox::IntentVersion(1),
+                base_checkpoint: None,
+                state: IntentState::Blocked(permanent),
+            },
+        );
+        assert!(sim.difference().is_none());
+    }
+
+    #[test]
+    fn raw_submissions_and_swarm_faults_converge_with_nonzero_coverage() {
+        let results: Vec<RunResult> = (800..950).map(|seed| run(seed, 600)).collect();
+        let failures: Vec<&RunResult> = results.iter().filter(|r| !r.passed()).collect();
+        assert!(
+            failures.is_empty(),
+            "{} failing seeds, first: {:#?}",
+            failures.len(),
+            failures.first()
+        );
+        let total = |f: fn(&Stats) -> u64| results.iter().map(|r| f(&r.stats)).sum::<u64>();
+        assert!(total(|s| s.raw_submissions_admitted) > 0, "raw admitted");
+        assert!(total(|s| s.raw_sends) > 0, "raw sends");
+        assert!(total(|s| s.raw_not_sent) > 0, "raw NotSent");
+        assert!(total(|s| s.raw_lost_answers) > 0, "raw lost answers");
+        assert!(total(|s| s.raw_refusals) > 0, "raw refusals");
+        assert!(total(|s| s.raw_token_conflicts) > 0, "raw token conflicts");
+        assert!(total(|s| s.raw_submissions_canceled) > 0, "raw canceled");
+        assert!(total(|s| s.raw_pruned) > 0, "raw pruned");
+        assert!(total(|s| s.raw_prune_deferrals) > 0, "raw prune deferrals");
+        assert!(total(|s| s.request_deferrals) > 0, "RequestDeferred");
+        assert!(total(|s| s.project_rate_limits) > 0, "ProjectRateLimited");
+        assert!(total(|s| s.bandwidth_limits) > 0, "AccountBandwidth");
+        assert!(total(|s| s.empty_history_pages) > 0, "empty history pages");
+        assert!(
+            total(|s| s.shared_history_id_records) > 0,
+            "shared HistoryId records"
+        );
+        assert!(total(|s| s.audit_faults) > 0, "audit faults");
+        assert!(
+            total(|s| s.audit_malformed_pages) > 0,
+            "audit malformed pages"
+        );
+        assert!(
+            total(|s| s.audit_reconcile_races) > 0,
+            "audit reconcile races"
         );
     }
 }
